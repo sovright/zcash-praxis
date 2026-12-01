@@ -1932,9 +1932,11 @@ fn cli_tier5_market_settle_rejects_oversized_vk_hex_and_market_buy_rejects_heigh
             !stderr.contains("panicked at") && !stderr.contains("capacity overflow"),
             "market-settle {tag} panicked: {stderr}"
         );
+        // market-settle loads verifier state before it rejects, which already takes ~1s on a
+        // 4-core runner; 5s still catches an allocation blow-up without flaking under load.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "market-settle {tag} took {elapsed:?} (>= 1s)"
+            elapsed < Duration::from_secs(5),
+            "market-settle {tag} took {elapsed:?} (>= 5s)"
         );
         assert!(!unlock_path.exists());
     }
