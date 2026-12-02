@@ -396,6 +396,25 @@ impl Params {
         .expect("for_bn254_in_bn254 parameters must be valid")
     }
 
+    /// Validated 100-bit BN254 Praxis parameters calibrated for **Eagen divisor-witness
+    /// compressed BN254 Groth16 pairing verification** (`N = 980,000`, `gates_max = 5,000`,
+    /// `U = 256`, `~19.7 GiB` `ZCPX` v1 — **`~3.0×` smaller** than `for_bn254_in_bn254()`).
+    pub fn for_bn254_eagen() -> Self {
+        Self::for_bn254_circuit(
+            980_000,
+            5_000,
+            256,
+            4_608,
+            64,
+            192,
+            12,
+            11,
+            1,
+            1_736_375_024_658_487,
+        )
+        .expect("for_bn254_eagen parameters must be valid")
+    }
+
     /// Field element `c0` in an arbitrary prime field `F`.
     pub fn c0_field<F: PrimeField>(&self) -> F {
         F::from(self.c0)

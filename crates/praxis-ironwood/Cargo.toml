@@ -8,6 +8,16 @@ description = "Zcash Ironwood (NU6.3) witness encryption integration for Praxis 
 [features]
 default = []
 gpu = ["praxis-core/gpu"]
+solana-rpc = [
+    "dep:solana-commitment-config",
+    "dep:solana-instruction",
+    "dep:solana-keypair",
+    "dep:solana-message",
+    "dep:solana-pubkey",
+    "dep:solana-rpc-client",
+    "dep:solana-signer",
+    "dep:solana-transaction",
+]
 
 [dependencies]
 praxis-core = { path = "../praxis-core" }
@@ -30,4 +40,12 @@ rand.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+solana-commitment-config = { workspace = true, optional = true }
+solana-instruction = { workspace = true, optional = true }
+solana-keypair = { workspace = true, optional = true }
+solana-message = { workspace = true, optional = true }
+solana-pubkey = { workspace = true, optional = true }
+solana-rpc-client = { workspace = true, optional = true }
+solana-signer = { workspace = true, optional = true }
+solana-transaction = { workspace = true, optional = true }
 thiserror.workspace = true

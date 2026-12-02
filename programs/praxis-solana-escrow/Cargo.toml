@@ -1,0 +1,12 @@
+[package]
+name = "praxis-solana-escrow"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Minimal Solana Escrow PDA program for Zcash <-> Solana Praxis VWE atomic swaps (Flow B, secp256k1_recover + Clock refund)"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.1"
