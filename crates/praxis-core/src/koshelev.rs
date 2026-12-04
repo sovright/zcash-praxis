@@ -6,6 +6,7 @@
 //! dispatches to Metal GPU (`ark_bn254_metal::koshelev_decompress_g1_triples`) when the
 //! `gpu` feature is enabled and a Metal device is available.
 
+use crate::MemoryPreset;
 use ark_bn254::{Fq, Fq2, Fr, G1Affine, G2Affine};
 #[cfg(not(feature = "gpu"))]
 use ark_ec::AffineRepr;
@@ -409,18 +410,29 @@ pub fn batch_enc1_koshelev_into(
     scalars: &[Fr],
     out: &mut Vec<u8>,
 ) -> Result<(), SerializationError> {
+    batch_enc1_koshelev_into_with(scalars, out, MemoryPreset::ENCRYPT_DEFAULT)
+}
+
+/// [`batch_enc1_koshelev_into`] for a stream: without the `gpu` feature the points come from
+/// the comb tables of a given memory preset.
+pub(crate) fn batch_enc1_koshelev_into_with(
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+    memory: MemoryPreset,
+) -> Result<(), SerializationError> {
     if !scalars.len().is_multiple_of(3) {
         return Err(SerializationError::InvalidData);
     }
     #[cfg(feature = "gpu")]
     {
+        let _ = memory;
         let backend = crate::gpu::GpuBackend::auto();
         crate::gpu::batch_enc1_koshelev_into(&backend, scalars, out)
     }
 
     #[cfg(not(feature = "gpu"))]
     {
-        let aff = crate::groups::Bn254Groups::batch_enc1_affine(scalars);
+        let aff = crate::groups::Bn254Groups::batch_enc1_affine_with(scalars, memory);
         compress_g1_triples_into(&aff, out)
     }
 }
@@ -534,15 +546,26 @@ pub fn batch_enc2_koshelev_into(
     scalars: &[Fr],
     out: &mut Vec<u8>,
 ) -> Result<(), SerializationError> {
-    #[cfg(feature = "gpu")]
+    batch_enc2_koshelev_into_with(scalars, out, MemoryPreset::ENCRYPT_DEFAULT)
+}
+
+/// [`batch_enc2_koshelev_into`] for a stream: off Metal the points come from the comb tables
+/// of a given memory preset, with the `gpu` feature too, where that is the faster path.
+pub(crate) fn batch_enc2_koshelev_into_with(
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+    memory: MemoryPreset,
+) -> Result<(), SerializationError> {
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     {
+        let _ = memory;
         let backend = crate::gpu::GpuBackend::auto();
         crate::gpu::batch_enc2_koshelev_into(&backend, scalars, out)
     }
 
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(not(all(feature = "gpu", target_os = "macos")))]
     {
-        let aff = crate::groups::Bn254Groups::batch_enc2_affine(scalars);
+        let aff = crate::groups::Bn254Groups::batch_enc2_affine_with(scalars, memory);
         compress_g2_into(&aff, out)
     }
 }

@@ -27,6 +27,7 @@ use crate::grid::{Cell, Leg, LegKind, TieIdx, cell_list, leg_list};
 use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups};
 use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::HonestWeights;
+use crate::memory::MemoryPreset;
 use crate::params::{CurveId, Params, i128_to_field, i128_to_fr};
 use crate::prof;
 use crate::published::{CrossIdx, count_g1, count_g1_for_columns, count_g2, count_g2_for_columns};
@@ -706,17 +707,25 @@ struct G1BatchWriter<'a, W: Write> {
     z: Vec<ark_bn254::Fq>,
     out: Vec<u8>,
     koshelev: bool,
+    memory: MemoryPreset,
 }
 
 impl<'a, W: Write> G1BatchWriter<'a, W> {
-    fn with_koshelev(w: &'a mut W, koshelev: bool) -> Self {
+    /// Writes ZCPX v5 Koshelev triples instead of plain compressed points.
+    fn with_koshelev(mut self, koshelev: bool) -> Self {
+        self.koshelev = koshelev;
+        self
+    }
+
+    fn new(w: &'a mut W, memory: MemoryPreset) -> Self {
         Self {
             w,
+            memory,
             exps: Vec::new(),
             proj: Vec::new(),
             z: Vec::new(),
             out: Vec::new(),
-            koshelev,
+            koshelev: false,
         }
     }
 
@@ -729,11 +738,12 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         if !self.koshelev {
             {
                 let _s = prof::span("enc.g1.fixed_base_encode");
-                Bn254Groups::batch_enc1_compressed_into(
+                Bn254Groups::batch_enc1_compressed_into_with(
                     &self.exps,
                     &mut self.proj,
                     &mut self.z,
                     &mut self.out,
+                    self.memory,
                 )
                 .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
             }
@@ -748,10 +758,12 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         if triples_len > 0 {
             {
                 let _s = prof::span("enc.g1.fixed_base_encode");
-                crate::koshelev::batch_enc1_koshelev_into(&self.exps[..triples_len], &mut self.out)
-                    .map_err(|e| {
-                        PraxisError::EncryptionError(format!("G1 Koshelev failed: {e}"))
-                    })?;
+                crate::koshelev::batch_enc1_koshelev_into_with(
+                    &self.exps[..triples_len],
+                    &mut self.out,
+                    self.memory,
+                )
+                .map_err(|e| PraxisError::EncryptionError(format!("G1 Koshelev failed: {e}")))?;
             }
             let _s = prof::span("enc.g1.write");
             self.w
@@ -767,11 +779,12 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
     fn flush_section(&mut self) -> Result<()> {
         self.flush()?;
         if !self.exps.is_empty() {
-            Bn254Groups::batch_enc1_compressed_into(
+            Bn254Groups::batch_enc1_compressed_into_with(
                 &self.exps,
                 &mut self.proj,
                 &mut self.z,
                 &mut self.out,
+                self.memory,
             )
             .map_err(|e| PraxisError::EncryptionError(format!("G1 tail serialize failed: {e}")))?;
             self.w
@@ -836,12 +849,14 @@ struct G2BatchWriter<'a, W: Write> {
     z: Vec<ark_bn254::Fq2>,
     out: Vec<u8>,
     koshelev: bool,
+    memory: MemoryPreset,
 }
 
 impl<'a, W: Write> G2BatchWriter<'a, W> {
-    fn with_koshelev(w: &'a mut W, koshelev: bool) -> Self {
+    fn with_koshelev(w: &'a mut W, memory: MemoryPreset, koshelev: bool) -> Self {
         Self {
             w,
+            memory,
             exps: Vec::new(),
             proj: Vec::new(),
             z: Vec::new(),
@@ -857,15 +872,19 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
         {
             let _s = prof::span("enc.g2.fixed_base_encode");
             if self.koshelev {
-                crate::koshelev::batch_enc2_koshelev_into(&self.exps, &mut self.out).map_err(
-                    |e| PraxisError::EncryptionError(format!("G2 Koshelev failed: {e}")),
-                )?;
+                crate::koshelev::batch_enc2_koshelev_into_with(
+                    &self.exps,
+                    &mut self.out,
+                    self.memory,
+                )
+                .map_err(|e| PraxisError::EncryptionError(format!("G2 Koshelev failed: {e}")))?;
             } else {
-                Bn254Groups::batch_enc2_compressed_into(
+                Bn254Groups::batch_enc2_compressed_into_with(
                     &self.exps,
                     &mut self.proj,
                     &mut self.z,
                     &mut self.out,
+                    self.memory,
                 )
                 .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))?;
             }
@@ -1769,7 +1788,16 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     seed: Seed,
     coins: &Coins,
 ) -> Result<Header> {
-    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, coins), Bn254Rows::Full)
+    encrypt_bn254_rows(
+        w,
+        pp,
+        form_oracle,
+        kdf,
+        msg,
+        (seed, coins),
+        Bn254Rows::Full,
+        MemoryPreset::ENCRYPT_DEFAULT,
+    )
 }
 
 /// Deterministic raw ZCPX v3 encryption with explicit randomness. For fixed coins, the
@@ -1784,7 +1812,16 @@ pub fn encrypt_streaming_bn254_compact_with_coins<W: Write, H: FormOracle, K: Kd
     coins: &Coins,
 ) -> Result<Header> {
     let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
-    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, coins), rows)
+    encrypt_bn254_rows(
+        w,
+        pp,
+        form_oracle,
+        kdf,
+        msg,
+        (seed, coins),
+        rows,
+        MemoryPreset::ENCRYPT_DEFAULT,
+    )
 }
 
 /// Deterministic raw ZCPX v5 encryption with explicit randomness: compact column projection
@@ -1799,9 +1836,20 @@ pub fn encrypt_streaming_bn254_koshelev_with_coins<W: Write, H: FormOracle, K: K
     coins: &Coins,
 ) -> Result<Header> {
     let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
-    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, coins), rows)
+    encrypt_bn254_rows(
+        w,
+        pp,
+        form_oracle,
+        kdf,
+        msg,
+        (seed, coins),
+        rows,
+        MemoryPreset::ENCRYPT_DEFAULT,
+    )
 }
 
+// `memory` sizes the fixed-base tables; the bytes written do not depend on it.
+#[allow(clippy::too_many_arguments)]
 fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -1810,6 +1858,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     msg: &Msg,
     randomness: (Seed, &Coins),
     rows: Bn254Rows,
+    memory: MemoryPreset,
 ) -> Result<Header> {
     let (seed, coins) = randomness;
     let p = &pp.params;
@@ -1845,7 +1894,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let s_g1 = prof::span("enc.g1");
     let s_ph = prof::span("enc.g1.L1");
     let koshelev = rows.is_koshelev();
-    let mut g1_writer = G1BatchWriter::with_koshelev(w, koshelev);
+    let mut g1_writer = G1BatchWriter::new(w, memory).with_koshelev(koshelev);
     let y_slice = &coins.y[..n_cols];
     let sum_y: Fr = y_slice.iter().copied().sum();
     let mut tot_l1_exps = Vec::with_capacity(p.k1);
@@ -1929,7 +1978,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let tau_u_e1p = coins.s.tau.pow([(p.u * p.e1p) as u64]);
 
     let s_g2 = prof::span("enc.g2");
-    let mut g2_writer = G2BatchWriter::with_koshelev(w, koshelev);
+    let mut g2_writer = G2BatchWriter::with_koshelev(w, memory, koshelev);
     for sector_scale in [Fr::one(), coins.s.alpha] {
         // R1 rows
         let s_ph = prof::span("enc.g2.R1");
@@ -2062,7 +2111,29 @@ pub fn encrypt_streaming_bn254<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     msg: &Msg,
     rng: &mut R,
 ) -> Result<Header> {
-    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, Bn254Rows::Full)
+    encrypt_streaming_bn254_with_memory(
+        w,
+        pp,
+        form_oracle,
+        kdf,
+        msg,
+        rng,
+        MemoryPreset::ENCRYPT_DEFAULT,
+    )
+}
+
+/// [`encrypt_streaming_bn254`] with an explicit [`MemoryPreset`] for the fixed-base tables.
+/// The ciphertext bytes do not depend on the preset.
+pub fn encrypt_streaming_bn254_with_memory<W: Write, H: FormOracle, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+    memory: MemoryPreset,
+) -> Result<Header> {
+    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, Bn254Rows::Full, memory)
 }
 
 /// Randomized ZCPX v3 encryption for a BN254 relation, preserving full-size cryptographic
@@ -2075,8 +2146,15 @@ pub fn encrypt_streaming_bn254_compact<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     msg: &Msg,
     rng: &mut R,
 ) -> Result<Header> {
-    let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
-    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, rows)
+    encrypt_streaming_bn254_compact_with_memory(
+        w,
+        pp,
+        form_oracle,
+        kdf,
+        msg,
+        rng,
+        MemoryPreset::ENCRYPT_DEFAULT,
+    )
 }
 
 /// Randomized ZCPX v5 encryption for a BN254 relation: compact column projection plus
@@ -2089,10 +2167,48 @@ pub fn encrypt_streaming_bn254_koshelev<W: Write, H: FormOracle, K: Kdf, R: Rng>
     msg: &Msg,
     rng: &mut R,
 ) -> Result<Header> {
-    let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
-    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, rows)
+    encrypt_streaming_bn254_koshelev_with_memory(
+        w,
+        pp,
+        form_oracle,
+        kdf,
+        msg,
+        rng,
+        MemoryPreset::ENCRYPT_DEFAULT,
+    )
 }
 
+/// [`encrypt_streaming_bn254_koshelev`] with an explicit [`MemoryPreset`] for the fixed-base
+/// tables. The ciphertext bytes do not depend on the preset.
+pub fn encrypt_streaming_bn254_koshelev_with_memory<W: Write, H: FormOracle, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+    memory: MemoryPreset,
+) -> Result<Header> {
+    let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
+    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, rows, memory)
+}
+
+/// [`encrypt_streaming_bn254_compact`] with an explicit [`MemoryPreset`] for the fixed-base
+/// tables. The ciphertext bytes do not depend on the preset.
+pub fn encrypt_streaming_bn254_compact_with_memory<W: Write, H: FormOracle, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+    memory: MemoryPreset,
+) -> Result<Header> {
+    let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
+    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, rows, memory)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encrypt_bn254_randomized<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -2101,11 +2217,12 @@ fn encrypt_bn254_randomized<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     msg: &Msg,
     rng: &mut R,
     rows: Bn254Rows,
+    memory: MemoryPreset,
 ) -> Result<Header> {
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
     let coins = Coins::sample_valid_sparse(pp, rng);
-    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, &coins), rows)
+    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, &coins), rows, memory)
 }
 
 /// Options controlling optional fast-paths during streaming BN254 decryption.
@@ -4643,6 +4760,26 @@ mod tests {
         .unwrap()
         .expect("streaming decrypt must recover exact message");
         assert_eq!(recovered, msg);
+
+        // No memory preset changes the ciphertext.
+        for memory in MemoryPreset::ALL {
+            let mut bytes = Vec::new();
+            encrypt_bn254_rows(
+                &mut bytes,
+                &pp_sparse,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &msg,
+                (seed, &coins),
+                Bn254Rows::Full,
+                memory,
+            )
+            .unwrap();
+            assert!(
+                bytes == streamed_bytes,
+                "ciphertext differs at memory={memory}"
+            );
+        }
     }
 
     #[test]

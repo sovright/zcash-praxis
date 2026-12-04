@@ -22,9 +22,10 @@ use ark_snark::SNARK;
 use group::Group;
 use pasta_curves::pallas;
 use praxis_core::{
-    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, CurveId, Msg, Params, PraxisError,
-    Relation, RowPoints, SparsePublicParams, SparseQap, WIRE_VERSION_V2, decrypt_streaming_bn254,
-    encrypt_streaming_bn254, find_t_kangaroo_parallel, params_fingerprint_v2,
+    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, CurveId, MemoryPreset, Msg, Params,
+    PraxisError, Relation, RowPoints, SparsePublicParams, SparseQap, WIRE_VERSION_V2,
+    decrypt_streaming_bn254, encrypt_streaming_bn254, encrypt_streaming_bn254_with_memory,
+    find_t_kangaroo_parallel, params_fingerprint_v2,
     published::{count_g1, count_g2},
     read_ciphertext_bn254,
     wire::WIRE_MAGIC,
@@ -102,6 +103,7 @@ CORE COMMANDS:
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
     prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--in-memory] [--skip-g2-subgroup] [--keep-files] [--json]
              [--profile] [--ct-dir <DIR>] [--reuse-ct] [--skip-decrypt] [--hash-ct]
+             [--encrypt-memory <low|medium|high>]
                              Run streaming WE end-to-end. --compact omits public padding in ZCPX v3;
                              --koshelev uses ZCPX v5 (compact columns + Koshelev 3-point G1 records).
                              --in-memory keeps the ciphertext in RAM (zero disk I/O); --skip-g2-subgroup
@@ -109,6 +111,9 @@ CORE COMMANDS:
                              --compact-miller uses fewer witness variables in the main benchmark.
                              --inverse-miller selects the original reciprocal layout.
                              padded-fr2 runs the medium relation in the full main parameters.
+                             Memory traded for speed:
+                               --encrypt-memory  fixed-base tables: low ~10 MiB,
+                                                 medium ~30 MiB, high ~100 MiB (default)
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
                              end-to-end on real BN254 pairings with negative tamper tests
@@ -1114,6 +1119,9 @@ struct ProdE2eTierReport {
     setup_cpu_s: f64,
     encrypt_cpu_s: f64,
     decrypt_cpu_s: f64,
+    encrypt_memory: &'static str,
+    /// Size of the CPU fixed-base tables; `null` when the ciphertext was reused.
+    encrypt_table_bytes: Option<u64>,
     peak_rss_mib: f64,
     threads: usize,
     profile: Vec<ProfEntry>,
@@ -1185,7 +1193,6 @@ impl<T: std::io::Write> std::io::Write for TimedIo<T> {
     }
 }
 
-#[derive(Default)]
 struct ProdE2eOptions {
     compact: bool,
     koshelev: bool,
@@ -1202,6 +1209,26 @@ struct ProdE2eOptions {
     reuse_ct: bool,
     skip_decrypt: bool,
     hash_ct: bool,
+    /// Size of the fixed-base tables encryption builds.
+    encrypt_memory: MemoryPreset,
+}
+
+impl Default for ProdE2eOptions {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            koshelev: false,
+            in_memory: false,
+            skip_g2_subgroup: false,
+            keep_files: false,
+            json_out: false,
+            ct_dir: None,
+            reuse_ct: false,
+            skip_decrypt: false,
+            hash_ct: false,
+            encrypt_memory: MemoryPreset::ENCRYPT_DEFAULT,
+        }
+    }
 }
 
 fn run_prod_e2e_tier(
@@ -1310,6 +1337,18 @@ fn run_prod_e2e_tier(
         }
         _ => false,
     };
+    let encrypt_table_bytes = (!reuse_ct).then(|| options.encrypt_memory.encrypt_table_bytes());
+    if !json_out {
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        if let Some(bytes) = encrypt_table_bytes {
+            println!(
+                "  Encrypt memory   : {} ({:.0} MiB fixed-base tables)",
+                options.encrypt_memory,
+                mib(bytes)
+            );
+        }
+        let _ = std::io::stdout().flush();
+    }
     let mut rng = StdRng::seed_from_u64(0x2026_100B ^ (params.n_vars as u64));
     let mut secret_msg: Msg = [0u8; 32];
     rng.fill_bytes(&mut secret_msg);
@@ -1324,18 +1363,21 @@ fn run_prod_e2e_tier(
     let c_enc = process_usage().cpu_secs;
     if in_memory {
         let _s = prof::span("enc");
-        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _, _) -> _, _) = if koshelev {
             (
-                praxis_core::encrypt_streaming_bn254_koshelev,
+                praxis_core::encrypt_streaming_bn254_koshelev_with_memory,
                 "encrypt_streaming_bn254_koshelev",
             )
         } else if compact {
             (
-                praxis_core::encrypt_streaming_bn254_compact,
+                praxis_core::encrypt_streaming_bn254_compact_with_memory,
                 "encrypt_streaming_bn254_compact",
             )
         } else {
-            (encrypt_streaming_bn254, "encrypt_streaming_bn254")
+            (
+                encrypt_streaming_bn254_with_memory,
+                "encrypt_streaming_bn254",
+            )
         };
         encrypt(
             &mut mem_buf,
@@ -1344,6 +1386,7 @@ fn run_prod_e2e_tier(
             &Blake3Kdf,
             &secret_msg,
             &mut rng,
+            options.encrypt_memory,
         )
         .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
     } else if !reuse_ct {
@@ -1351,18 +1394,21 @@ fn run_prod_e2e_tier(
         let file = fs::File::create(&tmp_path)
             .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, TimedIo(file));
-        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _, _) -> _, _) = if koshelev {
             (
-                praxis_core::encrypt_streaming_bn254_koshelev,
+                praxis_core::encrypt_streaming_bn254_koshelev_with_memory,
                 "encrypt_streaming_bn254_koshelev",
             )
         } else if compact {
             (
-                praxis_core::encrypt_streaming_bn254_compact,
+                praxis_core::encrypt_streaming_bn254_compact_with_memory,
                 "encrypt_streaming_bn254_compact",
             )
         } else {
-            (encrypt_streaming_bn254, "encrypt_streaming_bn254")
+            (
+                encrypt_streaming_bn254_with_memory,
+                "encrypt_streaming_bn254",
+            )
         };
         encrypt(
             &mut writer,
@@ -1371,6 +1417,7 @@ fn run_prod_e2e_tier(
             &Blake3Kdf,
             &secret_msg,
             &mut rng,
+            options.encrypt_memory,
         )
         .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
         writer
@@ -1549,6 +1596,8 @@ fn run_prod_e2e_tier(
         setup_cpu_s,
         encrypt_cpu_s,
         decrypt_cpu_s,
+        encrypt_memory: options.encrypt_memory.name(),
+        encrypt_table_bytes,
         peak_rss_mib: process_usage().peak_rss_mib,
         threads: rayon::current_num_threads(),
         profile: prof::take()
@@ -1621,6 +1670,9 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "--reuse-ct" => options.reuse_ct = true,
             "--skip-decrypt" => options.skip_decrypt = true,
             "--hash-ct" => options.hash_ct = true,
+            "--encrypt-memory" => {
+                options.encrypt_memory = req_opt(args.next(), "--encrypt-memory")?.parse()?
+            }
             "--profile" => praxis_core::prof::set_enabled(true),
             other => return Err(format!("unknown option '{other}' for prod-e2e")),
         }
