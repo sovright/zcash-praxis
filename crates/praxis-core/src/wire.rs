@@ -1549,14 +1549,48 @@ fn fold_g2_row<R: Read>(
     x: &[Fr],
     chunk_buf: &mut [u8],
     checker: &mut G2SubgroupChecker,
+    skip_subgroup_check: bool,
 ) -> Result<G2Projective> {
+    #[cfg(feature = "gpu")]
+    if x.len() >= PAR_FOLD_THRESHOLD
+        && let Some(ctx) = crate::gpu::GpuContext::global()
+    {
+        debug_assert!(x.iter().all(|bit| bit.is_zero() || bit.is_one()));
+        let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+        let mut acc = G2Projective::zero();
+        for bits in x.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
+            let raw = &mut chunk_buf[..bits.len() * BN254_G2_COMPRESSED_BYTES];
+            r.read_exact(raw)
+                .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
+            let mut selected = Vec::with_capacity(bits.len() * BN254_G2_COMPRESSED_BYTES);
+            for (slot, bit) in raw.chunks_exact(BN254_G2_COMPRESSED_BYTES).zip(bits) {
+                if !bit.is_zero() {
+                    selected.extend_from_slice(slot);
+                }
+            }
+            if !selected.is_empty() {
+                let pts = crate::gpu::batch_decompress_g2(&backend, &selected)
+                    .map_err(|e| PraxisError::DecryptionError(format!("invalid G2 point: {e}")))?;
+                if !skip_subgroup_check {
+                    checker.record_slice(&pts);
+                }
+                acc += pts.par_iter().sum::<G2Projective>();
+            }
+        }
+        return Ok(acc);
+    }
+
     fold_checked_row(
         r,
         x,
         chunk_buf,
         BN254_G2_COMPRESSED_BYTES,
         decode_g2,
-        |points| checker.record_slice(points),
+        |points| {
+            if !skip_subgroup_check {
+                checker.record_slice(points);
+            }
+        },
     )
 }
 
@@ -1970,6 +2004,29 @@ fn encrypt_bn254_randomized<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, &coins), rows)
 }
 
+/// Options controlling optional fast-paths during streaming BN254 decryption.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecryptOptions {
+    /// Skip batched `G2` prime-order subgroup validation. Only safe when the ciphertext is
+    /// known to be honestly generated (e.g., verified via `zk-PoCE` / trusted benchmark).
+    pub skip_g2_subgroup_check: bool,
+    /// When the witness has more ones than zeros on a full-width stream, fold the `0`-bit
+    /// positions and subtract from the published `totL1`/`totL2`/`totR1`/`totR2` totals,
+    /// capping row decompression at <= 50% of columns.
+    pub use_complement_sums: bool,
+}
+
+impl DecryptOptions {
+    /// Fast-path profile for honestly generated / `zk-PoCE`-verified ciphertexts
+    /// (matches Section 7.2 of the Praxis paper).
+    pub const fn fast_honest() -> Self {
+        Self {
+            skip_g2_subgroup_check: true,
+            use_complement_sums: true,
+        }
+    }
+}
+
 /// True constant-memory streaming BN254 decryption directly from any `Read` source.
 ///
 /// Folds every `G1` and `G2` ciphertext block on the fly into witness projections and
@@ -1982,7 +2039,27 @@ pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     kdf: &K,
     x: &[Fr],
 ) -> Result<Option<Msg>> {
-    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, Bn254Rows::Full)
+    decrypt_bn254_rows(
+        r,
+        pp,
+        form_oracle,
+        kdf,
+        x,
+        Bn254Rows::Full,
+        DecryptOptions::default(),
+    )
+}
+
+/// Streaming BN254 ZCPX v1 decryption with explicit `DecryptOptions`.
+pub fn decrypt_streaming_bn254_with_options<R: Read, H: FormOracle, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Fr],
+    options: DecryptOptions,
+) -> Result<Option<Msg>> {
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, Bn254Rows::Full, options)
 }
 
 /// Open a raw ZCPX v3 stream. Supply the full-length witness accepted by the original
@@ -1996,7 +2073,28 @@ pub fn decrypt_streaming_bn254_compact<R: Read, H: FormOracle, K: Kdf>(
     x: &[Fr],
 ) -> Result<Option<Msg>> {
     let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
-    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows)
+    decrypt_bn254_rows(
+        r,
+        pp,
+        form_oracle,
+        kdf,
+        x,
+        rows,
+        DecryptOptions::default(),
+    )
+}
+
+/// Streaming BN254 ZCPX v3 decryption with explicit `DecryptOptions`.
+pub fn decrypt_streaming_bn254_compact_with_options<R: Read, H: FormOracle, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Fr],
+    options: DecryptOptions,
+) -> Result<Option<Msg>> {
+    let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows, options)
 }
 
 /// Open a raw ZCPX v5 stream (compact columns + Koshelev 3-point `G1` batch records).
@@ -2008,7 +2106,28 @@ pub fn decrypt_streaming_bn254_koshelev<R: Read, H: FormOracle, K: Kdf>(
     x: &[Fr],
 ) -> Result<Option<Msg>> {
     let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
-    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows)
+    decrypt_bn254_rows(
+        r,
+        pp,
+        form_oracle,
+        kdf,
+        x,
+        rows,
+        DecryptOptions::default(),
+    )
+}
+
+/// Streaming BN254 ZCPX v5 decryption with explicit `DecryptOptions`.
+pub fn decrypt_streaming_bn254_koshelev_with_options<R: Read, H: FormOracle, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Fr],
+    options: DecryptOptions,
+) -> Result<Option<Msg>> {
+    let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows, options)
 }
 
 fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
@@ -2018,6 +2137,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     kdf: &K,
     x: &[Fr],
     rows: Bn254Rows,
+    options: DecryptOptions,
 ) -> Result<Option<Msg>> {
     let p = &pp.params;
     p.validate_bounds()?;
@@ -2059,27 +2179,59 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
 
     // 1. Stream G1 block using bounded <= 512 KiB row-fold and <= 1.1 MiB MSM chunks
     let koshelev = rows.is_koshelev();
+    let ones_count = x_slice.iter().filter(|v| !v.is_zero()).count();
+    let use_complement =
+        options.use_complement_sums && n_cols == p.n_vars + 1 && ones_count > n_cols / 2;
+    let x_comp: Vec<Fr> = if use_complement {
+        x_slice
+            .iter()
+            .map(|v| if v.is_zero() { Fr::one() } else { Fr::zero() })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fold_bits = if use_complement {
+        x_comp.as_slice()
+    } else {
+        x_slice
+    };
+
     let mut g1_chunk_buf =
         vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G1_COMPRESSED_BYTES];
     let mut l1_x = Vec::with_capacity(p.k1);
     for _ in 0..p.k1 {
         let row = if koshelev {
-            fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)?
+            fold_g1_row_koshelev(r, fold_bits, &mut g1_chunk_buf)?
         } else {
-            fold_g1_row(r, x_slice, &mut g1_chunk_buf)?
+            fold_g1_row(r, fold_bits, &mut g1_chunk_buf)?
         };
         l1_x.push(row);
     }
     let mut l2_x = Vec::with_capacity(p.k1);
     for _ in 0..p.k1 {
         let row = if koshelev {
-            fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)?
+            fold_g1_row_koshelev(r, fold_bits, &mut g1_chunk_buf)?
         } else {
-            fold_g1_row(r, x_slice, &mut g1_chunk_buf)?
+            fold_g1_row(r, fold_bits, &mut g1_chunk_buf)?
         };
         l2_x.push(row);
     }
-    skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
+    if use_complement {
+        let tot_bytes = 2 * p.k1 * BN254_G1_COMPRESSED_BYTES;
+        let mut tot_raw = vec![0u8; tot_bytes];
+        r.read_exact(&mut tot_raw).map_err(io_err)?;
+        let tot_pts = if koshelev {
+            deser_g1_koshelev_chunk(&tot_raw)?
+        } else {
+            deser_g1_chunk(&tot_raw)?
+        };
+        for k1 in 0..p.k1 {
+            l1_x[k1] = G1Projective::from(tot_pts[k1]) - l1_x[k1];
+            l2_x[k1] = G1Projective::from(tot_pts[p.k1 + k1]) - l2_x[k1];
+        }
+    } else {
+        skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
+    }
 
     // Stream QP[a] in bounded chunks and accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM
     let msm_chunk_pts = if koshelev {
@@ -2205,20 +2357,47 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     let mut g2_col_pts = Vec::new();
     let mut g2_scalars = Vec::new();
 
+    let skip_g2_sg = options.skip_g2_subgroup_check;
     let mut eval_sector = |r: &mut R| -> Result<(PairingOutput<Bn254>, PairingOutput<Bn254>)> {
         let mut r1_x = Vec::with_capacity(legs.len());
         for _ in 0..legs.len() {
-            r1_x.push(fold_g2_row(r, x_slice, &mut g2_chunk_buf, &mut g2_checker)?);
+            r1_x.push(fold_g2_row(
+                r,
+                fold_bits,
+                &mut g2_chunk_buf,
+                &mut g2_checker,
+                skip_g2_sg,
+            )?);
         }
         let mut r2_x = Vec::with_capacity(legs.len());
         for _ in 0..legs.len() {
-            r2_x.push(fold_g2_row(r, x_slice, &mut g2_chunk_buf, &mut g2_checker)?);
+            r2_x.push(fold_g2_row(
+                r,
+                fold_bits,
+                &mut g2_chunk_buf,
+                &mut g2_checker,
+                skip_g2_sg,
+            )?);
         }
-        skip_exact(
-            r,
-            2 * legs.len() * BN254_G2_COMPRESSED_BYTES,
-            &mut skip_scratch,
-        )?;
+        if use_complement {
+            let tot_bytes = 2 * legs.len() * BN254_G2_COMPRESSED_BYTES;
+            g2_raw_buf.resize(tot_bytes, 0);
+            r.read_exact(&mut g2_raw_buf[..tot_bytes]).map_err(io_err)?;
+            let tot_pts = deser_g2_chunk_unchecked(&g2_raw_buf[..tot_bytes])?;
+            if !skip_g2_sg {
+                g2_checker.record_slice(&tot_pts);
+            }
+            for l in 0..legs.len() {
+                r1_x[l] = G2Projective::from(tot_pts[l]) - r1_x[l];
+                r2_x[l] = G2Projective::from(tot_pts[legs.len() + l]) - r2_x[l];
+            }
+        } else {
+            skip_exact(
+                r,
+                2 * legs.len() * BN254_G2_COMPRESSED_BYTES,
+                &mut skip_scratch,
+            )?;
+        }
 
         // Fold QB directly into qb_key[j] and qb_other[j], skipping zero-weight cells
         let mut qb_key = vec![G2Projective::zero(); p.mq];
@@ -2419,7 +2598,9 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         }
 
         // Verify batched 128-bit RLC G2 subgroup check for the entire sector before multi_pairing
-        g2_checker.verify_and_reset()?;
+        if !skip_g2_sg {
+            g2_checker.verify_and_reset()?;
+        }
 
         // Assemble G2 inputs for Lambda (2*K1 + 2*Mq + Wr + 1 pairings total) and Psi (K1 pairings)
         let mut g2_lam = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);

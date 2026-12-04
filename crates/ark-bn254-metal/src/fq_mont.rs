@@ -217,6 +217,17 @@ impl GpuG2Affine {
             },
         }
     }
+
+    /// Convert a GPU-decompressed `G2` point into `G2Affine`, returning `None` if the
+    /// GPU flagged the input as invalid (`infinity > 1`).
+    #[inline]
+    pub fn to_affine_checked(self) -> Option<G2Affine> {
+        match self.infinity {
+            0 => Some(G2Affine::new_unchecked(self.x.to_fq2(), self.y.to_fq2())),
+            1 => Some(G2Affine::identity()),
+            _ => None,
+        }
+    }
 }
 
 /// Jacobian projective `G2` point in Montgomery form.

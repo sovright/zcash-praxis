@@ -594,6 +594,284 @@ fn find_t_xtr_bsgs_gpu(
     Some(None)
 }
 
+/// Precomputed XTR baby-step table (plus GPU Bloom filter bitmap on macOS) built from
+/// `base` alone, allowing decryption to overlap baby-step construction with `Alpha`-sector
+/// decompression and pairings (matching Figure 11 of the Praxis paper).
+pub struct XtrBabyPrecomp {
+    base: Fq12,
+    m_baby: usize,
+    table: XtrBabyTable,
+    #[cfg(target_os = "macos")]
+    gpu_bitmap: Option<(super::metal_backend::SharedMetalBuffer, u64)>,
+}
+
+// SAFETY: `SharedMetalBuffer` holds an immutable GPU bitmap buffer after `xtr_generate_baby_steps`
+// finishes (`waitUntilCompleted`); it is only read during giant-step filtering.
+unsafe impl Send for XtrBabyPrecomp {}
+unsafe impl Sync for XtrBabyPrecomp {}
+
+impl XtrBabyPrecomp {
+    /// Build the XTR baby-step table for `(base, max_abs)`. Returns `None` if `base` is
+    /// trivial, not unitary, or `max_abs` exceeds the BSGS regime (`> 2^62`).
+    pub fn build(
+        backend: &GpuBackend,
+        base: &PairingOutput<Bn254>,
+        max_abs: u128,
+    ) -> Option<Self> {
+        if base.0.is_one() || max_abs == 0 || max_abs > (1u128 << 62) || !is_unitary_fq12(&base.0)
+        {
+            return None;
+        }
+        let max_m = 1usize << max_baby_bits();
+        let m_baby = (((max_abs as f64) / 2.0).sqrt().ceil() as usize).clamp(16, max_m);
+        let baby_count = m_baby + 1;
+        let base_coeffs_fq = xtr_charpoly_coeffs(base.0);
+
+        #[cfg(target_os = "macos")]
+        if max_abs > 65_536
+            && let GpuBackend::Device(ctx) = backend
+        {
+            let base_coeffs = GpuXtrCoeffs {
+                k: base_coeffs_fq.map(GpuU256::from_fq),
+            };
+            let n_baby_lanes = (baby_count / 64).clamp(1, 16_384);
+            let baby_steps_per_lane = baby_count.div_ceil(n_baby_lanes).max(12);
+            let baby_lane_stride = fq12_pow_u128(base.0, baby_steps_per_lane as u128);
+            let n_cpu = rayon::current_num_threads().max(1);
+            let baby_chunk = n_baby_lanes.div_ceil(n_cpu);
+            let baby_seeds: Vec<GpuXtrSeed> = (0..n_cpu)
+                .into_par_iter()
+                .flat_map(|cid| {
+                    let start_lane = cid * baby_chunk;
+                    let end_lane = (start_lane + baby_chunk).min(n_baby_lanes);
+                    let mut local = Vec::with_capacity(end_lane.saturating_sub(start_lane));
+                    if start_lane < end_lane {
+                        let mut cur_pt =
+                            fq12_pow_u128(base.0, (start_lane * baby_steps_per_lane) as u128);
+                        for _ in start_lane..end_lane {
+                            let w_fq = make_seed_fq(cur_pt, base.0);
+                            local.push(GpuXtrSeed {
+                                w: w_fq.map(GpuU256::from_fq),
+                                pos: 0,
+                                _pad: 0,
+                            });
+                            cur_pt *= baby_lane_stride;
+                        }
+                    }
+                    local
+                })
+                .collect();
+
+            let bitmap_bits = (baby_count.saturating_mul(32))
+                .next_power_of_two()
+                .clamp(1024, 1 << 30);
+            let bitmap_words = bitmap_bits / 32;
+            let bitmap_mask = (bitmap_bits as u64) - 1;
+
+            if let Some((mut baby_fps, bitmap_buf)) = ctx.metal.xtr_generate_baby_steps(
+                &baby_seeds,
+                base_coeffs,
+                baby_steps_per_lane as u32,
+                bitmap_words,
+            ) {
+                baby_fps.truncate(baby_count);
+                let table = XtrBabyTable::from_fps(&baby_fps);
+                return Some(Self {
+                    base: base.0,
+                    m_baby,
+                    table,
+                    gpu_bitmap: Some((bitmap_buf, bitmap_mask)),
+                });
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = backend;
+
+        // CPU baby-step generation fallback
+        let n_threads = rayon::current_num_threads().max(1);
+        let baby_fps: Vec<u64> = if baby_count < 4096 {
+            let mut w = make_seed_fq(Fq12::one(), base.0);
+            let mut pos = 0usize;
+            let mut out = Vec::with_capacity(baby_count);
+            for &v in w.iter().take(baby_count) {
+                out.push(xtr_fingerprint_fq(&v));
+            }
+            for _ in 12..baby_count {
+                let v = xtr_step_cpu(&mut w, &mut pos, &base_coeffs_fq);
+                out.push(xtr_fingerprint_fq(&v));
+            }
+            out
+        } else {
+            let chunk = baby_count.div_ceil(n_threads).max(12);
+            let n_chunks = baby_count.div_ceil(chunk);
+            let chunk_vecs: Vec<Vec<u64>> = (0..n_chunks)
+                .into_par_iter()
+                .map(|cid| {
+                    let start = cid * chunk;
+                    let len = (baby_count - start).min(chunk);
+                    let start_pt = fq12_pow_u128(base.0, start as u128);
+                    let mut w = make_seed_fq(start_pt, base.0);
+                    let mut pos = 0usize;
+                    let mut local = Vec::with_capacity(len);
+                    for &v in w.iter().take(len) {
+                        local.push(xtr_fingerprint_fq(&v));
+                    }
+                    for _ in 12..len {
+                        let v = xtr_step_cpu(&mut w, &mut pos, &base_coeffs_fq);
+                        local.push(xtr_fingerprint_fq(&v));
+                    }
+                    local
+                })
+                .collect();
+            let mut all = Vec::with_capacity(baby_count);
+            for v in chunk_vecs {
+                all.extend_from_slice(&v);
+            }
+            all
+        };
+
+        Some(Self {
+            base: base.0,
+            m_baby,
+            table: XtrBabyTable::from_fps(&baby_fps),
+            #[cfg(target_os = "macos")]
+            gpu_bitmap: None,
+        })
+    }
+
+    /// Run outward-from-center giant steps against this precomputed baby-step table.
+    pub fn search(
+        self,
+        backend: &GpuBackend,
+        target: &PairingOutput<Bn254>,
+        max_abs: u128,
+    ) -> Option<i128> {
+        if target.0.is_one() {
+            return Some(0);
+        }
+        if max_abs == 0 || !is_unitary_fq12(&target.0) {
+            return None;
+        }
+        let target_fq = &target.0;
+        let base_fq = &self.base;
+        let m_baby = self.m_baby;
+        let table = &self.table;
+
+        #[cfg(target_os = "macos")]
+        if let (GpuBackend::Device(ctx), Some((bitmap_buf, bitmap_mask))) =
+            (backend, self.gpu_bitmap)
+        {
+            let stride = (2u128 * (m_baby as u128)) + 1;
+            let max_k = max_abs.div_ceil(stride) + 1;
+            let g_step = unitary_inv(&fq12_pow_u128(*base_fq, stride));
+            let target_inv = unitary_inv(target_fq);
+
+            let half_lanes = (max_k as usize).clamp(1, 8_192);
+            let n_giant_lanes = 2 * half_lanes;
+            let g_lane = fq12_pow_u128(g_step, half_lanes as u128);
+            let giant_coeffs_fq = xtr_charpoly_coeffs(g_lane);
+            let giant_coeffs = GpuXtrCoeffs {
+                k: giant_coeffs_fq.map(GpuU256::from_fq),
+            };
+
+            let n_cpu = rayon::current_num_threads().max(1);
+            let giant_chunk = half_lanes.div_ceil(n_cpu);
+            let giant_seeds: Vec<GpuXtrSeed> = (0..n_cpu)
+                .into_par_iter()
+                .flat_map(|cid| {
+                    let start_l = cid * giant_chunk;
+                    let end_l = (start_l + giant_chunk).min(half_lanes);
+                    let mut local = Vec::with_capacity(2 * end_l.saturating_sub(start_l));
+                    if start_l < end_l {
+                        let g_pow = fq12_pow_u128(g_step, start_l as u128);
+                        let mut pos_pt = *target_fq * g_pow;
+                        let mut neg_pt = target_inv * g_pow;
+                        for _ in start_l..end_l {
+                            local.push(GpuXtrSeed {
+                                w: make_seed_fq(pos_pt, g_lane).map(GpuU256::from_fq),
+                                pos: 0,
+                                _pad: 0,
+                            });
+                            local.push(GpuXtrSeed {
+                                w: make_seed_fq(neg_pt, g_lane).map(GpuU256::from_fq),
+                                pos: 0,
+                                _pad: 0,
+                            });
+                            pos_pt *= g_step;
+                            neg_pt *= g_step;
+                        }
+                    }
+                    local
+                })
+                .collect();
+
+            let total_steps_per_lane = max_k.div_ceil(half_lanes as u128);
+            let steps_per_dispatch = (total_steps_per_lane as u32).clamp(12, 2048);
+            let candidates_per_dispatch = n_giant_lanes * (steps_per_dispatch as usize);
+            let max_hits = (candidates_per_dispatch / 16).clamp(65_536, 4_194_304);
+
+            if let Some(session) = ctx.metal.create_xtr_giant_session(
+                &giant_seeds,
+                giant_coeffs,
+                bitmap_buf,
+                bitmap_mask,
+                steps_per_dispatch,
+                max_hits,
+            ) {
+                let mut wave_step_base: u128 = 0;
+                let mut wave: u64 = 0;
+                while wave_step_base < total_steps_per_lane {
+                    let emit_initial = wave == 0;
+                    let Some((hits, _)) = ctx.metal.step_xtr_giant_session(&session, emit_initial)
+                    else {
+                        break;
+                    };
+                    for h in hits {
+                        let l = (h.lane_id / 2) as u128;
+                        let is_neg = (h.lane_id & 1) == 1;
+                        let global_step = wave_step_base + (h.step_in_lane as u128);
+                        let k = l + global_step * (half_lanes as u128);
+                        if k > max_k {
+                            continue;
+                        }
+                        let signed_k = if is_neg { -(k as i128) } else { k as i128 };
+                        let mut found_t = None;
+                        table.probe(h.fp, |j| {
+                            let center = signed_k * (stride as i128);
+                            let t_pos = center + (j as i128);
+                            if verify_candidate(target_fq, base_fq, max_abs, t_pos) {
+                                found_t = Some(t_pos);
+                                return true;
+                            }
+                            if j != 0 {
+                                let t_neg = center - (j as i128);
+                                if verify_candidate(target_fq, base_fq, max_abs, t_neg) {
+                                    found_t = Some(t_neg);
+                                    return true;
+                                }
+                            }
+                            false
+                        });
+                        if let Some(t) = found_t {
+                            return Some(t);
+                        }
+                    }
+                    wave_step_base += steps_per_dispatch as u128;
+                    wave += 1;
+                }
+                return None;
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = backend;
+
+        // CPU giant-step fallback using the already-built table
+        find_t_xtr_bsgs_cpu(target_fq, base_fq, max_abs, m_baby)
+    }
+}
+
 /// Exact XTR trace-recurrence BSGS discrete-log solver in BN254 `GT` for
 /// `t ∈ [-max_abs, +max_abs]` satisfying `target == t * base`.
 ///

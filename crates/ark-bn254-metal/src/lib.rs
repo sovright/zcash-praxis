@@ -27,13 +27,13 @@ use ark_ff::Field;
 use self::fq_mont::{GpuFq2, GpuU256};
 
 pub use enc::{
-    batch_decompress_g1, batch_enc1_affine, batch_enc1_compressed_into, batch_enc2_affine,
-    batch_enc2_compressed_into,
+    batch_decompress_g1, batch_decompress_g2, batch_enc1_affine, batch_enc1_compressed_into,
+    batch_enc2_affine, batch_enc2_compressed_into,
 };
 pub use kangaroo::find_t_kangaroo_parallel;
 pub use koshelev::{koshelev_compress_g1_triples, koshelev_decompress_g1_triples};
 pub use msm::msm_g1;
-pub use xtr_bsgs::find_t_xtr_bsgs;
+pub use xtr_bsgs::{XtrBabyPrecomp, find_t_xtr_bsgs};
 
 fn gpu_disabled_by_env() -> bool {
     std::env::var("PRAXIS_DISABLE_GPU")

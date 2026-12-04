@@ -90,6 +90,26 @@ constant uint FQ_ZETA6_2[8] = {
     0x020217e0u, 0x2682e617u
 };
 
+// BN254 G2 twist curve constant b' = 3 / (9 + u) in Montgomery form, and 1/2 in Fq.
+constant uint FQ_TWIST_B0[8] = {
+    0x77b802a8u, 0x3bf938e3u,
+    0x3633535du, 0x020b1b27u,
+    0x49755260u, 0x26b7edf0u,
+    0x4384a86du, 0x2514c632u
+};
+constant uint FQ_TWIST_B1[8] = {
+    0xd1dcff67u, 0x38e7ecccu,
+    0x93ce0d3eu, 0x65f0b37du,
+    0x22ac00aau, 0xd749d0ddu,
+    0x4a688d4du, 0x0141b9ceu
+};
+constant uint FQ_INV2[8] = {
+    0x4f060572u, 0x87bee7d2u,
+    0x2f1c6ae5u, 0xd0fd2addu,
+    0xfcfd4f44u, 0x8f5f7492u,
+    0x3d9cbfacu, 0x1f37631au
+};
+
 // -p^{-1} mod 2^32
 constant uint FQ_INV32 = 0xe4866389u;
 
@@ -1558,4 +1578,161 @@ kernel void g1_koshelev_decompress_batch(
     dst[0] = p1;
     dst[1] = p2;
     dst[2] = p3;
+}
+
+// ============================================================================
+// On-GPU 16-bit Signed Booth G1 Fixed-Base Encoder (16 windows vs 26)
+// ============================================================================
+
+kernel void batch_enc1_proj_16(
+    device const GpuU256* scalars [[buffer(0)]],
+    device const GpuG1Affine* table [[buffer(1)]],
+    device GpuG1Proj* out [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    GpuU256 s = scalars[gid];
+    GpuG1Proj acc = g1_proj_zero();
+    uint carry = 0u;
+    for (uint i = 0u; i < 16u; ++i) {
+        // Window i is at bit 16*i: lies inside uint limb (i >> 1), shift (i & 1) * 16.
+        uint limb_idx = i >> 1u;
+        uint u_i = ((i & 1u) == 0u) ? (s.limbs[limb_idx] & 0xffffu) : (s.limbs[limb_idx] >> 16u);
+        uint val = u_i + carry;
+        if (val > 32768u) {
+            uint mag = 65536u - val;
+            carry = 1u;
+            if (mag != 0u) {
+                GpuG1Affine pt = table[i * 32768u + (mag - 1u)];
+                pt.y = fq_neg(pt.y);
+                acc = g1_madd(acc, pt);
+            }
+        } else {
+            carry = 0u;
+            if (val != 0u) {
+                GpuG1Affine pt = table[i * 32768u + (val - 1u)];
+                acc = g1_madd(acc, pt);
+            }
+        }
+    }
+    out[gid] = acc;
+}
+
+// ============================================================================
+// On-GPU Batch G2 Compressed Point Decompression (y^2 = x^3 + 3/(9+u) in Fq2)
+// ============================================================================
+
+inline bool fq2_sqrt(GpuFq2 a, thread GpuFq2& out) {
+    if (fq_is_zero(a.c1)) {
+        GpuU256 r = fq_sqrt(a.c0);
+        if (fq_eq(fq_mont_sqr(r), a.c0)) {
+            out.c0 = r;
+            out.c1 = fq_zero();
+            return true;
+        }
+        GpuU256 neg_c0 = fq_neg(a.c0);
+        GpuU256 ri = fq_sqrt(neg_c0);
+        if (fq_eq(fq_mont_sqr(ri), neg_c0)) {
+            out.c0 = fq_zero();
+            out.c1 = ri;
+            return true;
+        }
+        return false;
+    }
+
+    // Norm N = a0^2 + a1^2; delta = sqrt(N) in Fq
+    GpuU256 norm = fq_add(fq_mont_sqr(a.c0), fq_mont_sqr(a.c1));
+    GpuU256 delta = fq_sqrt(norm);
+    if (!fq_eq(fq_mont_sqr(delta), norm)) {
+        return false;
+    }
+
+    GpuU256 inv2 = fq_load_const(FQ_INV2);
+    GpuU256 t0 = fq_mont_mul(fq_add(a.c0, delta), inv2);
+    GpuU256 x = fq_sqrt(t0);
+    if (!fq_eq(fq_mont_sqr(x), t0)) {
+        t0 = fq_mont_mul(fq_sub(a.c0, delta), inv2);
+        x = fq_sqrt(t0);
+        if (!fq_eq(fq_mont_sqr(x), t0)) {
+            return false;
+        }
+    }
+    if (fq_is_zero(x)) {
+        return false;
+    }
+    GpuU256 y = fq_mont_mul(a.c1, fq_inv(fq_dbl(x)));
+    out.c0 = x;
+    out.c1 = y;
+    return fq2_eq(fq2_sqr(out), a);
+}
+
+// Decompresses `count` 64-byte arkworks compressed BN254 G2 points into GpuG2Affine.
+// Sets `infinity = 0` for valid finite points, `1` for infinity, `2` for invalid/off-curve.
+kernel void g2_decompress_batch(
+    device const uchar* in_bytes [[buffer(0)]],
+    device GpuG2Affine* out_pts [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    device const uchar* src = in_bytes + gid * 64u;
+    uchar top = src[63];
+    bool is_inf = (top & 0x40u) != 0u;
+    bool y_neg = (top & 0x80u) != 0u;
+
+    GpuU256 x0_c = read_u256_le_bytes(src);
+    GpuU256 x1_c = read_u256_le_bytes(src + 32u);
+    x1_c.limbs[7] &= 0x3fffffffu;
+
+    GpuG2Affine out;
+    if (is_inf) {
+        out.x = fq2_zero();
+        out.y = fq2_zero();
+        out.infinity = (!fq_is_zero(x0_c) || !fq_is_zero(x1_c) || y_neg) ? 2u : 1u;
+        out._pad = 0u;
+        out_pts[gid] = out;
+        return;
+    }
+
+    if (fq_geq_p(x0_c) || fq_geq_p(x1_c)) {
+        out.x = fq2_zero();
+        out.y = fq2_zero();
+        out.infinity = 2u;
+        out._pad = 0u;
+        out_pts[gid] = out;
+        return;
+    }
+
+    GpuFq2 x_mont;
+    x_mont.c0 = fq_to_mont(x0_c);
+    x_mont.c1 = fq_to_mont(x1_c);
+
+    GpuFq2 b_twist;
+    b_twist.c0 = fq_load_const(FQ_TWIST_B0);
+    b_twist.c1 = fq_load_const(FQ_TWIST_B1);
+
+    GpuFq2 rhs = fq2_add(fq2_mul(fq2_sqr(x_mont), x_mont), b_twist);
+    GpuFq2 y_mont;
+    if (!fq2_sqrt(rhs, y_mont)) {
+        out.x = fq2_zero();
+        out.y = fq2_zero();
+        out.infinity = 2u;
+        out._pad = 0u;
+        out_pts[gid] = out;
+        return;
+    }
+
+    GpuU256 y0_c = fq_from_mont(y_mont.c0);
+    GpuU256 y1_c = fq_from_mont(y_mont.c1);
+    bool got_neg = fq_is_zero(y1_c) ? fq_gt_half_p(y0_c) : fq_gt_half_p(y1_c);
+    if (got_neg != y_neg) {
+        y_mont = fq2_neg(y_mont);
+    }
+
+    out.x = x_mont;
+    out.y = y_mont;
+    out.infinity = 0u;
+    out._pad = 0u;
+    out_pts[gid] = out;
 }

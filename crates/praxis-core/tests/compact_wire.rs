@@ -563,4 +563,34 @@ fn zcpx_v5_koshelev_roundtrip_length_framing_and_tamper_rejection() {
             .is_err()
         );
     }
+
+    // Verify DecryptOptions::fast_honest() (complement-sum folding on an all-ones witness + skip G2 subgroup).
+    let mut rel_full = Relation::new(p.n_vars, p.gates_max);
+    let x_all_ones = vec![Fr::one(); p.n_vars + 1];
+    rel_full.gates[0].linear.push((p.n_vars, Fr::one()));
+    rel_full.gates[0].linear.push((0, -Fr::one()));
+    assert!(rel_full.is_witness(&x_all_ones));
+    let pp_full = SparsePublicParams::setup(p.clone(), rel_full, qap).unwrap();
+    let coins_full = Coins::sample_valid_sparse(&pp_full, &mut rng);
+    let mut v1_bytes = Vec::new();
+    encrypt_streaming_bn254_with_coins(
+        &mut v1_bytes,
+        &pp_full,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        [0x22u8; 32],
+        &coins_full,
+    )
+    .unwrap();
+    let got_fast = praxis_core::decrypt_streaming_bn254_with_options(
+        &mut std::io::Cursor::new(&v1_bytes),
+        &pp_full,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &x_all_ones,
+        praxis_core::DecryptOptions::fast_honest(),
+    )
+    .unwrap();
+    assert_eq!(got_fast, Some(msg));
 }

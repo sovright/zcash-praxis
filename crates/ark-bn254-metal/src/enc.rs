@@ -452,6 +452,94 @@ pub fn batch_decompress_g1(
     batch_decompress_g1_cpu(in_bytes)
 }
 
+/// CPU fallback for batch `G2` compressed decompression (curve check only; subgroup check
+/// is performed separately by the caller's batched `G2SubgroupChecker` when enabled).
+fn batch_decompress_g2_cpu(in_bytes: &[u8]) -> Result<Vec<G2Affine>, SerializationError> {
+    if in_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !in_bytes.len().is_multiple_of(64) {
+        return Err(SerializationError::InvalidData);
+    }
+    let count = in_bytes.len() / 64;
+    let decode_one = |mut slot: &[u8]| -> Result<G2Affine, SerializationError> {
+        let pt = G2Affine::deserialize_compressed_unchecked(&mut slot)?;
+        if !pt.is_on_curve() {
+            return Err(SerializationError::InvalidData);
+        }
+        Ok(pt)
+    };
+    if count < PAR_THRESHOLD {
+        in_bytes.chunks_exact(64).map(decode_one).collect()
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            in_bytes.par_chunks_exact(64).map(decode_one).collect()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            in_bytes.chunks_exact(64).map(decode_one).collect()
+        }
+    }
+}
+
+/// Batch-decompress 64-byte arkworks compressed BN254 `G2` points (validating canonical
+/// `Fq2` coordinates and curve membership, leaving prime-order subgroup validation to the
+/// caller's batched RLC checker), running ~70% on Metal GPU and ~30% on CPU concurrently.
+pub fn batch_decompress_g2(
+    backend: &GpuBackend,
+    in_bytes: &[u8],
+) -> Result<Vec<G2Affine>, SerializationError> {
+    if in_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !in_bytes.len().is_multiple_of(64) {
+        return Err(SerializationError::InvalidData);
+    }
+    let count = in_bytes.len() / 64;
+
+    #[cfg(target_os = "macos")]
+    if let GpuBackend::Device(ctx) = backend
+        && count >= 128
+    {
+        if count >= 1024 {
+            let gpu_count = (count * 7) / 10;
+            let (gpu_bytes, cpu_bytes) = in_bytes.split_at(gpu_count * 64);
+            let (gpu_res, cpu_res) = rayon::join(
+                || {
+                    ctx.metal.g2_decompress_batch(gpu_bytes).map(|raw| {
+                        raw.into_par_iter()
+                            .map(|p| {
+                                p.to_affine_checked()
+                                    .ok_or(SerializationError::InvalidData)
+                            })
+                            .collect::<Result<Vec<G2Affine>, SerializationError>>()
+                    })
+                },
+                || batch_decompress_g2_cpu(cpu_bytes),
+            );
+            if let Some(g_res) = gpu_res {
+                let mut combined = g_res?;
+                combined.extend(cpu_res?);
+                return Ok(combined);
+            }
+        } else if let Some(raw) = ctx.metal.g2_decompress_batch(in_bytes) {
+            return raw
+                .into_par_iter()
+                .map(|p| {
+                    p.to_affine_checked()
+                        .ok_or(SerializationError::InvalidData)
+                })
+                .collect();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = backend;
+
+    batch_decompress_g2_cpu(in_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +595,22 @@ mod tests {
         }
         bad2[31] = 0x3f;
         assert!(batch_decompress_g1(&gpu, &bad2).is_err());
+
+        // G2 hybrid GPU+CPU decompression parity
+        let dec2_gpu = batch_decompress_g2(&gpu, &gpu_g2_bytes).unwrap();
+        let dec2_cpu = batch_decompress_g2(&cpu, &gpu_g2_bytes).unwrap();
+        assert_eq!(dec2_gpu, dec2_cpu, "G2 GPU decompression mismatch");
+        assert_eq!(dec2_gpu[0], G2Affine::identity());
+        assert_eq!(dec2_gpu[1], G2Affine::generator());
+        assert_eq!(
+            dec2_gpu[2],
+            (-G2Affine::generator().into_group()).into_affine()
+        );
+
+        // Reject invalid G2 bad-infinity flag
+        let mut bad_g2 = gpu_g2_bytes[..128 * 64].to_vec();
+        bad_g2[63] = 0xc0;
+        assert!(batch_decompress_g2(&gpu, &bad_g2).is_err());
 
         // Also check direct serialize_compressed on generator matches byte-for-byte
         let mut ref_gen = Vec::new();

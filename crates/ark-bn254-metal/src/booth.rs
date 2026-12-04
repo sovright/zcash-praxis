@@ -509,6 +509,11 @@ fn g1_table_16() -> &'static G1FixedTable16 {
     TABLE.get_or_init(G1FixedTable16::build)
 }
 
+/// Expose the 16-bit `G1` fixed-base table for shared CPU/GPU use.
+pub fn g1_fixed_table_16_points() -> &'static [G1Affine] {
+    &g1_table_16().table
+}
+
 /// CPU 16-bit batched-affine `G1` batch encoder (no final normalization needed).
 pub fn batch_enc1_affine_batched_cpu(exps: &[Fr]) -> Vec<G1Affine> {
     if exps.is_empty() {
