@@ -1,15 +1,22 @@
-//! Memory presets for streaming BN254 encryption.
+//! Memory presets for streaming BN254 encryption and decryption.
 //!
-//! Encryption can trade memory for speed through its precomputed fixed-base tables:
+//! Both operations can trade memory for speed, each through one precomputed table:
 //!
-//! | Preset   | Fixed-base tables             |
-//! |----------|-------------------------------|
-//! | `Low`    | 12-bit windows, about 10 MiB  |
-//! | `Medium` | 14-bit windows, about 30 MiB  |
-//! | `High`   | 16-bit windows, about 100 MiB |
+//! | Preset   | Encryption: fixed-base tables | Decryption: discrete-log table |
+//! |----------|-------------------------------|--------------------------------|
+//! | `Low`    | 12-bit windows, about 10 MiB  | none (Pollard's Kangaroo)      |
+//! | `Medium` | 14-bit windows, about 30 MiB  | up to 1 GiB                    |
+//! | `High`   | 16-bit windows, about 100 MiB | up to 4 GiB                    |
 //!
-//! The tables are built once per process and width. The ciphertext does not depend on the
-//! preset.
+//! The encryption tables are built once per process and width. The decryption table lives
+//! only for the final discrete-log search and is sized from the parameters, never above the
+//! preset's cap. Each operation takes its own preset.
+//!
+//! The ciphertext is byte-identical at every encryption preset. A decryption preset only
+//! selects how the final discrete logarithm is searched, and every search returns a value
+//! checked against the full target, so two presets never recover different messages. The
+//! searches are not equally thorough, though: the table covers its window exhaustively,
+//! while Kangaroo walks a bounded number of steps.
 
 use std::fmt;
 use std::str::FromStr;
@@ -31,6 +38,10 @@ impl MemoryPreset {
 
     /// Preset used by [`crate::encrypt_streaming_bn254`].
     pub const ENCRYPT_DEFAULT: Self = Self::High;
+
+    /// Preset used by [`crate::decrypt_streaming_bn254`]: no table, so decryption needs no
+    /// more memory than its streaming working set.
+    pub const DECRYPT_DEFAULT: Self = Self::Low;
 
     /// The preset's lowercase name, as accepted by [`FromStr`].
     pub const fn name(self) -> &'static str {
@@ -56,6 +67,15 @@ impl MemoryPreset {
         let entry =
             std::mem::size_of::<ark_bn254::G1Affine>() + std::mem::size_of::<ark_bn254::G2Affine>();
         (255usize.div_ceil(w) as u64) * (1u64 << (w - 1)) * entry as u64
+    }
+
+    /// Largest discrete-log table, in bytes, decryption may allocate. `0` means no table.
+    pub const fn decrypt_table_cap_bytes(self) -> u64 {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 1 << 30,
+            Self::High => 4 << 30,
+        }
     }
 }
 
@@ -90,6 +110,8 @@ mod tests {
         assert!("2G".parse::<MemoryPreset>().is_err());
         for pair in MemoryPreset::ALL.windows(2) {
             assert!(pair[0].encrypt_table_bytes() < pair[1].encrypt_table_bytes());
+            assert!(pair[0].decrypt_table_cap_bytes() < pair[1].decrypt_table_cap_bytes());
         }
+        assert_eq!(MemoryPreset::Low.decrypt_table_cap_bytes(), 0);
     }
 }

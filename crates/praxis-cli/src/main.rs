@@ -103,7 +103,7 @@ CORE COMMANDS:
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
     prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--in-memory] [--skip-g2-subgroup] [--keep-files] [--json]
              [--profile] [--ct-dir <DIR>] [--reuse-ct] [--skip-decrypt] [--hash-ct]
-             [--encrypt-memory <low|medium|high>]
+             [--encrypt-memory <low|medium|high>] [--decrypt-memory <low|medium|high>]
                              Run streaming WE end-to-end. --compact omits public padding in ZCPX v3;
                              --koshelev uses ZCPX v5 (compact columns + Koshelev 3-point G1 records).
                              --in-memory keeps the ciphertext in RAM (zero disk I/O); --skip-g2-subgroup
@@ -111,9 +111,11 @@ CORE COMMANDS:
                              --compact-miller uses fewer witness variables in the main benchmark.
                              --inverse-miller selects the original reciprocal layout.
                              padded-fr2 runs the medium relation in the full main parameters.
-                             Memory traded for speed:
+                             Memory traded for speed, set separately for each side:
                                --encrypt-memory  fixed-base tables: low ~10 MiB,
                                                  medium ~30 MiB, high ~100 MiB (default)
+                               --decrypt-memory  discrete-log table: low none (default),
+                                                 medium up to 1 GiB, high up to 4 GiB
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
                              end-to-end on real BN254 pairings with negative tamper tests
@@ -1122,6 +1124,9 @@ struct ProdE2eTierReport {
     encrypt_memory: &'static str,
     /// Size of the CPU fixed-base tables; `null` when the ciphertext was reused.
     encrypt_table_bytes: Option<u64>,
+    decrypt_memory: &'static str,
+    /// Upper bound on the discrete-log table; `null` when decryption was skipped.
+    decrypt_table_max_bytes: Option<u64>,
     peak_rss_mib: f64,
     threads: usize,
     profile: Vec<ProfEntry>,
@@ -1211,6 +1216,8 @@ struct ProdE2eOptions {
     hash_ct: bool,
     /// Size of the fixed-base tables encryption builds.
     encrypt_memory: MemoryPreset,
+    /// Cap on the discrete-log table decryption may allocate.
+    decrypt_memory: MemoryPreset,
 }
 
 impl Default for ProdE2eOptions {
@@ -1220,6 +1227,7 @@ impl Default for ProdE2eOptions {
             koshelev: false,
             in_memory: false,
             skip_g2_subgroup: false,
+            complement_sums: false,
             keep_files: false,
             json_out: false,
             ct_dir: None,
@@ -1227,6 +1235,7 @@ impl Default for ProdE2eOptions {
             skip_decrypt: false,
             hash_ct: false,
             encrypt_memory: MemoryPreset::ENCRYPT_DEFAULT,
+            decrypt_memory: MemoryPreset::DECRYPT_DEFAULT,
         }
     }
 }
@@ -1254,6 +1263,7 @@ fn run_prod_e2e_tier(
     let dec_opts = praxis_core::DecryptOptions {
         skip_g2_subgroup_check: skip_g2_subgroup,
         use_complement_sums: complement_sums,
+        memory: options.decrypt_memory,
     };
 
     let _ = prof::take();
@@ -1338,6 +1348,14 @@ fn run_prod_e2e_tier(
         _ => false,
     };
     let encrypt_table_bytes = (!reuse_ct).then(|| options.encrypt_memory.encrypt_table_bytes());
+    let decrypt_table_max_bytes = (!options.skip_decrypt).then(|| {
+        praxis_core::search::dlog_table_max_bytes(
+            params.n_vars,
+            params.g,
+            params.t_bound,
+            options.decrypt_memory.decrypt_table_cap_bytes(),
+        )
+    });
     if !json_out {
         let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
         if let Some(bytes) = encrypt_table_bytes {
@@ -1346,6 +1364,18 @@ fn run_prod_e2e_tier(
                 options.encrypt_memory,
                 mib(bytes)
             );
+        }
+        match decrypt_table_max_bytes {
+            Some(0) => println!(
+                "  Decrypt memory   : {} (no discrete-log table)",
+                options.decrypt_memory
+            ),
+            Some(bytes) => println!(
+                "  Decrypt memory   : {} (discrete-log table of up to {:.0} MiB)",
+                options.decrypt_memory,
+                mib(bytes)
+            ),
+            None => {}
         }
         let _ = std::io::stdout().flush();
     }
@@ -1598,6 +1628,8 @@ fn run_prod_e2e_tier(
         decrypt_cpu_s,
         encrypt_memory: options.encrypt_memory.name(),
         encrypt_table_bytes,
+        decrypt_memory: options.decrypt_memory.name(),
+        decrypt_table_max_bytes,
         peak_rss_mib: process_usage().peak_rss_mib,
         threads: rayon::current_num_threads(),
         profile: prof::take()
@@ -1672,6 +1704,9 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "--hash-ct" => options.hash_ct = true,
             "--encrypt-memory" => {
                 options.encrypt_memory = req_opt(args.next(), "--encrypt-memory")?.parse()?
+            }
+            "--decrypt-memory" => {
+                options.decrypt_memory = req_opt(args.next(), "--decrypt-memory")?.parse()?
             }
             "--profile" => praxis_core::prof::set_enabled(true),
             other => return Err(format!("unknown option '{other}' for prod-e2e")),

@@ -22,6 +22,7 @@ pub mod qap;
 pub mod relation;
 pub mod search;
 pub mod stack;
+mod trace_bsgs;
 pub mod wire;
 
 pub use dec::decrypt;

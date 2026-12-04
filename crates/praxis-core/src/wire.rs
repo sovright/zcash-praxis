@@ -34,7 +34,7 @@ use crate::prof;
 use crate::published::{CrossIdx, count_g1, count_g1_for_columns, count_g2, count_g2_for_columns};
 use crate::qap::{QapTauEval, poly_coeff};
 use crate::relation::Relation;
-use crate::search::{c_x, find_t_auto_windowed};
+use crate::search::{c_x, find_t_auto_windowed, find_t_auto_windowed_with_table};
 use crate::stack::honest_tie_scalars;
 
 /// Magic header for canonical `zcash-praxis` ciphertext streams.
@@ -2232,7 +2232,7 @@ fn encrypt_bn254_randomized<W: Write, H: FormOracle, K: Kdf, R: Rng>(
 }
 
 /// Options controlling optional fast-paths during streaming BN254 decryption.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecryptOptions {
     /// Skip batched `G2` prime-order subgroup validation. Only safe when the ciphertext is
     /// known to be honestly generated (e.g., verified via `zk-PoCE` / trusted benchmark).
@@ -2241,6 +2241,23 @@ pub struct DecryptOptions {
     /// positions and subtract from the published `totL1`/`totL2`/`totR1`/`totR2` totals,
     /// capping row decompression at <= 50% of columns.
     pub use_complement_sums: bool,
+    /// Memory the final discrete-log search may use. `Medium` and `High` let it allocate a
+    /// lookup table of up to [`MemoryPreset::decrypt_table_cap_bytes`];
+    /// [`crate::search::dlog_table_max_bytes`] gives the most it will use, and the table is
+    /// freed before decryption returns. Whichever search runs, the discrete logarithm it
+    /// returns is verified, so presets never recover different messages; see
+    /// [`crate::search::find_t_auto_windowed_with_table`] for how the searches differ.
+    pub memory: MemoryPreset,
+}
+
+impl Default for DecryptOptions {
+    fn default() -> Self {
+        Self {
+            skip_g2_subgroup_check: false,
+            use_complement_sums: false,
+            memory: MemoryPreset::DECRYPT_DEFAULT,
+        }
+    }
 }
 
 impl DecryptOptions {
@@ -2250,6 +2267,7 @@ impl DecryptOptions {
         Self {
             skip_g2_subgroup_check: true,
             use_complement_sums: true,
+            memory: MemoryPreset::DECRYPT_DEFAULT,
         }
     }
 }
@@ -2258,8 +2276,7 @@ impl DecryptOptions {
 ///
 /// Folds every `G1` and `G2` ciphertext block on the fly into witness projections and
 /// uses the `2*K1 + 2*Mq + Wr + 1` pairing factoring (418 pairings per sector at full
-/// 100-bit `Params.main`). The ciphertext is never held in memory: every block is read,
-/// folded and dropped in bounded chunks.
+/// 100-bit `Params.main`, keeping RAM in the tens of megabytes even for 7.88 GiB streams).
 pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     r: &mut R,
     pp: &SparsePublicParams,
@@ -2983,7 +3000,14 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         &Bn254Groups::gt_scalar_mul(&psi1, i128_to_fr(cx)),
     );
     let Some(t) = prof::time("dec.dlog", || {
-        find_t_auto_windowed::<Bn254Groups>(&h_prime, &psi1, p.n_vars, p.g, p.t_bound)
+        find_t_auto_windowed_with_table::<Bn254Groups>(
+            &h_prime,
+            &psi1,
+            p.n_vars,
+            p.g,
+            p.t_bound,
+            options.memory.decrypt_table_cap_bytes(),
+        )
     }) else {
         return Ok(None);
     };
@@ -4829,11 +4853,10 @@ mod tests {
         .expect("streaming decrypt must recover exact message");
         assert_eq!(recovered, msg);
 
-        // QP and RP must span several chunks here.
+        // QP and RP must span several chunks here, and no memory preset changes the
+        // ciphertext or the recovered message.
         assert!(params.e1 > DEC_G1_MSM_CHUNK_PTS + DEC_G1_STREAM_DEPTH * DEC_G1_MSM_CHUNK_PTS);
         assert!((params.u - 1) * params.e1p > DEC_G1_MSM_CHUNK_PTS);
-
-        // No memory preset changes the ciphertext.
         for memory in MemoryPreset::ALL {
             let mut bytes = Vec::new();
             encrypt_bn254_rows(
@@ -4851,6 +4874,86 @@ mod tests {
                 bytes == streamed_bytes,
                 "ciphertext differs at memory={memory}"
             );
+            let recovered = decrypt_streaming_bn254_with_options(
+                &mut streamed_bytes.as_slice(),
+                &pp_sparse,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness,
+                DecryptOptions {
+                    memory,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(recovered, Some(msg), "memory={memory}");
+        }
+    }
+
+    /// `g` is large enough here for the `6 * sigma_t` window to exceed the small-range BSGS
+    /// threshold, so `Medium` and `High` really search with the table while `Low` runs Kangaroo.
+    #[test]
+    fn decrypt_memory_presets_agree_when_the_table_search_runs() {
+        use crate::qap::SparseQap;
+        use crate::search::{TABLE_SEARCHES, dlog_table_max_bytes};
+        use std::sync::atomic::Ordering;
+
+        let params = Params::for_bn254_circuit(5, 4, 4, 16, 4, 4, 2, 2, 2, 500_001).unwrap();
+        let table_bytes = |memory: MemoryPreset| {
+            dlog_table_max_bytes(
+                params.n_vars,
+                params.g,
+                params.t_bound,
+                memory.decrypt_table_cap_bytes(),
+            )
+        };
+        assert_eq!(table_bytes(MemoryPreset::Low), 0);
+        assert!(table_bytes(MemoryPreset::Medium) > 0);
+        assert!(table_bytes(MemoryPreset::High) > 0);
+
+        let mut rel = Relation::new(params.n_vars, params.gates_max);
+        rel.gates[0].add_product(vec![(1, Fr::one())], vec![(2, Fr::one())]);
+        rel.gates[0].linear = vec![(5, Fr::one())];
+        let witness = Relation::<Fr>::witness_from_bits(&[true, true, false, false, true]);
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        let qap = SparseQap::new(&params, pts).unwrap();
+        let pp = SparsePublicParams::setup(params.clone(), rel, qap).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(0x7ab1e);
+        for round in 0u8..3 {
+            let msg = [round.wrapping_mul(37) ^ 0x5a; 32];
+            let mut bytes = Vec::new();
+            encrypt_streaming_bn254(
+                &mut bytes,
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &msg,
+                &mut rng,
+            )
+            .unwrap();
+            for memory in MemoryPreset::ALL {
+                let before = TABLE_SEARCHES.load(Ordering::Relaxed);
+                let recovered = decrypt_streaming_bn254_with_options(
+                    &mut bytes.as_slice(),
+                    &pp,
+                    &Blake3FormOracle,
+                    &Blake3Kdf,
+                    &witness,
+                    DecryptOptions {
+                        memory,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(recovered, Some(msg), "round={round} memory={memory}");
+                if table_bytes(memory) > 0 {
+                    assert!(
+                        TABLE_SEARCHES.load(Ordering::Relaxed) > before,
+                        "memory={memory} did not search with the table"
+                    );
+                }
+            }
         }
     }
 

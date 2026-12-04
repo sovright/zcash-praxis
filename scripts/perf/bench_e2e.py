@@ -2,7 +2,7 @@
 """Run `zcash-praxis prod-e2e` with the phase profiler and print a breakdown.
 
 Usage: scripts/perf/bench_e2e.py [--tier small|medium|main] [--compact] [--metric NAME] [--out FILE]
-                                 [--encrypt-memory LEVEL]
+                                 [--encrypt-memory LEVEL] [--decrypt-memory LEVEL]
 
 Metrics (printed as the last line, a bare number of seconds, for hill-climb checks):
   total            setup + encrypt + decrypt wall time
@@ -35,6 +35,11 @@ def main() -> int:
         choices=levels,
         help="size of the fixed-base encryption tables (default: high)",
     )
+    ap.add_argument(
+        "--decrypt-memory",
+        choices=levels,
+        help="cap on the discrete-log table: none, 1 GiB, 4 GiB (default: low)",
+    )
     a = ap.parse_args()
 
     cmd = [a.bin, "prod-e2e", "--tier", a.tier, "--json", "--profile"]
@@ -42,6 +47,8 @@ def main() -> int:
         cmd.append("--compact")
     if a.encrypt_memory:
         cmd += ["--encrypt-memory", a.encrypt_memory]
+    if a.decrypt_memory:
+        cmd += ["--decrypt-memory", a.decrypt_memory]
     proc = subprocess.run(
         cmd,
         capture_output=True,

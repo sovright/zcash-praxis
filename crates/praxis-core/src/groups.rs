@@ -98,6 +98,21 @@ pub trait BilinearGroups: Sized {
         let _ = (target, base, bounds);
         None
     }
+
+    /// Optional exact windowed discrete-log search specialised to the group structure, using
+    /// a lookup table of at most `table_bytes` bytes.
+    /// `None` means "not available"; `Some(None)` means "no solution in `[-max_abs, max_abs]`".
+    #[doc(hidden)]
+    fn try_structured_dlog(
+        target: &Self::GT,
+        base: &Self::GT,
+        max_abs: u128,
+        expected_abs: f64,
+        table_bytes: u64,
+    ) -> Option<Option<i128>> {
+        let _ = (target, base, max_abs, expected_abs, table_bytes);
+        None
+    }
 }
 
 #[inline(always)]
@@ -998,6 +1013,16 @@ impl BilinearGroups for Bn254Groups {
     #[inline(always)]
     fn gt_u64_tag(elem: &Self::GT) -> u64 {
         splitmix64(elem.0.c0.c0.c0.0.0[0])
+    }
+
+    fn try_structured_dlog(
+        target: &Self::GT,
+        base: &Self::GT,
+        max_abs: u128,
+        expected_abs: f64,
+        table_bytes: u64,
+    ) -> Option<Option<i128>> {
+        crate::trace_bsgs::find_t(&target.0, &base.0, max_abs, expected_abs, table_bytes)
     }
 
     #[cfg(feature = "gpu")]
