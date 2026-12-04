@@ -21,6 +21,38 @@ constant uint FQ_ONE[8] = {
     0x9a07df2fu, 0x0e0a77c1u
 };
 
+// R^2 mod p (for converting canonical Fq to Montgomery form)
+constant uint FQ_R2[8] = {
+    0x538afa89u, 0xf32cfc5bu,
+    0xd44501fbu, 0xb5e71911u,
+    0x0a417ff6u, 0x47ab1effu,
+    0xcab8351fu, 0x06d89f71u
+};
+
+// p - 2 (for Fermat inversion a^{p-2} mod p)
+constant uint FQ_P_MINUS_2[8] = {
+    0xd87cfd45u, 0x3c208c16u,
+    0x6871ca8du, 0x97816a91u,
+    0x8181585du, 0xb85045b6u,
+    0xe131a029u, 0x30644e72u
+};
+
+// (p + 1) / 4 (for square root a^{(p+1)/4} mod p since p == 3 mod 4)
+constant uint FQ_P_PLUS_1_DIV_4[8] = {
+    0xb61f3f52u, 0x4f082305u,
+    0x5a1c72a3u, 0x65e05aa4u,
+    0xa0605617u, 0x6e14116du,
+    0xb84c680au, 0x0c19139cu
+};
+
+// (p - 1) / 2 (for canonical y-sign flag check)
+constant uint FQ_HALF_P[8] = {
+    0x6c3e7ea3u, 0x9e10460bu,
+    0xb438e546u, 0xcbc0b548u,
+    0x40c0ac2eu, 0xdc2822dbu,
+    0x7098d014u, 0x18322739u
+};
+
 // -p^{-1} mod 2^32
 constant uint FQ_INV32 = 0xe4866389u;
 
@@ -228,6 +260,72 @@ inline GpuU256 fq_mont_mul(GpuU256 a, GpuU256 b) {
 
 inline GpuU256 fq_mont_sqr(GpuU256 a) {
     return fq_mont_mul(a, a);
+}
+
+// Convert from Montgomery form to canonical [0, p) by multiplying by 1.
+inline GpuU256 fq_from_mont(GpuU256 a) {
+    GpuU256 one_raw;
+    one_raw.limbs[0] = 1u;
+    for (uint i = 1u; i < 8u; ++i) {
+        one_raw.limbs[i] = 0u;
+    }
+    return fq_mont_mul(a, one_raw);
+}
+
+// Convert from canonical [0, p) to Montgomery form by multiplying by R^2 mod p.
+inline GpuU256 fq_to_mont(GpuU256 a) {
+    GpuU256 r2;
+    for (uint i = 0u; i < 8u; ++i) {
+        r2.limbs[i] = FQ_R2[i];
+    }
+    return fq_mont_mul(a, r2);
+}
+
+// Returns true iff canonical a >= FQ_P (non-canonical input).
+inline bool fq_geq_p(GpuU256 a) {
+    for (int i = 7; i >= 0; --i) {
+        if (a.limbs[i] != FQ_P[i]) {
+            return a.limbs[i] > FQ_P[i];
+        }
+    }
+    return true;
+}
+
+// Returns true iff canonical a > (p - 1) / 2 (arkworks YIsNegative flag).
+inline bool fq_gt_half_p(GpuU256 a) {
+    for (int i = 7; i >= 0; --i) {
+        if (a.limbs[i] != FQ_HALF_P[i]) {
+            return a.limbs[i] > FQ_HALF_P[i];
+        }
+    }
+    return false;
+}
+
+// Binary exponentiation a^exp in Fq (Montgomery form).
+inline GpuU256 fq_pow_const(GpuU256 base, constant uint exp[8]) {
+    GpuU256 res = fq_one();
+    GpuU256 cur = base;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint w = exp[i];
+        uint bits = (i == 7u) ? 30u : 32u;
+        for (uint b = 0u; b < bits; ++b) {
+            if ((w & 1u) != 0u) {
+                res = fq_mont_mul(res, cur);
+            }
+            cur = fq_mont_sqr(cur);
+            w >>= 1u;
+        }
+    }
+    return res;
+}
+
+inline GpuU256 fq_inv(GpuU256 a) {
+    if (fq_is_zero(a)) return a;
+    return fq_pow_const(a, FQ_P_MINUS_2);
+}
+
+inline GpuU256 fq_sqrt(GpuU256 a) {
+    return fq_pow_const(a, FQ_P_PLUS_1_DIV_4);
 }
 
 // ============================================================================
@@ -912,4 +1010,243 @@ kernel void xtr_trace_giant_steps(
     }
     seed.pos = pos;
     seeds[gid] = seed;
+}
+
+// ============================================================================
+// On-GPU Batched Affine Normalization + Direct Compressed Serialization
+// ============================================================================
+
+inline GpuFq2 fq2_inv(GpuFq2 a) {
+    // (c0 + c1*u)^{-1} = (c0 - c1*u) / (c0^2 + c1^2)
+    GpuU256 norm = fq_add(fq_mont_sqr(a.c0), fq_mont_sqr(a.c1));
+    GpuU256 inv_norm = fq_inv(norm);
+    GpuFq2 r;
+    r.c0 = fq_mont_mul(a.c0, inv_norm);
+    r.c1 = fq_mont_mul(fq_neg(a.c1), inv_norm);
+    return r;
+}
+
+inline void write_u256_le_bytes(GpuU256 v, device uchar* dst) {
+    for (uint i = 0u; i < 8u; ++i) {
+        uint w = v.limbs[i];
+        dst[i * 4u + 0u] = uchar(w & 0xffu);
+        dst[i * 4u + 1u] = uchar((w >> 8u) & 0xffu);
+        dst[i * 4u + 2u] = uchar((w >> 16u) & 0xffu);
+        dst[i * 4u + 3u] = uchar((w >> 24u) & 0xffu);
+    }
+}
+
+inline GpuU256 read_u256_le_bytes(device const uchar* src) {
+    GpuU256 v;
+    for (uint i = 0u; i < 8u; ++i) {
+        v.limbs[i] = uint(src[i * 4u + 0u])
+                   | (uint(src[i * 4u + 1u]) << 8u)
+                   | (uint(src[i * 4u + 2u]) << 16u)
+                   | (uint(src[i * 4u + 3u]) << 24u);
+    }
+    return v;
+}
+
+// Each GPU thread normalizes and compresses up to 64 G1 projective points using
+// a single Montgomery batch inversion, writing 32-byte arkworks compressed points
+// directly into shared memory.
+kernel void g1_proj_normalize_compress_batch(
+    device const GpuG1Proj* pts [[buffer(0)]],
+    device uchar* out_bytes [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    constexpr uint CHUNK = 64u;
+    uint start = gid * CHUNK;
+    if (start >= count) return;
+    uint len = min(CHUNK, count - start);
+
+    GpuU256 prefix[CHUNK];
+    GpuU256 prod = fq_one();
+    for (uint i = 0u; i < len; ++i) {
+        prefix[i] = prod;
+        GpuU256 z = pts[start + i].z;
+        if (!fq_is_zero(z)) {
+            prod = fq_mont_mul(prod, z);
+        }
+    }
+
+    GpuU256 inv = fq_inv(prod);
+    for (int i = int(len) - 1; i >= 0; --i) {
+        uint idx = start + uint(i);
+        GpuG1Proj p = pts[idx];
+        device uchar* dst = out_bytes + idx * 32u;
+        if (fq_is_zero(p.z)) {
+            for (uint b = 0u; b < 31u; ++b) dst[b] = 0u;
+            dst[31] = 0x40u; // SWFlags::PointAtInfinity
+        } else {
+            GpuU256 z_inv = fq_mont_mul(inv, prefix[i]);
+            inv = fq_mont_mul(inv, p.z);
+            GpuU256 z2 = fq_mont_sqr(z_inv);
+            GpuU256 x_aff = fq_mont_mul(p.x, z2);
+            GpuU256 y_aff = fq_mont_mul(p.y, fq_mont_mul(z2, z_inv));
+            GpuU256 x_canon = fq_from_mont(x_aff);
+            GpuU256 y_canon = fq_from_mont(y_aff);
+            write_u256_le_bytes(x_canon, dst);
+            if (fq_gt_half_p(y_canon)) {
+                dst[31] |= 0x80u; // SWFlags::YIsNegative
+            }
+        }
+    }
+}
+
+// Each GPU thread normalizes and compresses up to 32 G2 projective points using
+// a single Fq2 Montgomery batch inversion, writing 64-byte arkworks compressed
+// points directly into shared memory.
+kernel void g2_proj_normalize_compress_batch(
+    device const GpuG2Proj* pts [[buffer(0)]],
+    device uchar* out_bytes [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    constexpr uint CHUNK = 32u;
+    uint start = gid * CHUNK;
+    if (start >= count) return;
+    uint len = min(CHUNK, count - start);
+
+    GpuFq2 prefix[CHUNK];
+    GpuFq2 prod = fq2_one();
+    for (uint i = 0u; i < len; ++i) {
+        prefix[i] = prod;
+        GpuFq2 z = pts[start + i].z;
+        if (!fq2_is_zero(z)) {
+            prod = fq2_mul(prod, z);
+        }
+    }
+
+    GpuFq2 inv = fq2_inv(prod);
+    for (int i = int(len) - 1; i >= 0; --i) {
+        uint idx = start + uint(i);
+        GpuG2Proj p = pts[idx];
+        device uchar* dst = out_bytes + idx * 64u;
+        if (fq2_is_zero(p.z)) {
+            for (uint b = 0u; b < 63u; ++b) dst[b] = 0u;
+            dst[63] = 0x40u; // SWFlags::PointAtInfinity
+        } else {
+            GpuFq2 z_inv = fq2_mul(inv, prefix[i]);
+            inv = fq2_mul(inv, p.z);
+            GpuFq2 z2 = fq2_sqr(z_inv);
+            GpuFq2 x_aff = fq2_mul(p.x, z2);
+            GpuFq2 y_aff = fq2_mul(p.y, fq2_mul(z2, z_inv));
+            GpuU256 x0 = fq_from_mont(x_aff.c0);
+            GpuU256 x1 = fq_from_mont(x_aff.c1);
+            GpuU256 y0 = fq_from_mont(y_aff.c0);
+            GpuU256 y1 = fq_from_mont(y_aff.c1);
+            write_u256_le_bytes(x0, dst);
+            write_u256_le_bytes(x1, dst + 32u);
+            bool y_neg = fq_is_zero(y1) ? fq_gt_half_p(y0) : fq_gt_half_p(y1);
+            if (y_neg) {
+                dst[63] |= 0x80u; // SWFlags::YIsNegative
+            }
+        }
+    }
+}
+
+// ============================================================================
+// On-GPU Batch G1 Compressed Point Decompression (y = (x^3 + 3)^{(p+1)/4})
+// ============================================================================
+
+// Decompresses `count` 32-byte arkworks compressed BN254 G1 points into GpuG1Affine.
+// Sets `infinity = 0` for valid finite points, `1` for point at infinity, and `2`
+// for invalid/non-canonical/off-curve encodings so the host rejects them cleanly.
+kernel void g1_decompress_batch(
+    device const uchar* in_bytes [[buffer(0)]],
+    device GpuG1Affine* out_pts [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    device const uchar* src = in_bytes + gid * 32u;
+    uchar top = src[31];
+    bool is_inf = (top & 0x40u) != 0u;
+    bool y_neg = (top & 0x80u) != 0u;
+
+    GpuU256 x_canon = read_u256_le_bytes(src);
+    x_canon.limbs[7] &= 0x3fffffffu;
+
+    GpuG1Affine out;
+    if (is_inf) {
+        // Canonical infinity requires all non-flag bits to be zero and y_neg == false.
+        if (!fq_is_zero(x_canon) || y_neg) {
+            out.x = fq_zero();
+            out.y = fq_zero();
+            out.infinity = 2u; // invalid
+            out._pad = 0u;
+        } else {
+            out.x = fq_zero();
+            out.y = fq_zero();
+            out.infinity = 1u;
+            out._pad = 0u;
+        }
+        out_pts[gid] = out;
+        return;
+    }
+
+    if (fq_geq_p(x_canon)) {
+        out.x = fq_zero();
+        out.y = fq_zero();
+        out.infinity = 2u; // non-canonical x >= p
+        out._pad = 0u;
+        out_pts[gid] = out;
+        return;
+    }
+
+    GpuU256 x_mont = fq_to_mont(x_canon);
+    GpuU256 x2 = fq_mont_sqr(x_mont);
+    GpuU256 x3 = fq_mont_mul(x2, x_mont);
+    GpuU256 three = fq_add(fq_dbl(fq_one()), fq_one());
+    GpuU256 rhs = fq_add(x3, three);
+    GpuU256 y_mont = fq_sqrt(rhs);
+    if (!fq_eq(fq_mont_sqr(y_mont), rhs)) {
+        out.x = fq_zero();
+        out.y = fq_zero();
+        out.infinity = 2u; // not on curve (no sqrt)
+        out._pad = 0u;
+        out_pts[gid] = out;
+        return;
+    }
+
+    GpuU256 y_canon = fq_from_mont(y_mont);
+    if (fq_gt_half_p(y_canon) != y_neg) {
+        y_mont = fq_neg(y_mont);
+    }
+    out.x = x_mont;
+    out.y = y_mont;
+    out.infinity = 0u;
+    out._pad = 0u;
+    out_pts[gid] = out;
+}
+
+// ============================================================================
+// On-GPU Pippenger G1 MSM Bucket Accumulation (zero atomics, 1 thread/bucket)
+// ============================================================================
+
+// Each thread accumulates all affine points scheduled into bucket `gid`.
+// `entries[k]` packs `(point_index << 1) | sign_bit` (sign_bit = 1 -> negate y).
+kernel void g1_msm_buckets(
+    device const GpuG1Affine* pts [[buffer(0)]],
+    device const uint* entries [[buffer(1)]],
+    device const uint* offsets [[buffer(2)]],
+    device GpuG1Proj* out_buckets [[buffer(3)]],
+    constant uint& num_buckets [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_buckets) return;
+    uint start = offsets[gid];
+    uint end = offsets[gid + 1u];
+    GpuG1Proj acc = g1_proj_zero();
+    for (uint k = start; k < end; ++k) {
+        uint e = entries[k];
+        GpuG1Affine pt = pts[e >> 1u];
+        if ((e & 1u) != 0u) {
+            pt.y = fq_neg(pt.y);
+        }
+        acc = g1_madd(acc, pt);
+    }
+    out_buckets[gid] = acc;
 }

@@ -987,6 +987,13 @@ fn msm_g1(pts: &[G1Affine], scalars: &[Fr]) -> G1Projective {
     if pts.is_empty() {
         return G1Projective::zero();
     }
+    #[cfg(feature = "gpu")]
+    if pts.len() >= 2048
+        && let Some(ctx) = crate::gpu::GpuContext::global()
+    {
+        let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+        return crate::gpu::msm_g1(&backend, pts, scalars);
+    }
     if pts.len() <= 4 {
         let mut acc = G1Projective::zero();
         for (&pt, &s) in pts.iter().zip(scalars.iter()) {
@@ -1299,6 +1306,29 @@ fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1P
                 }
             }
         } else {
+            #[cfg(feature = "gpu")]
+            if let Some(ctx) = crate::gpu::GpuContext::global() {
+                let mut selected = Vec::with_capacity(bits.len() * BN254_G1_COMPRESSED_BYTES);
+                for (slot, bit) in slots.iter().zip(bits) {
+                    if !bit.is_zero() {
+                        selected.extend_from_slice(slot);
+                    }
+                }
+                if selected.len() >= 512 * BN254_G1_COMPRESSED_BYTES {
+                    let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+                    let pts = crate::gpu::batch_decompress_g1(&backend, &selected).map_err(
+                        |e| PraxisError::DecryptionError(format!("invalid G1 point: {e}")),
+                    )?;
+                    acc += pts
+                        .par_iter()
+                        .fold(G1Projective::zero, |mut sum, pt| {
+                            sum += pt;
+                            sum
+                        })
+                        .reduce(G1Projective::zero, |a, b| a + b);
+                    continue;
+                }
+            }
             acc += slots
                 .par_iter()
                 .zip(bits)

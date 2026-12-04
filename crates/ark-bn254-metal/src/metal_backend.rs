@@ -46,6 +46,10 @@ pub(crate) struct MetalContext {
     fq2_sqr_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     enc1_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     enc2_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_norm_comp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g2_norm_comp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_decomp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_msm_buckets_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     kangaroo_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     xtr_baby_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     xtr_giant_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -203,6 +207,10 @@ impl MetalContext {
         let fq2_sqr_pso = compile_pso(&device, &library, "fq2_sqr_batch")?;
         let enc1_pso = compile_pso(&device, &library, "batch_enc1_proj")?;
         let enc2_pso = compile_pso(&device, &library, "batch_enc2_proj")?;
+        let g1_norm_comp_pso = compile_pso(&device, &library, "g1_proj_normalize_compress_batch")?;
+        let g2_norm_comp_pso = compile_pso(&device, &library, "g2_proj_normalize_compress_batch")?;
+        let g1_decomp_pso = compile_pso(&device, &library, "g1_decompress_batch")?;
+        let g1_msm_buckets_pso = compile_pso(&device, &library, "g1_msm_buckets")?;
         let kangaroo_pso = compile_pso(&device, &library, "kangaroo_step")?;
         let xtr_baby_pso = compile_pso(&device, &library, "xtr_trace_baby_steps")?;
         let xtr_giant_pso = compile_pso(&device, &library, "xtr_trace_giant_steps")?;
@@ -221,6 +229,10 @@ impl MetalContext {
             fq2_sqr_pso,
             enc1_pso,
             enc2_pso,
+            g1_norm_comp_pso,
+            g2_norm_comp_pso,
+            g1_decomp_pso,
+            g1_msm_buckets_pso,
             kangaroo_pso,
             xtr_baby_pso,
             xtr_giant_pso,
@@ -624,6 +636,278 @@ impl MetalContext {
         let emitted = total.min(session.max_hits);
         let hits = read_buffer_slice::<GpuXtrHit>(&session.hits_buf, emitted)?;
         Some((hits, overflowed))
+    }
+
+    /// Encode `G1` scalars, normalize via on-GPU Montgomery batch inversion, and write
+    /// 32-byte arkworks compressed points directly into `out_bytes` in a single Metal
+    /// command buffer (zero CPU field ops).
+    pub(crate) fn batch_enc1_compressed(&self, scalars: &[GpuU256], out_bytes: &mut [u8]) -> bool {
+        let count = scalars.len();
+        if count == 0 {
+            return true;
+        }
+        if out_bytes.len() != count * 32 {
+            return false;
+        }
+        let Some(table_buf) = self.g1_table_buffer() else {
+            return false;
+        };
+        let Some(scalars_buf) = new_shared_buffer_from_slice(&self.device, scalars) else {
+            return false;
+        };
+        let Some(proj_bytes) = count.checked_mul(std::mem::size_of::<GpuG1Proj>()) else {
+            return false;
+        };
+        let Some(proj_buf) = new_shared_buffer_len(&self.device, proj_bytes) else {
+            return false;
+        };
+        let Some(out_buf) = new_shared_buffer_len(&self.device, out_bytes.len()) else {
+            return false;
+        };
+        let count_u32 = count as u32;
+        let Some(count_buf) = new_shared_buffer_from_slice(&self.device, &[count_u32]) else {
+            return false;
+        };
+        let Some(cmd) = self.queue.commandBuffer() else {
+            return false;
+        };
+
+        // Pass 1: 10-bit Booth projective scalar multiplication.
+        {
+            let Some(enc) = cmd.computeCommandEncoder() else {
+                return false;
+            };
+            enc.setComputePipelineState(&self.enc1_pso);
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(scalars_buf.as_ref()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(table_buf), 0, 1);
+                enc.setBuffer_offset_atIndex(Some(proj_buf.as_ref()), 0, 2);
+                enc.setBuffer_offset_atIndex(Some(count_buf.as_ref()), 0, 3);
+            }
+            let max_tg = self.enc1_pso.maxTotalThreadsPerThreadgroup().clamp(1, 256);
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: count,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: count.clamp(1, max_tg),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+        }
+
+        // Pass 2: On-GPU batched affine normalization + compressed serialization (64 pts/thread).
+        {
+            let chunks = count.div_ceil(64);
+            let Some(enc) = cmd.computeCommandEncoder() else {
+                return false;
+            };
+            enc.setComputePipelineState(&self.g1_norm_comp_pso);
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(proj_buf.as_ref()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(out_buf.as_ref()), 0, 1);
+                enc.setBuffer_offset_atIndex(Some(count_buf.as_ref()), 0, 2);
+            }
+            let max_tg = self
+                .g1_norm_comp_pso
+                .maxTotalThreadsPerThreadgroup()
+                .clamp(1, 256);
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: chunks,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: chunks.clamp(1, max_tg),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+        }
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() != MTLCommandBufferStatus::Completed || cmd.error().is_some() {
+            return false;
+        }
+        let src_ptr = out_buf.contents().as_ptr().cast::<u8>();
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, out_bytes.len()) };
+        out_bytes.copy_from_slice(src);
+        true
+    }
+
+    /// Encode `G2` scalars, normalize via on-GPU `Fq2` Montgomery batch inversion, and write
+    /// 64-byte arkworks compressed points directly into `out_bytes` in a single Metal
+    /// command buffer (zero CPU field ops).
+    pub(crate) fn batch_enc2_compressed(&self, scalars: &[GpuU256], out_bytes: &mut [u8]) -> bool {
+        let count = scalars.len();
+        if count == 0 {
+            return true;
+        }
+        if out_bytes.len() != count * 64 {
+            return false;
+        }
+        let Some(table_buf) = self.g2_table_buffer() else {
+            return false;
+        };
+        let Some(scalars_buf) = new_shared_buffer_from_slice(&self.device, scalars) else {
+            return false;
+        };
+        let Some(proj_bytes) = count.checked_mul(std::mem::size_of::<GpuG2Proj>()) else {
+            return false;
+        };
+        let Some(proj_buf) = new_shared_buffer_len(&self.device, proj_bytes) else {
+            return false;
+        };
+        let Some(out_buf) = new_shared_buffer_len(&self.device, out_bytes.len()) else {
+            return false;
+        };
+        let count_u32 = count as u32;
+        let Some(count_buf) = new_shared_buffer_from_slice(&self.device, &[count_u32]) else {
+            return false;
+        };
+        let Some(cmd) = self.queue.commandBuffer() else {
+            return false;
+        };
+
+        // Pass 1: 10-bit Booth projective scalar multiplication.
+        {
+            let Some(enc) = cmd.computeCommandEncoder() else {
+                return false;
+            };
+            enc.setComputePipelineState(&self.enc2_pso);
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(scalars_buf.as_ref()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(table_buf), 0, 1);
+                enc.setBuffer_offset_atIndex(Some(proj_buf.as_ref()), 0, 2);
+                enc.setBuffer_offset_atIndex(Some(count_buf.as_ref()), 0, 3);
+            }
+            let max_tg = self.enc2_pso.maxTotalThreadsPerThreadgroup().clamp(1, 256);
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: count,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: count.clamp(1, max_tg),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+        }
+
+        // Pass 2: On-GPU batched affine normalization + compressed serialization (32 pts/thread).
+        {
+            let chunks = count.div_ceil(32);
+            let Some(enc) = cmd.computeCommandEncoder() else {
+                return false;
+            };
+            enc.setComputePipelineState(&self.g2_norm_comp_pso);
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(proj_buf.as_ref()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(out_buf.as_ref()), 0, 1);
+                enc.setBuffer_offset_atIndex(Some(count_buf.as_ref()), 0, 2);
+            }
+            let max_tg = self
+                .g2_norm_comp_pso
+                .maxTotalThreadsPerThreadgroup()
+                .clamp(1, 256);
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: chunks,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: chunks.clamp(1, max_tg),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+        }
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() != MTLCommandBufferStatus::Completed || cmd.error().is_some() {
+            return false;
+        }
+        let src_ptr = out_buf.contents().as_ptr().cast::<u8>();
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, out_bytes.len()) };
+        out_bytes.copy_from_slice(src);
+        true
+    }
+
+    /// Batch-decompress 32-byte arkworks compressed BN254 `G1` points on Metal GPU.
+    pub(crate) fn g1_decompress_batch(&self, in_bytes: &[u8]) -> Option<Vec<GpuG1Affine>> {
+        if in_bytes.is_empty() {
+            return Some(Vec::new());
+        }
+        if !in_bytes.len().is_multiple_of(32) {
+            return None;
+        }
+        let count = in_bytes.len() / 32;
+        let in_buf = new_shared_buffer_from_slice(&self.device, in_bytes)?;
+        let out_bytes = count.checked_mul(std::mem::size_of::<GpuG1Affine>())?;
+        let out_buf = new_shared_buffer_len(&self.device, out_bytes)?;
+        let count_buf = new_shared_buffer_from_slice(&self.device, &[count as u32])?;
+        let ok = dispatch_1d(
+            &self.queue,
+            &self.g1_decomp_pso,
+            count,
+            &[
+                (in_buf.as_ref(), 0),
+                (out_buf.as_ref(), 1),
+                (count_buf.as_ref(), 2),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        read_buffer_slice::<GpuG1Affine>(&out_buf, count)
+    }
+
+    /// Accumulate Pippenger `G1` MSM buckets on Metal GPU (1 thread per bucket, zero atomics).
+    pub(crate) fn g1_msm_buckets(
+        &self,
+        pts: &[GpuG1Affine],
+        entries: &[u32],
+        offsets: &[u32],
+        num_buckets: usize,
+    ) -> Option<Vec<GpuG1Proj>> {
+        if pts.is_empty() || entries.is_empty() || num_buckets == 0 || offsets.len() != num_buckets + 1 {
+            return None;
+        }
+        let pts_buf = new_shared_buffer_from_slice(&self.device, pts)?;
+        let entries_buf = new_shared_buffer_from_slice(&self.device, entries)?;
+        let offsets_buf = new_shared_buffer_from_slice(&self.device, offsets)?;
+        let out_bytes = num_buckets.checked_mul(std::mem::size_of::<GpuG1Proj>())?;
+        let out_buf = new_shared_buffer_len(&self.device, out_bytes)?;
+        let nb_buf = new_shared_buffer_from_slice(&self.device, &[num_buckets as u32])?;
+        let ok = dispatch_1d(
+            &self.queue,
+            &self.g1_msm_buckets_pso,
+            num_buckets,
+            &[
+                (pts_buf.as_ref(), 0),
+                (entries_buf.as_ref(), 1),
+                (offsets_buf.as_ref(), 2),
+                (out_buf.as_ref(), 3),
+                (nb_buf.as_ref(), 4),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        read_buffer_slice::<GpuG1Proj>(&out_buf, num_buckets)
     }
 }
 
