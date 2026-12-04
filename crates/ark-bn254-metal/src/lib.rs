@@ -10,6 +10,7 @@ pub mod booth;
 pub mod enc;
 pub mod fq_mont;
 pub mod kangaroo;
+pub mod koshelev;
 #[cfg(target_os = "macos")]
 mod metal_backend;
 pub mod msm;
@@ -30,6 +31,7 @@ pub use enc::{
     batch_enc2_compressed_into,
 };
 pub use kangaroo::find_t_kangaroo_parallel;
+pub use koshelev::{koshelev_compress_g1_triples, koshelev_decompress_g1_triples};
 pub use msm::msm_g1;
 pub use xtr_bsgs::find_t_xtr_bsgs;
 

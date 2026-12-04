@@ -49,6 +49,9 @@ pub(crate) struct MetalContext {
     g1_norm_comp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g2_norm_comp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g1_decomp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_koshelev_prep_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fq_batch_inv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_koshelev_decomp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g1_msm_buckets_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     kangaroo_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     xtr_baby_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -210,6 +213,10 @@ impl MetalContext {
         let g1_norm_comp_pso = compile_pso(&device, &library, "g1_proj_normalize_compress_batch")?;
         let g2_norm_comp_pso = compile_pso(&device, &library, "g2_proj_normalize_compress_batch")?;
         let g1_decomp_pso = compile_pso(&device, &library, "g1_decompress_batch")?;
+        let g1_koshelev_prep_pso = compile_pso(&device, &library, "g1_koshelev_prep_dm")?;
+        let fq_batch_inv_pso = compile_pso(&device, &library, "fq_batch_inv_32")?;
+        let g1_koshelev_decomp_pso =
+            compile_pso(&device, &library, "g1_koshelev_decompress_batch")?;
         let g1_msm_buckets_pso = compile_pso(&device, &library, "g1_msm_buckets")?;
         let kangaroo_pso = compile_pso(&device, &library, "kangaroo_step")?;
         let xtr_baby_pso = compile_pso(&device, &library, "xtr_trace_baby_steps")?;
@@ -232,6 +239,9 @@ impl MetalContext {
             g1_norm_comp_pso,
             g2_norm_comp_pso,
             g1_decomp_pso,
+            g1_koshelev_prep_pso,
+            fq_batch_inv_pso,
+            g1_koshelev_decomp_pso,
             g1_msm_buckets_pso,
             kangaroo_pso,
             xtr_baby_pso,
@@ -908,6 +918,118 @@ impl MetalContext {
             return None;
         }
         read_buffer_slice::<GpuG1Proj>(&out_buf, num_buckets)
+    }
+
+    /// Batch-decompress 96-byte Koshelev BN254 `G1` triple records on Metal GPU in a single
+    /// 3-pass command buffer (prep DM -> batch invert -> 1-thread-per-record sixth root).
+    pub(crate) fn g1_koshelev_decompress_batch(&self, in_records: &[u8]) -> Option<Vec<GpuG1Affine>> {
+        if in_records.is_empty() {
+            return Some(Vec::new());
+        }
+        if !in_records.len().is_multiple_of(96) {
+            return None;
+        }
+        let num_records = in_records.len() / 96;
+        let num_pts = num_records.checked_mul(3)?;
+        let in_buf = new_shared_buffer_from_slice(&self.device, in_records)?;
+        let dm_bytes = num_records.checked_mul(std::mem::size_of::<GpuU256>())?;
+        let dm_buf = new_shared_buffer_len(&self.device, dm_bytes)?;
+        let out_bytes = num_pts.checked_mul(std::mem::size_of::<GpuG1Affine>())?;
+        let out_buf = new_shared_buffer_len(&self.device, out_bytes)?;
+        let nr_buf = new_shared_buffer_from_slice(&self.device, &[num_records as u32])?;
+        let cmd = self.queue.commandBuffer()?;
+
+        // Pass 1: Compute DM = D * M (1 thread per record)
+        {
+            let enc = cmd.computeCommandEncoder()?;
+            enc.setComputePipelineState(&self.g1_koshelev_prep_pso);
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(in_buf.as_ref()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(dm_buf.as_ref()), 0, 1);
+                enc.setBuffer_offset_atIndex(Some(nr_buf.as_ref()), 0, 2);
+            }
+            let max_tg = self
+                .g1_koshelev_prep_pso
+                .maxTotalThreadsPerThreadgroup()
+                .clamp(1, 256);
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: num_records,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: num_records.clamp(1, max_tg),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+        }
+
+        // Pass 2: In-place Montgomery batch inversion (32 elements per thread)
+        {
+            let chunks = num_records.div_ceil(32);
+            let enc = cmd.computeCommandEncoder()?;
+            enc.setComputePipelineState(&self.fq_batch_inv_pso);
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(dm_buf.as_ref()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(nr_buf.as_ref()), 0, 1);
+            }
+            let max_tg = self
+                .fq_batch_inv_pso
+                .maxTotalThreadsPerThreadgroup()
+                .clamp(1, 256);
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: chunks,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: chunks.clamp(1, max_tg),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+        }
+
+        // Pass 3: Full-occupancy 1-thread-per-record sixth-root decompression
+        {
+            let enc = cmd.computeCommandEncoder()?;
+            enc.setComputePipelineState(&self.g1_koshelev_decomp_pso);
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(in_buf.as_ref()), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(dm_buf.as_ref()), 0, 1);
+                enc.setBuffer_offset_atIndex(Some(out_buf.as_ref()), 0, 2);
+                enc.setBuffer_offset_atIndex(Some(nr_buf.as_ref()), 0, 3);
+            }
+            let max_tg = self
+                .g1_koshelev_decomp_pso
+                .maxTotalThreadsPerThreadgroup()
+                .clamp(1, 256);
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: num_records,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: num_records.clamp(1, max_tg),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.endEncoding();
+        }
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() != MTLCommandBufferStatus::Completed || cmd.error().is_some() {
+            return None;
+        }
+        read_buffer_slice::<GpuG1Affine>(&out_buf, num_pts)
     }
 }
 

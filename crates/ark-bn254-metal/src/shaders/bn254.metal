@@ -53,6 +53,43 @@ constant uint FQ_HALF_P[8] = {
     0x7098d014u, 0x18322739u
 };
 
+// 6^{-1} mod ((p - 1) / 18) for Koshelev sixth-root batch G1 decompression
+constant uint FQ_SIXTH_ROOT_EXP[8] = {
+    0xc2e95794u, 0x8069cd98u,
+    0xb1df5799u, 0x09626f99u,
+    0xee4aba9cu, 0x43cad3d1u,
+    0x647fed57u, 0x023d885fu
+};
+
+// Primitive 9th root of unity eta9 and eta9^2 in Montgomery form
+constant uint FQ_ETA9[8] = {
+    0x37a81ebau, 0x7e304262u,
+    0x687cc3f0u, 0x9c994bacu,
+    0xb035df60u, 0x6de743a0u,
+    0xf332fb84u, 0x1626899cu
+};
+constant uint FQ_ETA9_SQ[8] = {
+    0x6840b77bu, 0x1813fcc8u,
+    0xa8a3cc4fu, 0x913e188eu,
+    0xf3ed8652u, 0x5381472bu,
+    0x162d4b98u, 0x15caa67fu
+};
+
+// Primitive 6th root of unity zeta6^1 and zeta6^2 in Montgomery form
+// (zeta6^3 = -1, zeta6^4 = -zeta6^1, zeta6^5 = -zeta6^2)
+constant uint FQ_ZETA6_1[8] = {
+    0x00fa1bf2u, 0xca8d8005u,
+    0x68b39769u, 0xf0c5d614u,
+    0xad0d4418u, 0x0e201271u,
+    0xbad856e6u, 0x04290f65u
+};
+constant uint FQ_ZETA6_2[8] = {
+    0x13e80b9cu, 0x3350c88eu,
+    0xdb5e56b9u, 0x7dce557cu,
+    0xb615564au, 0x6001b4b8u,
+    0x020217e0u, 0x2682e617u
+};
+
 // -p^{-1} mod 2^32
 constant uint FQ_INV32 = 0xe4866389u;
 
@@ -1249,4 +1286,276 @@ kernel void g1_msm_buckets(
         acc = g1_madd(acc, pt);
     }
     out_buckets[gid] = acc;
+}
+
+// ============================================================================
+// Koshelev Batch G1 Decompression (1 sixth root per 3 G1 points = 96B record)
+// ============================================================================
+
+inline GpuU256 fq_load_const(constant uint c[8]) {
+    GpuU256 r;
+    for (uint i = 0u; i < 8u; ++i) r.limbs[i] = c[i];
+    return r;
+}
+
+inline bool fq_lt_canon(GpuU256 a, GpuU256 b) {
+    for (int i = 7; i >= 0; --i) {
+        if (a.limbs[i] != b.limbs[i]) {
+            return a.limbs[i] < b.limbs[i];
+        }
+    }
+    return false;
+}
+
+inline GpuG1Affine decompress_single_g1_inline(device const uchar* src) {
+    uchar top = src[31];
+    bool is_inf = (top & 0x40u) != 0u;
+    bool y_neg = (top & 0x80u) != 0u;
+    GpuU256 x_canon = read_u256_le_bytes(src);
+    x_canon.limbs[7] &= 0x3fffffffu;
+    GpuG1Affine out;
+    if (is_inf) {
+        out.x = fq_zero();
+        out.y = fq_zero();
+        out.infinity = (!fq_is_zero(x_canon) || y_neg) ? 2u : 1u;
+        out._pad = 0u;
+        return out;
+    }
+    if (fq_geq_p(x_canon)) {
+        out.x = fq_zero();
+        out.y = fq_zero();
+        out.infinity = 2u;
+        out._pad = 0u;
+        return out;
+    }
+    GpuU256 x_mont = fq_to_mont(x_canon);
+    GpuU256 rhs = fq_add(fq_mont_mul(fq_mont_sqr(x_mont), x_mont), fq_add(fq_dbl(fq_one()), fq_one()));
+    GpuU256 y_mont = fq_sqrt(rhs);
+    if (!fq_eq(fq_mont_sqr(y_mont), rhs)) {
+        out.x = fq_zero();
+        out.y = fq_zero();
+        out.infinity = 2u;
+        out._pad = 0u;
+        return out;
+    }
+    if (fq_gt_half_p(fq_from_mont(y_mont)) != y_neg) {
+        y_mont = fq_neg(y_mont);
+    }
+    out.x = x_mont;
+    out.y = y_mont;
+    out.infinity = 0u;
+    out._pad = 0u;
+    return out;
+}
+
+// Compute a sixth root of `z` in Fq (Montgomery form); returns false if `z` is not a 6th power.
+inline bool fq_sixth_root(GpuU256 z, thread GpuU256& out) {
+    GpuU256 r = fq_pow_const(z, FQ_SIXTH_ROOT_EXP);
+    GpuU256 r2 = fq_mont_sqr(r);
+    GpuU256 r6 = fq_mont_mul(fq_mont_sqr(r2), r2);
+    if (fq_eq(r6, z)) {
+        out = r;
+        return true;
+    }
+    GpuU256 r_e1 = fq_mont_mul(r, fq_load_const(FQ_ETA9));
+    GpuU256 r2_1 = fq_mont_sqr(r_e1);
+    if (fq_eq(fq_mont_mul(fq_mont_sqr(r2_1), r2_1), z)) {
+        out = r_e1;
+        return true;
+    }
+    GpuU256 r_e2 = fq_mont_mul(r, fq_load_const(FQ_ETA9_SQ));
+    GpuU256 r2_2 = fq_mont_sqr(r_e2);
+    if (fq_eq(fq_mont_mul(fq_mont_sqr(r2_2), r2_2), z)) {
+        out = r_e2;
+        return true;
+    }
+    return false;
+}
+
+// Pass 1: Compute DM = D * M for each Koshelev record (1 thread per record, zero spills).
+kernel void g1_koshelev_prep_dm(
+    device const uchar* in_records [[buffer(0)]],
+    device GpuU256* dm_buf [[buffer(1)]],
+    constant uint& num_records [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_records) return;
+    device const uchar* rec = in_records + gid * 96u;
+    if ((rec[31] & 0xc0u) != 0xc0u) {
+        dm_buf[gid] = fq_zero();
+        return;
+    }
+    GpuU256 u2_c = read_u256_le_bytes(rec);
+    u2_c.limbs[7] &= 0x3fffffffu;
+    GpuU256 u3_c = read_u256_le_bytes(rec + 32u);
+    u3_c.limbs[7] &= 0x3fffffffu;
+    GpuU256 s_c = read_u256_le_bytes(rec + 64u);
+    s_c.limbs[7] &= 0x3fffffffu;
+    if (fq_geq_p(u2_c) || fq_geq_p(u3_c) || fq_geq_p(s_c)) {
+        dm_buf[gid] = fq_zero();
+        return;
+    }
+    GpuU256 one = fq_one();
+    GpuU256 u2 = fq_to_mont(u2_c);
+    GpuU256 u3 = fq_to_mont(u3_c);
+    GpuU256 s = fq_to_mont(s_c);
+    GpuU256 B = fq_sub(fq_mont_mul(fq_mont_sqr(u2), u2), one);
+    GpuU256 A = fq_sub(fq_mont_mul(fq_mont_sqr(u3), u3), one);
+    GpuU256 s2 = fq_mont_sqr(s);
+    GpuU256 D = fq_sub(A, fq_mont_mul(s2, B));
+    GpuU256 Rn = fq_dbl(fq_dbl(fq_mont_mul(fq_mont_mul(s, fq_sub(one, s)), fq_sub(fq_mont_mul(s, B), A))));
+    GpuU256 M = fq_mont_mul(fq_mont_sqr(Rn), fq_sub(fq_mont_sqr(D), Rn));
+    dm_buf[gid] = fq_mont_mul(D, M);
+}
+
+// Pass 2: In-place Montgomery batch inversion of dm_buf (32 elements per thread).
+kernel void fq_batch_inv_32(
+    device GpuU256* vals [[buffer(0)]],
+    constant uint& count [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    constexpr uint CHUNK = 32u;
+    uint start = gid * CHUNK;
+    if (start >= count) return;
+    uint len = min(CHUNK, count - start);
+
+    GpuU256 prefix[CHUNK];
+    GpuU256 prod = fq_one();
+    for (uint i = 0u; i < len; ++i) {
+        prefix[i] = prod;
+        GpuU256 v = vals[start + i];
+        if (!fq_is_zero(v)) {
+            prod = fq_mont_mul(prod, v);
+        }
+    }
+    GpuU256 inv = fq_inv(prod);
+    for (int i = int(len) - 1; i >= 0; --i) {
+        uint idx = start + uint(i);
+        GpuU256 v = vals[idx];
+        if (!fq_is_zero(v)) {
+            vals[idx] = fq_mont_mul(inv, prefix[i]);
+            inv = fq_mont_mul(inv, v);
+        }
+    }
+}
+
+// Pass 3: Full-occupancy 1-thread-per-record Koshelev G1 triple decompression (zero register spills).
+kernel void g1_koshelev_decompress_batch(
+    device const uchar* in_records [[buffer(0)]],
+    device const GpuU256* dm_inv_buf [[buffer(1)]],
+    device GpuG1Affine* out_pts [[buffer(2)]],
+    constant uint& num_records [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_records) return;
+    device const uchar* rec = in_records + gid * 96u;
+    device GpuG1Affine* dst = out_pts + gid * 3u;
+
+    if ((rec[31] & 0xc0u) != 0xc0u) {
+        dst[0] = decompress_single_g1_inline(rec);
+        dst[1] = decompress_single_g1_inline(rec + 32u);
+        dst[2] = decompress_single_g1_inline(rec + 64u);
+        return;
+    }
+
+    uint want_rank = uint((rec[63] >> 6u) & 3u) | (uint((rec[95] >> 6u) & 1u) << 2u);
+    GpuU256 dm_inv = dm_inv_buf[gid];
+    if (want_rank >= 6u || (rec[95] & 0x80u) != 0u || fq_is_zero(dm_inv)) {
+        GpuG1Affine bad;
+        bad.x = fq_zero();
+        bad.y = fq_zero();
+        bad.infinity = 2u;
+        bad._pad = 0u;
+        dst[0] = bad;
+        dst[1] = bad;
+        dst[2] = bad;
+        return;
+    }
+
+    GpuU256 u2_c = read_u256_le_bytes(rec);
+    u2_c.limbs[7] &= 0x3fffffffu;
+    GpuU256 u3_c = read_u256_le_bytes(rec + 32u);
+    u3_c.limbs[7] &= 0x3fffffffu;
+    GpuU256 s_c = read_u256_le_bytes(rec + 64u);
+    s_c.limbs[7] &= 0x3fffffffu;
+
+    GpuU256 one = fq_one();
+    GpuU256 u2 = fq_to_mont(u2_c);
+    GpuU256 u3 = fq_to_mont(u3_c);
+    GpuU256 s = fq_to_mont(s_c);
+
+    GpuU256 B = fq_sub(fq_mont_mul(fq_mont_sqr(u2), u2), one);
+    GpuU256 A = fq_sub(fq_mont_mul(fq_mont_sqr(u3), u3), one);
+    GpuU256 s2 = fq_mont_sqr(s);
+    GpuU256 D = fq_sub(A, fq_mont_mul(s2, B));
+    GpuU256 Nv = fq_sub(fq_mont_mul(fq_sub(fq_dbl(s), s2), B), A);
+    GpuU256 Rn = fq_dbl(fq_dbl(fq_mont_mul(fq_mont_mul(s, fq_sub(one, s)), fq_sub(fq_mont_mul(s, B), A))));
+    GpuU256 M = fq_mont_mul(fq_mont_sqr(Rn), fq_sub(fq_mont_sqr(D), Rn));
+
+    GpuU256 inv_D = fq_mont_mul(dm_inv, M);
+    GpuU256 inv_M = fq_mont_mul(dm_inv, D);
+
+    GpuU256 three = fq_add(fq_dbl(one), one);
+    GpuU256 t_tilde;
+    if (!fq_sixth_root(fq_mont_mul(three, inv_M), t_tilde)) {
+        GpuG1Affine bad;
+        bad.x = fq_zero();
+        bad.y = fq_zero();
+        bad.infinity = 2u;
+        bad._pad = 0u;
+        dst[0] = bad;
+        dst[1] = bad;
+        dst[2] = bad;
+        return;
+    }
+
+    GpuU256 t0 = fq_mont_mul(t_tilde, D);
+    GpuU256 t1 = fq_mont_mul(t0, fq_load_const(FQ_ZETA6_1));
+    GpuU256 t2 = fq_mont_mul(t0, fq_load_const(FQ_ZETA6_2));
+    GpuU256 cands[6] = { t0, t1, t2, fq_neg(t0), fq_neg(t1), fq_neg(t2) };
+    GpuU256 cands_c[6];
+    for (uint m = 0u; m < 6u; ++m) {
+        cands_c[m] = fq_from_mont(cands[m]);
+    }
+    GpuU256 t = t0;
+    for (uint m = 0u; m < 6u; ++m) {
+        uint rank = 0u;
+        for (uint j = 0u; j < 6u; ++j) {
+            if (j != m && fq_lt_canon(cands_c[j], cands_c[m])) {
+                rank += 1u;
+            }
+        }
+        if (rank == want_rank) {
+            t = cands[m];
+            break;
+        }
+    }
+
+    GpuU256 r = fq_mont_mul(Rn, fq_mont_sqr(inv_D));
+    GpuU256 x1 = fq_mont_mul(r, fq_mont_sqr(t));
+    GpuU256 y1 = fq_mont_mul(x1, t);
+    GpuU256 v2 = fq_mont_mul(Nv, inv_D);
+    GpuU256 v3 = fq_add(one, fq_mont_mul(s, fq_sub(v2, one)));
+
+    GpuG1Affine p1;
+    p1.x = x1;
+    p1.y = y1;
+    p1.infinity = 0u;
+    p1._pad = 0u;
+
+    GpuG1Affine p2;
+    p2.x = fq_mont_mul(u2, x1);
+    p2.y = fq_mont_mul(v2, y1);
+    p2.infinity = 0u;
+    p2._pad = 0u;
+
+    GpuG1Affine p3;
+    p3.x = fq_mont_mul(u3, x1);
+    p3.y = fq_mont_mul(v3, y1);
+    p3.infinity = 0u;
+    p3._pad = 0u;
+
+    dst[0] = p1;
+    dst[1] = p2;
+    dst[2] = p3;
 }
