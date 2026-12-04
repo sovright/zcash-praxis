@@ -2838,24 +2838,41 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         let mut g2_lam = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
         let mut g2_psi = Vec::with_capacity(p.k1);
 
-        for k1 in 0..p.k1 {
-            let mut acc_r1 = G2Projective::zero();
-            let mut acc_r2 = G2Projective::zero();
-            let mut acc_sc = G2Projective::zero();
-            for (l_idx, &leg) in legs.iter().enumerate() {
-                let w = Cell { k1, leg }.weight(p, &weights);
-                if !w.is_zero() {
-                    if w.is_one() {
-                        acc_r1 += r1_x[l_idx];
-                        acc_r2 += r2_x[l_idx];
-                        acc_sc += &sc_aff[l_idx];
-                    } else {
-                        acc_r1 += r1_x[l_idx] * w;
-                        acc_r2 += r2_x[l_idx] * w;
-                        acc_sc += G2Projective::from(sc_aff[l_idx]) * w;
-                    }
+        // Each of the 3 * legs bases is multiplied by K1 weights: a fixed-base table per
+        // base makes that one mixed addition per window instead of a scalar multiplication.
+        // The 3 * legs * K1 multiples are held at once and, while they are being built,
+        // one window table per rayon worker.
+        let leg_weights: Vec<Vec<Fr>> = legs
+            .par_iter()
+            .map(|&leg| {
+                (0..p.k1)
+                    .map(|k1| Cell { k1, leg }.weight(p, &weights))
+                    .collect()
+            })
+            .collect();
+        let multiples: Vec<Vec<G2Affine>> = (0..3 * legs.len())
+            .into_par_iter()
+            .map(|b| {
+                let l_idx = b % legs.len();
+                let base = match b / legs.len() {
+                    0 => r1_x[l_idx],
+                    1 => r2_x[l_idx],
+                    _ => sc_aff[l_idx].into(),
+                };
+                ark_ec::ScalarMul::batch_mul(base, &leg_weights[l_idx])
+            })
+            .collect();
+        let assembled: Vec<[G2Projective; 3]> = (0..p.k1)
+            .into_par_iter()
+            .map(|k1| {
+                let mut acc = [G2Projective::zero(); 3];
+                for (b, column) in multiples.iter().enumerate() {
+                    acc[b / legs.len()] += &column[k1];
                 }
-            }
+                acc
+            })
+            .collect();
+        for [acc_r1, acc_r2, acc_sc] in assembled {
             g2_lam.push(acc_r1);
             g2_lam.push(acc_r2);
             g2_psi.push(acc_sc);
