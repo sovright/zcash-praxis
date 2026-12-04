@@ -1,28 +1,31 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// BN254 base field Fq parameters (little-endian 4 x 64-bit limbs)
+// BN254 base field Fq parameters (little-endian 8 x 32-bit limbs)
+// Apple GPUs emulate 64-bit integer multiplication in software, whereas 32x32->64
+// multiply-accumulate is native. Little-endian uint[8] has the exact same 32-byte
+// ABI layout as little-endian u64[4] on aarch64.
 // p = 21888242871839275222246405745257275088696311157297823662689037894645226208583
-constant ulong FQ_P[4] = {
-    0x3c208c16d87cfd47ul,
-    0x97816a916871ca8dul,
-    0xb85045b68181585dul,
-    0x30644e72e131a029ul
+constant uint FQ_P[8] = {
+    0xd87cfd47u, 0x3c208c16u,
+    0x6871ca8du, 0x97816a91u,
+    0x8181585du, 0xb85045b6u,
+    0xe131a029u, 0x30644e72u
 };
 
 // R = 2^256 mod p (Montgomery representation of 1)
-constant ulong FQ_ONE[4] = {
-    0xd35d438dc58f0d9dul,
-    0x0a78eb28f5c70b3dul,
-    0x666ea36f7879462cul,
-    0x0e0a77c19a07df2ful
+constant uint FQ_ONE[8] = {
+    0xc58f0d9du, 0xd35d438du,
+    0xf5c70b3du, 0x0a78eb28u,
+    0x7879462cu, 0x666ea36fu,
+    0x9a07df2fu, 0x0e0a77c1u
 };
 
-// -p^{-1} mod 2^64
-constant ulong FQ_INV = 0x87d20782e4866389ul;
+// -p^{-1} mod 2^32
+constant uint FQ_INV32 = 0xe4866389u;
 
 struct GpuU256 {
-    ulong limbs[4];
+    uint limbs[8];
 };
 
 struct GpuFq2 {
@@ -99,94 +102,77 @@ struct GpuKangarooDp {
 };
 
 // ============================================================================
-// Fq (254-bit prime field, Montgomery form)
+// Fq (254-bit prime field, 8x32-bit limbs in Montgomery form)
 // ============================================================================
 
 inline GpuU256 fq_zero() {
     GpuU256 z;
-    z.limbs[0] = 0ul;
-    z.limbs[1] = 0ul;
-    z.limbs[2] = 0ul;
-    z.limbs[3] = 0ul;
+    for (uint i = 0u; i < 8u; ++i) {
+        z.limbs[i] = 0u;
+    }
     return z;
 }
 
 inline GpuU256 fq_one() {
     GpuU256 o;
-    o.limbs[0] = FQ_ONE[0];
-    o.limbs[1] = FQ_ONE[1];
-    o.limbs[2] = FQ_ONE[2];
-    o.limbs[3] = FQ_ONE[3];
+    for (uint i = 0u; i < 8u; ++i) {
+        o.limbs[i] = FQ_ONE[i];
+    }
     return o;
 }
 
 inline bool fq_is_zero(GpuU256 a) {
-    return (a.limbs[0] | a.limbs[1] | a.limbs[2] | a.limbs[3]) == 0ul;
+    uint acc = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        acc |= a.limbs[i];
+    }
+    return acc == 0u;
 }
 
 inline bool fq_eq(GpuU256 a, GpuU256 b) {
-    return ((a.limbs[0] ^ b.limbs[0]) |
-            (a.limbs[1] ^ b.limbs[1]) |
-            (a.limbs[2] ^ b.limbs[2]) |
-            (a.limbs[3] ^ b.limbs[3])) == 0ul;
+    uint acc = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        acc |= (a.limbs[i] ^ b.limbs[i]);
+    }
+    return acc == 0u;
 }
 
 inline GpuU256 fq_reduce_once(GpuU256 a) {
     GpuU256 d;
-    ulong borrow = 0ul;
-    for (uint i = 0u; i < 4u; ++i) {
-        ulong ai = a.limbs[i];
-        ulong pi = FQ_P[i];
-        ulong tmp = ai - pi;
-        ulong b1 = (ai < pi) ? 1ul : 0ul;
-        ulong res = tmp - borrow;
-        ulong b2 = (tmp < borrow) ? 1ul : 0ul;
-        d.limbs[i] = res;
-        borrow = b1 + b2;
+    long borrow = 0l;
+    for (uint i = 0u; i < 8u; ++i) {
+        long diff = long(a.limbs[i]) - long(FQ_P[i]) + borrow;
+        d.limbs[i] = uint(diff);
+        borrow = diff >> 32;
     }
-    return (borrow == 0ul) ? d : a;
+    return (borrow == 0l) ? d : a;
 }
 
 inline GpuU256 fq_add(GpuU256 a, GpuU256 b) {
     GpuU256 s;
     ulong carry = 0ul;
-    for (uint i = 0u; i < 4u; ++i) {
-        ulong ai = a.limbs[i];
-        ulong bi = b.limbs[i];
-        ulong s1 = ai + bi;
-        ulong c1 = (s1 < ai) ? 1ul : 0ul;
-        ulong res = s1 + carry;
-        ulong c2 = (res < s1) ? 1ul : 0ul;
-        s.limbs[i] = res;
-        carry = c1 + c2;
+    for (uint i = 0u; i < 8u; ++i) {
+        ulong sum = ulong(a.limbs[i]) + ulong(b.limbs[i]) + carry;
+        s.limbs[i] = uint(sum);
+        carry = sum >> 32;
     }
     return fq_reduce_once(s);
 }
 
 inline GpuU256 fq_sub(GpuU256 a, GpuU256 b) {
     GpuU256 d;
-    ulong borrow = 0ul;
-    for (uint i = 0u; i < 4u; ++i) {
-        ulong ai = a.limbs[i];
-        ulong bi = b.limbs[i];
-        ulong tmp = ai - bi;
-        ulong b1 = (ai < bi) ? 1ul : 0ul;
-        ulong res = tmp - borrow;
-        ulong b2 = (tmp < borrow) ? 1ul : 0ul;
-        d.limbs[i] = res;
-        borrow = b1 + b2;
+    long borrow = 0l;
+    for (uint i = 0u; i < 8u; ++i) {
+        long diff = long(a.limbs[i]) - long(b.limbs[i]) + borrow;
+        d.limbs[i] = uint(diff);
+        borrow = diff >> 32;
     }
-    if (borrow != 0ul) {
+    if (borrow != 0l) {
         ulong carry = 0ul;
-        for (uint i = 0u; i < 4u; ++i) {
-            ulong di = d.limbs[i];
-            ulong pi = FQ_P[i];
-            ulong s1 = di + pi;
-            ulong c1 = (s1 < di) ? 1ul : 0ul;
-            ulong res = s1 + carry;
-            ulong c2 = (res < s1) ? 1ul : 0ul;
-            d.limbs[i] = res;
-            carry = c1 + c2;
+        for (uint i = 0u; i < 8u; ++i) {
+            ulong sum = ulong(d.limbs[i]) + ulong(FQ_P[i]) + carry;
+            d.limbs[i] = uint(sum);
+            carry = sum >> 32;
         }
     }
     return d;
@@ -197,16 +183,11 @@ inline GpuU256 fq_neg(GpuU256 a) {
         return a;
     }
     GpuU256 d;
-    ulong borrow = 0ul;
-    for (uint i = 0u; i < 4u; ++i) {
-        ulong pi = FQ_P[i];
-        ulong ai = a.limbs[i];
-        ulong tmp = pi - ai;
-        ulong b1 = (pi < ai) ? 1ul : 0ul;
-        ulong res = tmp - borrow;
-        ulong b2 = (tmp < borrow) ? 1ul : 0ul;
-        d.limbs[i] = res;
-        borrow = b1 + b2;
+    long borrow = 0l;
+    for (uint i = 0u; i < 8u; ++i) {
+        long diff = long(FQ_P[i]) - long(a.limbs[i]) + borrow;
+        d.limbs[i] = uint(diff);
+        borrow = diff >> 32;
     }
     return d;
 }
@@ -215,38 +196,33 @@ inline GpuU256 fq_dbl(GpuU256 a) {
     return fq_add(a, a);
 }
 
-inline ulong mac(ulong a, ulong b, ulong c, thread ulong& carry) {
-    ulong p_lo = b * c;
-    ulong p_hi = mulhi(b, c);
-    ulong s1 = p_lo + a;
-    ulong c1 = (s1 < p_lo) ? 1ul : 0ul;
-    ulong lo = s1 + carry;
-    ulong c2 = (lo < s1) ? 1ul : 0ul;
-    carry = p_hi + c1 + c2;
-    return lo;
-}
-
+// Native 8x32-bit CIOS Montgomery multiplication.
+// Because p < 2^254, for a, b < 2p we have (t + a*b[i] + m*p) / 2^32 < 2p < 2^255,
+// so no 9th carry limb is needed and a single conditional subtraction yields [0, p).
 inline GpuU256 fq_mont_mul(GpuU256 a, GpuU256 b) {
-    ulong t[4] = {0ul, 0ul, 0ul, 0ul};
-    for (uint i = 0u; i < 4u; ++i) {
-        ulong bi = b.limbs[i];
+    uint t[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    for (uint i = 0u; i < 8u; ++i) {
+        ulong bi = ulong(b.limbs[i]);
         ulong carry = 0ul;
-        for (uint j = 0u; j < 4u; ++j) {
-            t[j] = mac(t[j], a.limbs[j], bi, carry);
+        for (uint j = 0u; j < 8u; ++j) {
+            ulong acc = ulong(t[j]) + ulong(a.limbs[j]) * bi + carry;
+            t[j] = uint(acc);
+            carry = acc >> 32;
         }
-        ulong m = t[0] * FQ_INV;
-        ulong carry2 = 0ul;
-        (void)mac(t[0], m, FQ_P[0], carry2);
-        for (uint j = 1u; j < 4u; ++j) {
-            t[j - 1] = mac(t[j], m, FQ_P[j], carry2);
+        uint m = t[0] * FQ_INV32;
+        ulong ml = ulong(m);
+        ulong carry2 = (ulong(t[0]) + ml * ulong(FQ_P[0])) >> 32;
+        for (uint j = 1u; j < 8u; ++j) {
+            ulong acc = ulong(t[j]) + ml * ulong(FQ_P[j]) + carry2;
+            t[j - 1] = uint(acc);
+            carry2 = acc >> 32;
         }
-        t[3] = carry + carry2;
+        t[7] = uint(carry + carry2);
     }
     GpuU256 out;
-    out.limbs[0] = t[0];
-    out.limbs[1] = t[1];
-    out.limbs[2] = t[2];
-    out.limbs[3] = t[3];
+    for (uint i = 0u; i < 8u; ++i) {
+        out.limbs[i] = t[i];
+    }
     return fq_reduce_once(out);
 }
 
@@ -657,13 +633,13 @@ kernel void batch_enc1_proj(
     uint carry = 0u;
     for (uint i = 0u; i < 26u; ++i) {
         uint bit = i * 10u;
-        uint limb_idx = bit / 64u;
-        uint bit_in_limb = bit % 64u;
-        ulong lo = s.limbs[limb_idx] >> bit_in_limb;
-        ulong hi = (bit_in_limb + 10u > 64u && limb_idx < 3u)
-            ? (s.limbs[limb_idx + 1u] << (64u - bit_in_limb))
-            : 0ul;
-        uint u_i = uint((lo | hi) & 1023ul);
+        uint limb_idx = bit / 32u;
+        uint bit_in_limb = bit % 32u;
+        uint lo = s.limbs[limb_idx] >> bit_in_limb;
+        uint hi = (bit_in_limb + 10u > 32u && limb_idx < 7u)
+            ? (s.limbs[limb_idx + 1u] << (32u - bit_in_limb))
+            : 0u;
+        uint u_i = (lo | hi) & 1023u;
         uint val = u_i + carry;
         if (val > 512u) {
             uint mag = 1024u - val;
@@ -697,13 +673,13 @@ kernel void batch_enc2_proj(
     uint carry = 0u;
     for (uint i = 0u; i < 26u; ++i) {
         uint bit = i * 10u;
-        uint limb_idx = bit / 64u;
-        uint bit_in_limb = bit % 64u;
-        ulong lo = s.limbs[limb_idx] >> bit_in_limb;
-        ulong hi = (bit_in_limb + 10u > 64u && limb_idx < 3u)
-            ? (s.limbs[limb_idx + 1u] << (64u - bit_in_limb))
-            : 0ul;
-        uint u_i = uint((lo | hi) & 1023ul);
+        uint limb_idx = bit / 32u;
+        uint bit_in_limb = bit % 32u;
+        uint lo = s.limbs[limb_idx] >> bit_in_limb;
+        uint hi = (bit_in_limb + 10u > 32u && limb_idx < 7u)
+            ? (s.limbs[limb_idx + 1u] << (32u - bit_in_limb))
+            : 0u;
+        uint u_i = (lo | hi) & 1023u;
         uint val = u_i + carry;
         if (val > 512u) {
             uint mag = 1024u - val;
@@ -746,7 +722,8 @@ kernel void kangaroo_step(
     if (gid >= params.n_walkers) return;
     GpuKangarooWalker w = walkers[gid];
     for (uint step = 0u; step < params.steps_per_dispatch; ++step) {
-        ulong fp = splitmix64(w.pt.c0.c0.c0.limbs[0]);
+        ulong low64 = ulong(w.pt.c0.c0.c0.limbs[0]) | (ulong(w.pt.c0.c0.c0.limbs[1]) << 32u);
+        ulong fp = splitmix64(low64);
         if ((fp & params.dp_mask) == 0ul) {
             uint slot = atomic_fetch_add_explicit(dp_count, 1u, memory_order_relaxed);
             if (slot < params.max_dps) {
@@ -775,4 +752,164 @@ kernel void kangaroo_step(
         }
     }
     walkers[gid] = w;
+}
+
+// ============================================================================
+// XTR-Style Palindromic Trace Recurrence BSGS Kernels (6 Fq muls + 11 Fq adds)
+// ============================================================================
+
+struct GpuXtrCoeffs {
+    GpuU256 k[6];
+};
+
+struct GpuXtrSeed {
+    GpuU256 w[12];
+    uint pos;
+    uint _pad;
+};
+
+struct GpuXtrParams {
+    ulong bitmap_mask;
+    uint n_lanes;
+    uint steps_per_lane;
+    uint max_hits;
+    uint emit_initial;
+};
+
+struct GpuXtrHit {
+    ulong fp;
+    uint lane_id;
+    uint step_in_lane;
+};
+
+inline ulong xtr_fingerprint(GpuU256 val) {
+    ulong low64 = ulong(val.limbs[0]) | (ulong(val.limbs[1]) << 32u);
+    return splitmix64(low64);
+}
+
+inline uint ring12_add(uint pos, uint off) {
+    uint s = pos + off;
+    return (s >= 12u) ? (s - 12u) : s;
+}
+
+// Advance the palindromic degree-12 recurrence by 1 step:
+//   next = k[0]*(w[-1]+w[-11]) + k[1]*(w[-2]+w[-10]) + k[2]*(w[-3]+w[-9])
+//        + k[3]*(w[-4]+w[-8])  + k[4]*(w[-5]+w[-7])  + k[5]*w[-6] - w[-12]
+// Cost: 6 Fq Montgomery multiplications + 11 Fq additions/subtractions.
+inline GpuU256 xtr_step(thread GpuU256 w[12], thread uint& pos, constant GpuXtrCoeffs& coeffs) {
+    GpuU256 s1 = fq_add(w[ring12_add(pos, 11u)], w[ring12_add(pos, 1u)]);
+    GpuU256 s2 = fq_add(w[ring12_add(pos, 10u)], w[ring12_add(pos, 2u)]);
+    GpuU256 s3 = fq_add(w[ring12_add(pos, 9u)],  w[ring12_add(pos, 3u)]);
+    GpuU256 s4 = fq_add(w[ring12_add(pos, 8u)],  w[ring12_add(pos, 4u)]);
+    GpuU256 s5 = fq_add(w[ring12_add(pos, 7u)],  w[ring12_add(pos, 5u)]);
+    GpuU256 mid = w[ring12_add(pos, 6u)];
+
+    GpuU256 acc = fq_mont_mul(coeffs.k[0], s1);
+    acc = fq_add(acc, fq_mont_mul(coeffs.k[1], s2));
+    acc = fq_add(acc, fq_mont_mul(coeffs.k[2], s3));
+    acc = fq_add(acc, fq_mont_mul(coeffs.k[3], s4));
+    acc = fq_add(acc, fq_mont_mul(coeffs.k[4], s5));
+    acc = fq_add(acc, fq_mont_mul(coeffs.k[5], mid));
+    acc = fq_sub(acc, w[pos]);
+
+    w[pos] = acc;
+    pos = (pos == 11u) ? 0u : (pos + 1u);
+    return acc;
+}
+
+kernel void xtr_trace_baby_steps(
+    device const GpuXtrSeed* seeds [[buffer(0)]],
+    constant GpuXtrCoeffs& coeffs [[buffer(1)]],
+    device ulong* out_fps [[buffer(2)]],
+    device atomic_uint* bitmap [[buffer(3)]],
+    constant GpuXtrParams& params [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params.n_lanes) return;
+    GpuXtrSeed seed = seeds[gid];
+    GpuU256 w[12];
+    for (uint i = 0u; i < 12u; ++i) {
+        w[i] = seed.w[i];
+    }
+    uint pos = seed.pos;
+    uint base_idx = gid * params.steps_per_lane;
+    uint init_count = min(params.steps_per_lane, 12u);
+    for (uint step = 0u; step < init_count; ++step) {
+        ulong fp = xtr_fingerprint(w[ring12_add(pos, step)]);
+        out_fps[base_idx + step] = fp;
+        ulong b1 = fp & params.bitmap_mask;
+        ulong b2 = (fp >> 32u) & params.bitmap_mask;
+        atomic_fetch_or_explicit(&bitmap[b1 >> 5u], 1u << (uint(b1) & 31u), memory_order_relaxed);
+        atomic_fetch_or_explicit(&bitmap[b2 >> 5u], 1u << (uint(b2) & 31u), memory_order_relaxed);
+    }
+    for (uint step = 12u; step < params.steps_per_lane; ++step) {
+        GpuU256 val = xtr_step(w, pos, coeffs);
+        ulong fp = xtr_fingerprint(val);
+        out_fps[base_idx + step] = fp;
+        ulong b1 = fp & params.bitmap_mask;
+        ulong b2 = (fp >> 32u) & params.bitmap_mask;
+        atomic_fetch_or_explicit(&bitmap[b1 >> 5u], 1u << (uint(b1) & 31u), memory_order_relaxed);
+        atomic_fetch_or_explicit(&bitmap[b2 >> 5u], 1u << (uint(b2) & 31u), memory_order_relaxed);
+    }
+}
+
+kernel void xtr_trace_giant_steps(
+    device GpuXtrSeed* seeds [[buffer(0)]],
+    constant GpuXtrCoeffs& coeffs [[buffer(1)]],
+    device const uint* bitmap [[buffer(2)]],
+    device GpuXtrHit* hits [[buffer(3)]],
+    device atomic_uint* hit_count [[buffer(4)]],
+    constant GpuXtrParams& params [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params.n_lanes) return;
+    GpuXtrSeed seed = seeds[gid];
+    GpuU256 w[12];
+    for (uint i = 0u; i < 12u; ++i) {
+        w[i] = seed.w[i];
+    }
+    uint pos = seed.pos;
+    uint start_step = 0u;
+    if (params.emit_initial != 0u) {
+        uint init_count = min(params.steps_per_lane, 12u);
+        for (uint step = 0u; step < init_count; ++step) {
+            ulong fp = xtr_fingerprint(w[ring12_add(pos, step)]);
+            ulong b1 = fp & params.bitmap_mask;
+            ulong b2 = (fp >> 32u) & params.bitmap_mask;
+            if (((bitmap[b1 >> 5u] & (1u << (uint(b1) & 31u))) != 0u) &&
+                ((bitmap[b2 >> 5u] & (1u << (uint(b2) & 31u))) != 0u)) {
+                uint slot = atomic_fetch_add_explicit(hit_count, 1u, memory_order_relaxed);
+                if (slot < params.max_hits) {
+                    GpuXtrHit h;
+                    h.fp = fp;
+                    h.lane_id = gid;
+                    h.step_in_lane = step;
+                    hits[slot] = h;
+                }
+            }
+        }
+        start_step = init_count;
+    }
+    for (uint step = start_step; step < params.steps_per_lane; ++step) {
+        GpuU256 val = xtr_step(w, pos, coeffs);
+        ulong fp = xtr_fingerprint(val);
+        ulong b1 = fp & params.bitmap_mask;
+        ulong b2 = (fp >> 32u) & params.bitmap_mask;
+        if (((bitmap[b1 >> 5u] & (1u << (uint(b1) & 31u))) != 0u) &&
+            ((bitmap[b2 >> 5u] & (1u << (uint(b2) & 31u))) != 0u)) {
+            uint slot = atomic_fetch_add_explicit(hit_count, 1u, memory_order_relaxed);
+            if (slot < params.max_hits) {
+                GpuXtrHit h;
+                h.fp = fp;
+                h.lane_id = gid;
+                h.step_in_lane = step;
+                hits[slot] = h;
+            }
+        }
+    }
+    for (uint i = 0u; i < 12u; ++i) {
+        seed.w[i] = w[i];
+    }
+    seed.pos = pos;
+    seeds[gid] = seed;
 }

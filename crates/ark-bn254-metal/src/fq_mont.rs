@@ -267,6 +267,43 @@ pub struct GpuKangarooDp {
     pub walker_id: u32,
 }
 
+/// Negated palindromic degree-12 characteristic polynomial coefficients `(-c_1, ..., -c_6) ∈ Fq^6`
+/// for the XTR-style linear recurrence in BN254 `GT`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuXtrCoeffs {
+    pub k: [GpuU256; 6],
+}
+
+/// Per-lane 12-element ring buffer for XTR trace recurrence stepping on GPU.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuXtrSeed {
+    pub w: [GpuU256; 12],
+    pub pos: u32,
+    pub _pad: u32,
+}
+
+/// Dispatch parameters for XTR trace baby-step and giant-step GPU kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuXtrParams {
+    pub bitmap_mask: u64,
+    pub n_lanes: u32,
+    pub steps_per_lane: u32,
+    pub max_hits: u32,
+    pub emit_initial: u32,
+}
+
+/// Candidate hit emitted by GPU giant-step bitmap filtering.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuXtrHit {
+    pub fp: u64,
+    pub lane_id: u32,
+    pub step_in_lane: u32,
+}
+
 const _: () = assert!(std::mem::size_of::<GpuU256>() == 32);
 const _: () = assert!(std::mem::size_of::<GpuFq2>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuFq6>() == 192);
@@ -279,3 +316,7 @@ const _: () = assert!(std::mem::size_of::<GpuKangarooParams>() == 24);
 const _: () = assert!(std::mem::size_of::<GpuKangarooWalker>() == 408);
 const _: () = assert!(std::mem::size_of::<GpuKangarooJump>() == 400);
 const _: () = assert!(std::mem::size_of::<GpuKangarooDp>() == 416);
+const _: () = assert!(std::mem::size_of::<GpuXtrCoeffs>() == 192);
+const _: () = assert!(std::mem::size_of::<GpuXtrSeed>() == 392);
+const _: () = assert!(std::mem::size_of::<GpuXtrParams>() == 24);
+const _: () = assert!(std::mem::size_of::<GpuXtrHit>() == 16);

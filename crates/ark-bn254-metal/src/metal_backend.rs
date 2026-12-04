@@ -14,13 +14,16 @@ use objc2_metal::{
 
 use super::fq_mont::{
     GpuFq2, GpuG1Affine, GpuG1Proj, GpuG2Affine, GpuG2Proj, GpuKangarooDp, GpuKangarooJump,
-    GpuKangarooParams, GpuKangarooWalker, GpuU256,
+    GpuKangarooParams, GpuKangarooWalker, GpuU256, GpuXtrCoeffs, GpuXtrHit, GpuXtrParams,
+    GpuXtrSeed,
 };
 use crate::booth::{g1_fixed_table_points, g2_fixed_table_points};
 
 const SHADER_SOURCE: &str = include_str!("shaders/bn254.metal");
 
-struct SharedReadOnlyBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
+pub(crate) type SharedMetalBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+struct SharedReadOnlyBuffer(SharedMetalBuffer);
 
 // SAFETY: The wrapped `MTLBuffer` holds immutable precomputed `G1`/`G2` Booth tables in
 // `StorageModeShared` memory; it is never mutated after creation and Metal command encoders
@@ -44,6 +47,8 @@ pub(crate) struct MetalContext {
     enc1_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     enc2_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     kangaroo_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    xtr_baby_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    xtr_giant_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g1_table_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
     g2_table_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
 }
@@ -199,6 +204,8 @@ impl MetalContext {
         let enc1_pso = compile_pso(&device, &library, "batch_enc1_proj")?;
         let enc2_pso = compile_pso(&device, &library, "batch_enc2_proj")?;
         let kangaroo_pso = compile_pso(&device, &library, "kangaroo_step")?;
+        let xtr_baby_pso = compile_pso(&device, &library, "xtr_trace_baby_steps")?;
+        let xtr_giant_pso = compile_pso(&device, &library, "xtr_trace_giant_steps")?;
 
         Some(Self {
             device,
@@ -215,6 +222,8 @@ impl MetalContext {
             enc1_pso,
             enc2_pso,
             kangaroo_pso,
+            xtr_baby_pso,
+            xtr_giant_pso,
             g1_table_buf: OnceLock::new(),
             g2_table_buf: OnceLock::new(),
         })
@@ -481,4 +490,152 @@ impl MetalContext {
         }
         write_buffer_slice(&session.walkers_buf, walkers)
     }
+
+    /// Generate XTR baby-step fingerprints and populate a shared GPU bitmap in one pass.
+    pub(crate) fn xtr_generate_baby_steps(
+        &self,
+        seeds: &[GpuXtrSeed],
+        coeffs: GpuXtrCoeffs,
+        steps_per_lane: u32,
+        bitmap_words: usize,
+    ) -> Option<(Vec<u64>, SharedMetalBuffer)> {
+        if seeds.is_empty() || steps_per_lane == 0 || bitmap_words == 0 {
+            return None;
+        }
+        let total_fps = seeds.len().checked_mul(steps_per_lane as usize)?;
+        let bitmap_bits = (bitmap_words as u64).checked_mul(32)?;
+        debug_assert!(bitmap_bits.is_power_of_two());
+        let bitmap_mask = bitmap_bits - 1;
+
+        let seeds_buf = new_shared_buffer_from_slice(&self.device, seeds)?;
+        let coeffs_buf = new_shared_buffer_from_slice(&self.device, &[coeffs])?;
+        let out_fps_buf =
+            new_shared_buffer_len(&self.device, total_fps.checked_mul(std::mem::size_of::<u64>())?)?;
+        let bitmap_bytes = bitmap_words.checked_mul(std::mem::size_of::<u32>())?;
+        let bitmap_buf = new_shared_buffer_len(&self.device, bitmap_bytes)?;
+        // Zero-initialize bitmap in shared memory before GPU atomic ORs.
+        unsafe {
+            std::ptr::write_bytes(bitmap_buf.contents().as_ptr().cast::<u8>(), 0, bitmap_bytes);
+        }
+        let params = GpuXtrParams {
+            bitmap_mask,
+            n_lanes: seeds.len() as u32,
+            steps_per_lane,
+            max_hits: 0,
+            emit_initial: 1,
+        };
+        let params_buf = new_shared_buffer_from_slice(&self.device, &[params])?;
+
+        let ok = dispatch_1d(
+            &self.queue,
+            &self.xtr_baby_pso,
+            seeds.len(),
+            &[
+                (seeds_buf.as_ref(), 0),
+                (coeffs_buf.as_ref(), 1),
+                (out_fps_buf.as_ref(), 2),
+                (bitmap_buf.as_ref(), 3),
+                (params_buf.as_ref(), 4),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        let fps = read_buffer_slice::<u64>(&out_fps_buf, total_fps)?;
+        Some((fps, bitmap_buf))
+    }
+
+    pub(crate) fn create_xtr_giant_session(
+        &self,
+        seeds: &[GpuXtrSeed],
+        coeffs: GpuXtrCoeffs,
+        bitmap_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+        bitmap_mask: u64,
+        steps_per_lane: u32,
+        max_hits: usize,
+    ) -> Option<XtrGiantGpuSession> {
+        if seeds.is_empty() || steps_per_lane == 0 || max_hits == 0 {
+            return None;
+        }
+        let seeds_buf = new_shared_buffer_from_slice(&self.device, seeds)?;
+        let coeffs_buf = new_shared_buffer_from_slice(&self.device, &[coeffs])?;
+        let hits_bytes = max_hits.checked_mul(std::mem::size_of::<GpuXtrHit>())?;
+        let hits_buf = new_shared_buffer_len(&self.device, hits_bytes)?;
+        let hit_count_buf = new_shared_buffer_from_slice(&self.device, &[0u32])?;
+        let params = GpuXtrParams {
+            bitmap_mask,
+            n_lanes: seeds.len() as u32,
+            steps_per_lane,
+            max_hits: max_hits as u32,
+            emit_initial: 1,
+        };
+        let params_buf = new_shared_buffer_from_slice(&self.device, &[params])?;
+        Some(XtrGiantGpuSession {
+            seeds_buf,
+            coeffs_buf,
+            bitmap_buf,
+            hits_buf,
+            hit_count_buf,
+            params_buf,
+            n_lanes: seeds.len(),
+            bitmap_mask,
+            steps_per_lane,
+            max_hits,
+        })
+    }
+
+    pub(crate) fn step_xtr_giant_session(
+        &self,
+        session: &XtrGiantGpuSession,
+        emit_initial: bool,
+    ) -> Option<(Vec<GpuXtrHit>, bool)> {
+        if !write_buffer_slice(&session.hit_count_buf, &[0u32]) {
+            return None;
+        }
+        let params = GpuXtrParams {
+            bitmap_mask: session.bitmap_mask,
+            n_lanes: session.n_lanes as u32,
+            steps_per_lane: session.steps_per_lane,
+            max_hits: session.max_hits as u32,
+            emit_initial: u32::from(emit_initial),
+        };
+        if !write_buffer_slice(&session.params_buf, &[params]) {
+            return None;
+        }
+        let ok = dispatch_1d(
+            &self.queue,
+            &self.xtr_giant_pso,
+            session.n_lanes,
+            &[
+                (session.seeds_buf.as_ref(), 0),
+                (session.coeffs_buf.as_ref(), 1),
+                (session.bitmap_buf.as_ref(), 2),
+                (session.hits_buf.as_ref(), 3),
+                (session.hit_count_buf.as_ref(), 4),
+                (session.params_buf.as_ref(), 5),
+            ],
+        );
+        if !ok {
+            return None;
+        }
+        let counts: Vec<u32> = read_buffer_slice(&session.hit_count_buf, 1)?;
+        let total = counts[0] as usize;
+        let overflowed = total > session.max_hits;
+        let emitted = total.min(session.max_hits);
+        let hits = read_buffer_slice::<GpuXtrHit>(&session.hits_buf, emitted)?;
+        Some((hits, overflowed))
+    }
+}
+
+pub(crate) struct XtrGiantGpuSession {
+    seeds_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    coeffs_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    bitmap_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    hits_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    hit_count_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    params_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    n_lanes: usize,
+    bitmap_mask: u64,
+    steps_per_lane: u32,
+    max_hits: usize,
 }

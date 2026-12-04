@@ -780,6 +780,12 @@ impl BilinearGroups for Bn254Groups {
     ) -> Option<Option<i128>> {
         let ctx = crate::gpu::GpuContext::global()?;
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+        // Prefer XTR trace-recurrence BSGS (6 Fq muls/candidate) for all practical
+        // sub-Gaussian windows (up to ~4.6e18); fall back to Pollard's Kangaroo for
+        // ultra-wide worst-case theoretical bounds.
+        if max_abs <= (1u128 << 62) {
+            return Some(crate::gpu::find_t_xtr_bsgs(&backend, target, base, max_abs));
+        }
         Some(crate::gpu::find_t_kangaroo_parallel(
             &backend,
             target,

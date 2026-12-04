@@ -5,12 +5,14 @@
 //! (e.g., non-macOS hosts, sandboxed environments without IOKit GPU access, or when
 //! `PRAXIS_DISABLE_GPU` is set).
 
+pub mod aarch64_fq;
 pub mod booth;
 pub mod enc;
 pub mod fq_mont;
 pub mod kangaroo;
 #[cfg(target_os = "macos")]
 mod metal_backend;
+pub mod xtr_bsgs;
 
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
@@ -26,6 +28,7 @@ pub use enc::{
     batch_enc1_affine, batch_enc1_compressed_into, batch_enc2_affine, batch_enc2_compressed_into,
 };
 pub use kangaroo::find_t_kangaroo_parallel;
+pub use xtr_bsgs::find_t_xtr_bsgs;
 
 fn gpu_disabled_by_env() -> bool {
     std::env::var("PRAXIS_DISABLE_GPU")
