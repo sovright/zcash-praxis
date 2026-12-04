@@ -124,8 +124,9 @@ impl Blake3FormOracle {
         xof_buf.resize(d * 64, 0);
         let mut reader = hasher.finalize_xof();
         reader.fill(xof_buf);
+        let radix = WideRadix::<F>::new();
         for (dst, chunk) in poly_out.iter_mut().zip(xof_buf.chunks_exact(64)) {
-            *dst = F::from_le_bytes_mod_order(chunk);
+            *dst = radix.reduce_le(chunk);
         }
     }
 
@@ -134,6 +135,38 @@ impl Blake3FormOracle {
         let mut xof_buf = Vec::with_capacity(d * 64);
         Self::sample_rq_into(seed, row, col, d, &mut out, &mut xof_buf);
         out
+    }
+}
+
+/// Same value as `F::from_le_bytes_mod_order`, computed limb-wise: the input is split into
+/// digits of `k` bytes (each below the modulus, so it converts directly) and combined by Horner
+/// in radix `2^(8k)`, instead of one multiply per input byte.
+struct WideRadix<F: PrimeField> {
+    k: usize,
+    radix: F,
+}
+
+impl<F: PrimeField> WideRadix<F> {
+    fn new() -> Self {
+        let k = ((F::MODULUS_BIT_SIZE as usize - 1) / 8).max(1);
+        let mut one = vec![0u8; k + 1];
+        one[k] = 1;
+        Self {
+            k,
+            radix: F::from_le_bytes_mod_order(&one),
+        }
+    }
+
+    #[inline]
+    fn reduce_le(&self, bytes: &[u8]) -> F {
+        // Most significant (possibly short) digit first, then the full digits downwards.
+        let top = bytes.len() % self.k;
+        let (head, body) = bytes.split_at(bytes.len() - top);
+        let mut acc = F::from_le_bytes_mod_order(body);
+        for digit in head.rchunks(self.k) {
+            acc = acc * self.radix + F::from_le_bytes_mod_order(digit);
+        }
+        acc
     }
 }
 
@@ -628,6 +661,30 @@ mod tests {
     use ark_ff::{Field, One, Zero};
     use std::rc::Rc;
     use std::time::Instant;
+
+    #[test]
+    fn wide_radix_matches_from_le_bytes_mod_order() {
+        fn check<F: PrimeField>() {
+            let radix = WideRadix::<F>::new();
+            let mut xof = blake3::Hasher::new().update(b"wide-radix").finalize_xof();
+            let mut buf = [0u8; 97];
+            for len in [0usize, 1, 30, 31, 32, 33, 62, 63, 64, 65, 96, 97] {
+                for _ in 0..50 {
+                    xof.fill(&mut buf);
+                    assert_eq!(
+                        radix.reduce_le(&buf[..len]),
+                        F::from_le_bytes_mod_order(&buf[..len])
+                    );
+                }
+            }
+            assert_eq!(
+                radix.reduce_le(&[0xff; 64]),
+                F::from_le_bytes_mod_order(&[0xff; 64])
+            );
+        }
+        check::<Fr>();
+        check::<ark_bw6_761::Fr>();
+    }
 
     fn current_rss_kib() -> Option<u64> {
         let pid = std::process::id().to_string();
