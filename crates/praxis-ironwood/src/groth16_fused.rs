@@ -20,6 +20,10 @@
 //!    direct `G2` `-\pi_{p^2}(B)` Frobenius (`(x * c_{x,2}, y)`), and full `G2` subgroup
 //!    enforcement (`[6x+2]B + \pi_p(B) - \pi_{p^2}(B) == -\pi_{p^3}(B)`).
 //!
+//! The compact reciprocal layout (`compile_compact_bn254`) also scales every line by an
+//! element of `Fq2` (`ScaledLineFrame`), so each line pair stores 6 `Fq` coordinates
+//! instead of 10.
+//!
 //! ## Why Granger–Scott / $T_2(\mathbb{F}_{p^6})$ Cyclotomic Squaring Is Unsound & Suboptimal Here
 //!
 //! 1. **Algebraic Unsoundness in the Fused Miller Loop**:
@@ -1666,6 +1670,9 @@ impl SymFq2 {
             c1: SymFq::from_var(Fq90Var::alloc(b, v.c1)),
         }
     }
+    fn value(&self) -> Fq2 {
+        Fq2::new(self.c0.fq_val, self.c1.fq_val)
+    }
     fn sub(&self, other: &Self) -> Self {
         Self {
             c0: self.c0.sub(&other.c0),
@@ -1755,11 +1762,37 @@ struct SymG2 {
     value: G2Affine,
 }
 
+impl SymG1 {
+    fn neg(&self) -> Self {
+        Self {
+            x: self.x.clone(),
+            y: self.y.neg(),
+        }
+    }
+}
+
+impl SymG2 {
+    fn neg(&self) -> Self {
+        Self {
+            x: self.x.clone(),
+            y: self.y.neg(),
+            value: -self.value,
+        }
+    }
+}
+
 fn fused_g2_double_and_eval_at_g1(
     b: &mut BooleanRelationBuilder,
     t: &SymG2,
     a: &SymG1,
 ) -> (SymG2, SymFq12) {
+    let (t2, lam) = fused_g2_double_slope(b, t);
+    let line = fused_line_034(b, &lam, &t.x, &t.y, a);
+    (t2, line)
+}
+
+/// Affine doubling `T -> 2T` on BN254 `G2`, returning `2T` and the tangent slope.
+fn fused_g2_double_slope(b: &mut BooleanRelationBuilder, t: &SymG2) -> (SymG2, SymFq2) {
     let (t2_val, line_val) = affine_double_g2(t.value);
     let lam = SymFq2::alloc(b, line_val.lambda);
     let x3 = SymFq2::alloc(b, t2_val.x);
@@ -1796,6 +1829,25 @@ fn fused_g2_double_and_eval_at_g1(
     let neg_y_sum = t.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
+    (
+        SymG2 {
+            x: x3,
+            y: y3,
+            value: t2_val,
+        },
+        lam,
+    )
+}
+
+/// The line with slope `lam` through `(x, y)` on the twist, evaluated at `A` as the
+/// sparse `034` element `y_A + (-lam * x_A) w + (lam * x - y) w^3`.
+fn fused_line_034(
+    b: &mut BooleanRelationBuilder,
+    lam: &SymFq2,
+    x: &SymFq2,
+    y: &SymFq2,
+    a: &SymG1,
+) -> SymFq12 {
     let neg_lam_xa0 = enforce_fq_bilinear_eq(
         b,
         &[(-1, lam.c0.clone(), a.x.clone())],
@@ -1815,10 +1867,10 @@ fn fused_g2_double_and_eval_at_g1(
     let neg_mu0 = enforce_fq_bilinear_eq(
         b,
         &[
-            (1, lam.c0.clone(), t.x.c0.clone()),
-            (-1, lam.c1.clone(), t.x.c1.clone()),
+            (1, lam.c0.clone(), x.c0.clone()),
+            (-1, lam.c1.clone(), x.c1.clone()),
         ],
-        &[(-1, t.y.c0.clone())],
+        &[(-1, y.c0.clone())],
         Fq::zero(),
         true,
     )
@@ -1826,16 +1878,16 @@ fn fused_g2_double_and_eval_at_g1(
     let neg_mu1 = enforce_fq_bilinear_eq(
         b,
         &[
-            (1, lam.c0.clone(), t.x.c1.clone()),
-            (1, lam.c1.clone(), t.x.c0.clone()),
+            (1, lam.c0.clone(), x.c1.clone()),
+            (1, lam.c1.clone(), x.c0.clone()),
         ],
-        &[(-1, t.y.c1.clone())],
+        &[(-1, y.c1.clone())],
         Fq::zero(),
         true,
     )
     .unwrap();
 
-    let line = SymFq12::from_sparse_034(
+    SymFq12::from_sparse_034(
         a.y.clone(),
         SymFq2 {
             c0: SymFq::from_var(neg_lam_xa0),
@@ -1845,30 +1897,34 @@ fn fused_g2_double_and_eval_at_g1(
             c0: SymFq::from_var(neg_mu0),
             c1: SymFq::from_var(neg_mu1),
         },
-    );
-
-    (
-        SymG2 {
-            x: x3,
-            y: y3,
-            value: t2_val,
-        },
-        line,
     )
 }
 
-/// Affine double-and-add `T -> 2T + Q` on BN254 `G2` eliminating `y2` and its 2 CRT checks:
-///
-/// Using `y2 = lam1 * (x_T - x2) - y_T`, the addition slope check `lam2 * (x_Q - x2) = y_Q - y2`
-/// becomes `lam2 * (x_Q - x2) + lam1 * (x_T - x2) - (y_T + y_Q) == 0`, while `y3` and `mu2`
-/// are computed directly from `Q = (x_Q, y_Q)` on the same line:
-/// `lam2 * (x_Q - x3) - (y_Q + y3) == 0` and `-mu2 = lam2 * x_Q - y_Q`.
 fn fused_g2_double_and_add_no_y2(
     b: &mut BooleanRelationBuilder,
     t: &SymG2,
     q: &SymG2,
     a: &SymG1,
 ) -> (SymG2, SymFq12, SymFq12) {
+    let (t3, lam1, lam2) = fused_g2_double_and_add_no_y2_slopes(b, t, q);
+    let line_dbl = fused_line_034(b, &lam1, &t.x, &t.y, a);
+    let line_add = fused_line_034(b, &lam2, &q.x, &q.y, a);
+    (t3, line_dbl, line_add)
+}
+
+/// Affine double-and-add `T -> 2T + Q` on BN254 `G2` eliminating `y2` and its 2 CRT checks,
+/// returning `2T + Q`, the tangent slope at `T` and the slope of the line through `2T`
+/// and `Q`.
+///
+/// Using `y2 = lam1 * (x_T - x2) - y_T`, the addition slope check `lam2 * (x_Q - x2) = y_Q - y2`
+/// becomes `lam2 * (x_Q - x2) + lam1 * (x_T - x2) - (y_T + y_Q) == 0`, while `y3` is
+/// computed directly from `Q = (x_Q, y_Q)` on the same line:
+/// `lam2 * (x_Q - x3) - (y_Q + y3) == 0`. The addition line is evaluated through `Q`.
+fn fused_g2_double_and_add_no_y2_slopes(
+    b: &mut BooleanRelationBuilder,
+    t: &SymG2,
+    q: &SymG2,
+) -> (SymG2, SymFq2, SymFq2) {
     let (t2_val, line_dbl_val) = affine_double_g2(t.value);
     let (t3_val, line_add_val) = affine_add_g2(t2_val, q.value);
 
@@ -1945,117 +2001,14 @@ fn fused_g2_double_and_add_no_y2(
     let neg_y_qy3 = q.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam2, &dx_qx3, &neg_y_qy3);
 
-    // 5. Line evaluations at A = (a.x, a.y)
-    let neg_lam1_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam1.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam1_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam1.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1_0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam1.c0.clone(), t.x.c0.clone()),
-            (-1, lam1.c1.clone(), t.x.c1.clone()),
-        ],
-        &[(-1, t.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1_1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam1.c0.clone(), t.x.c1.clone()),
-            (1, lam1.c1.clone(), t.x.c0.clone()),
-        ],
-        &[(-1, t.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    let line_dbl = SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam1_xa0),
-            c1: SymFq::from_var(neg_lam1_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu1_0),
-            c1: SymFq::from_var(neg_mu1_1),
-        },
-    );
-
-    let neg_lam2_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam2.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam2_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam2.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu2_0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam2.c0.clone(), q.x.c0.clone()),
-            (-1, lam2.c1.clone(), q.x.c1.clone()),
-        ],
-        &[(-1, q.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu2_1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam2.c0.clone(), q.x.c1.clone()),
-            (1, lam2.c1.clone(), q.x.c0.clone()),
-        ],
-        &[(-1, q.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    let line_add = SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam2_xa0),
-            c1: SymFq::from_var(neg_lam2_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu2_0),
-            c1: SymFq::from_var(neg_mu2_1),
-        },
-    );
-
     (
         SymG2 {
             x: x3,
             y: y3,
             value: t3_val,
         },
-        line_dbl,
-        line_add,
+        lam1,
+        lam2,
     )
 }
 
@@ -2066,6 +2019,18 @@ fn fused_g2_add_with_target_and_eval_at_g1(
     target: &SymG2,
     a: &SymG1,
 ) -> SymFq12 {
+    let lam = fused_g2_add_with_target_slope(b, t, q, target);
+    fused_line_034(b, &lam, &t.x, &t.y, a)
+}
+
+/// Enforce `T + Q == target` on BN254 `G2`, returning the slope of the line through `T`
+/// and `Q`.
+fn fused_g2_add_with_target_slope(
+    b: &mut BooleanRelationBuilder,
+    t: &SymG2,
+    q: &SymG2,
+    target: &SymG2,
+) -> SymFq2 {
     let (_t3_val, line_val) = affine_add_g2(t.value, q.value);
     let lam = SymFq2::alloc(b, line_val.lambda);
 
@@ -2080,56 +2045,7 @@ fn fused_g2_add_with_target_and_eval_at_g1(
     let neg_y_sum = t.y.neg().sub(&target.y);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
-    let neg_lam_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c0.clone()),
-            (-1, lam.c1.clone(), t.x.c1.clone()),
-        ],
-        &[(-1, t.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c1.clone()),
-            (1, lam.c1.clone(), t.x.c0.clone()),
-        ],
-        &[(-1, t.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam_xa0),
-            c1: SymFq::from_var(neg_lam_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu0),
-            c1: SymFq::from_var(neg_mu1),
-        },
-    )
+    lam
 }
 
 fn fused_g2_add_and_eval_at_g1(
@@ -2138,6 +2054,14 @@ fn fused_g2_add_and_eval_at_g1(
     q: &SymG2,
     a: &SymG1,
 ) -> (SymG2, SymFq12) {
+    let (t3, lam) = fused_g2_add_slope(b, t, q);
+    let line = fused_line_034(b, &lam, &t.x, &t.y, a);
+    (t3, line)
+}
+
+/// Affine addition `T + Q` on BN254 `G2`, returning the sum and the slope of the line
+/// through `T` and `Q`.
+fn fused_g2_add_slope(b: &mut BooleanRelationBuilder, t: &SymG2, q: &SymG2) -> (SymG2, SymFq2) {
     let (t3_val, line_val) = affine_add_g2(t.value, q.value);
     let lam = SymFq2::alloc(b, line_val.lambda);
     let x3 = SymFq2::alloc(b, t3_val.x);
@@ -2154,64 +2078,13 @@ fn fused_g2_add_and_eval_at_g1(
     let neg_y_sum = t.y.neg().sub(&y3);
     SymFq2::enforce_mul_plus_lin_zero(b, &lam, &dx, &neg_y_sum);
 
-    let neg_lam_xa0 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c0.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_lam_xa1 = enforce_fq_bilinear_eq(
-        b,
-        &[(-1, lam.c1.clone(), a.x.clone())],
-        &[],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu0 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c0.clone()),
-            (-1, lam.c1.clone(), t.x.c1.clone()),
-        ],
-        &[(-1, t.y.c0.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-    let neg_mu1 = enforce_fq_bilinear_eq(
-        b,
-        &[
-            (1, lam.c0.clone(), t.x.c1.clone()),
-            (1, lam.c1.clone(), t.x.c0.clone()),
-        ],
-        &[(-1, t.y.c1.clone())],
-        Fq::zero(),
-        true,
-    )
-    .unwrap();
-
-    let line = SymFq12::from_sparse_034(
-        a.y.clone(),
-        SymFq2 {
-            c0: SymFq::from_var(neg_lam_xa0),
-            c1: SymFq::from_var(neg_lam_xa1),
-        },
-        SymFq2 {
-            c0: SymFq::from_var(neg_mu0),
-            c1: SymFq::from_var(neg_mu1),
-        },
-    );
-
     (
         SymG2 {
             x: x3,
             y: y3,
             value: t3_val,
         },
-        line,
+        lam,
     )
 }
 
@@ -2243,6 +2116,264 @@ fn fused_eval_const_line_at_g1(
         SymFq2 { c0: l0, c1: l1 },
         SymFq2::from_const(neg_mu),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Lines scaled by Fq2 for the compact reciprocal layout
+// ---------------------------------------------------------------------------
+
+/// Per-proof variables of the compact layout's lines.
+///
+/// Multiplying a line by a nonzero element of `Fq2` leaves the pairing check unchanged:
+/// `Fq2^*` lies in `Fq6^*`, which the final exponentiation `(p^12 - 1) / r` sends to 1 since
+/// `p^6 - 1` divides it. Such elements are also cubes and `r`-th powers in `Fq12^*`, so the
+/// residue `c` still exists. `B`'s lines are divided by `x_A`, which is nonzero because 3 is
+/// not a square modulo `p`, making their `w` coefficient `-lambda` itself. `delta`'s lines
+/// are divided by `-lambda_delta * y_P` at `P = -C`, making theirs `x_P / y_P`. Then a
+/// line costs 2 stored coordinates instead of 4, and a line pair 6 stored coordinates and
+/// 4 constant-linear ones instead of 10 stored.
+struct ScaledLineFrame {
+    x_a: SymFq,
+    inv_x_a: Fq,
+    y_a_div_x_a: SymFq,
+    x_p_div_y_p: SymFq,
+    inv_y_p: SymFq,
+    /// `(y_A / x_A) * (x_P / y_P)`
+    u_x: SymFq,
+    /// `(y_A / x_A) / y_P`
+    u_inv: SymFq,
+}
+
+/// `B`'s line divided by `x_A`: `y_A / x_A + (-lambda) w + c w^3` with
+/// `c * x_A = lambda * x_T - y_T`.
+struct ScaledLine {
+    neg_lam: SymFq2,
+    c: SymFq2,
+}
+
+/// A constant line `(lambda, mu)` at `P` divided by `-lambda * y_P`:
+/// `alpha + (x_P / y_P) w + c w^3` with `alpha = -1 / lambda` and `c = kappa / y_P`,
+/// `kappa = mu / lambda`.
+struct ScaledDeltaLine {
+    alpha: Fq2,
+    kappa: Fq2,
+    c: SymFq2,
+}
+
+fn scaled_delta_consts(line: &AffineLine) -> Result<(Fq2, Fq2)> {
+    let inv_lam = line
+        .lambda
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("delta line has zero slope".into()))?;
+    Ok((-inv_lam, line.mu * inv_lam))
+}
+
+fn scale_fq12(x: Fq12, s: Fq2) -> Fq12 {
+    x * Fq12::new(Fq6::new(s, Fq2::zero(), Fq2::zero()), Fq6::zero())
+}
+
+impl ScaledLineFrame {
+    fn alloc(b: &mut BooleanRelationBuilder, a: &SymG1, p: &SymG1) -> Result<Self> {
+        let inv_x_a =
+            a.x.fq_val
+                .inverse()
+                .ok_or_else(|| PraxisError::InvalidWitness("A has x = 0".into()))?;
+        let inv_y_p_val =
+            p.y.fq_val
+                .inverse()
+                .ok_or_else(|| PraxisError::InvalidWitness("C has y = 0".into()))?;
+
+        let y_a_div_x_a = SymFq::from_var(Fq90Var::alloc(b, a.y.fq_val * inv_x_a));
+        enforce_fq_bilinear_eq(
+            b,
+            &[(1, y_a_div_x_a.clone(), a.x.clone())],
+            &[(-1, a.y.clone())],
+            Fq::zero(),
+            false,
+        );
+        let x_p_div_y_p = SymFq::from_var(Fq90Var::alloc(b, p.x.fq_val * inv_y_p_val));
+        enforce_fq_bilinear_eq(
+            b,
+            &[(1, x_p_div_y_p.clone(), p.y.clone())],
+            &[(-1, p.x.clone())],
+            Fq::zero(),
+            false,
+        );
+        let inv_y_p = SymFq::from_var(Fq90Var::alloc(b, inv_y_p_val));
+        enforce_fq_bilinear_eq(
+            b,
+            &[(1, inv_y_p.clone(), p.y.clone())],
+            &[],
+            Fq::one(),
+            false,
+        );
+        let u_x = enforce_fq_bilinear_eq(
+            b,
+            &[(1, y_a_div_x_a.clone(), x_p_div_y_p.clone())],
+            &[],
+            Fq::zero(),
+            true,
+        )
+        .unwrap();
+        let u_inv = enforce_fq_bilinear_eq(
+            b,
+            &[(1, y_a_div_x_a.clone(), inv_y_p.clone())],
+            &[],
+            Fq::zero(),
+            true,
+        )
+        .unwrap();
+
+        Ok(Self {
+            x_a: a.x.clone(),
+            inv_x_a,
+            y_a_div_x_a,
+            x_p_div_y_p,
+            inv_y_p,
+            u_x: SymFq::from_var(u_x),
+            u_inv: SymFq::from_var(u_inv),
+        })
+    }
+
+    /// `B`'s line with slope `lam` through `(x, y)`.
+    fn line(
+        &self,
+        b: &mut BooleanRelationBuilder,
+        lam: &SymFq2,
+        x: &SymFq2,
+        y: &SymFq2,
+    ) -> ScaledLine {
+        let c_val = (lam.value() * x.value() - y.value()) * Fq2::new(self.inv_x_a, Fq::zero());
+        let c = SymFq2::alloc(b, c_val);
+        enforce_fq_bilinear_eq(
+            b,
+            &[
+                (1, c.c0.clone(), self.x_a.clone()),
+                (-1, lam.c0.clone(), x.c0.clone()),
+                (1, lam.c1.clone(), x.c1.clone()),
+            ],
+            &[(1, y.c0.clone())],
+            Fq::zero(),
+            false,
+        );
+        enforce_fq_bilinear_eq(
+            b,
+            &[
+                (1, c.c1.clone(), self.x_a.clone()),
+                (-1, lam.c0.clone(), x.c1.clone()),
+                (-1, lam.c1.clone(), x.c0.clone()),
+            ],
+            &[(1, y.c1.clone())],
+            Fq::zero(),
+            false,
+        );
+        ScaledLine {
+            neg_lam: lam.neg(),
+            c,
+        }
+    }
+
+    fn delta_line(
+        &self,
+        b: &mut BooleanRelationBuilder,
+        line: &AffineLine,
+    ) -> Result<ScaledDeltaLine> {
+        let (alpha, kappa) = scaled_delta_consts(line)?;
+        let mut coord = |k: Fq| {
+            enforce_fq_const_lin_bits(
+                b,
+                &[(k, self.inv_y_p.clone())],
+                Fq::zero(),
+                Fq::zero(),
+                true,
+            )
+            .unwrap()
+        };
+        let c = SymFq2 {
+            c0: coord(kappa.c0),
+            c1: coord(kappa.c1),
+        };
+        Ok(ScaledDeltaLine { alpha, kappa, c })
+    }
+
+    /// `(s + n w + c w^3) * (alpha + t w + d w^3)` for `s = y_A / x_A`, `n = -lambda` and
+    /// `t = x_P / y_P`, with `w^6 = 9 + u`: the `w^0`, `w^2` and `w^4` coordinates
+    /// `s alpha + (9 + u) c d`, `n t` and `n d + t c` are stored, while the `w` and `w^3`
+    /// coordinates `s t + alpha n` and `kappa s / y_P + alpha c` are constant-linear in
+    /// stored values.
+    fn pair(&self, b: &mut BooleanRelationBuilder, l: &ScaledLine, d: &ScaledDeltaLine) -> SymFq12 {
+        let u = &self.y_a_div_x_a;
+        let x = &self.x_p_div_y_p;
+        let (n0, n1) = (&l.neg_lam.c0, &l.neg_lam.c1);
+        let (c0, c1) = (&l.c.c0, &l.c.c1);
+        let (d0, d1) = (&d.c.c0, &d.c.c1);
+        let (a0, a1) = (d.alpha.c0, d.alpha.c1);
+        let mut stored = |prods: &[(i64, &SymFq, &SymFq)]| {
+            let prods: Vec<_> = prods
+                .iter()
+                .map(|&(k, p, q)| (k, p.clone(), q.clone()))
+                .collect();
+            SymFq::from_var(enforce_fq_bilinear_eq(b, &prods, &[], Fq::zero(), true).unwrap())
+        };
+        let a0_sym = SymFq::from_const(a0);
+        let a1_sym = SymFq::from_const(a1);
+        let e0_0 = stored(&[
+            (1, &a0_sym, u),
+            (9, c0, d0),
+            (-9, c1, d1),
+            (-1, c0, d1),
+            (-1, c1, d0),
+        ]);
+        let e0_1 = stored(&[
+            (1, &a1_sym, u),
+            (1, c0, d0),
+            (-1, c1, d1),
+            (9, c0, d1),
+            (9, c1, d0),
+        ]);
+        let e2_0 = stored(&[(1, n0, x)]);
+        let e2_1 = stored(&[(1, n1, x)]);
+        let e4_0 = stored(&[(1, n0, d0), (-1, n1, d1), (1, x, c0)]);
+        let e4_1 = stored(&[(1, n0, d1), (1, n1, d0), (1, x, c1)]);
+
+        let mut linear = |terms: &[(Fq, &SymFq)]| {
+            let terms: Vec<_> = terms.iter().map(|&(k, v)| (k, v.clone())).collect();
+            enforce_fq_const_lin_bits(b, &terms, Fq::zero(), Fq::zero(), true).unwrap()
+        };
+        let e1_0 = linear(&[(Fq::one(), &self.u_x), (a0, n0), (-a1, n1)]);
+        let e1_1 = linear(&[(a0, n1), (a1, n0)]);
+        let e3_0 = linear(&[(d.kappa.c0, &self.u_inv), (a0, c0), (-a1, c1)]);
+        let e3_1 = linear(&[(d.kappa.c1, &self.u_inv), (a0, c1), (a1, c0)]);
+
+        let out = SymFq12 {
+            c: [
+                e0_0,
+                e0_1,
+                e2_0,
+                e2_1,
+                e4_0,
+                e4_1,
+                e1_0,
+                e1_1,
+                e3_0,
+                e3_1,
+                SymFq::zero(),
+                SymFq::zero(),
+            ],
+        };
+        debug_assert_eq!(out.fq12_val(), {
+            let line = Fq12::new(
+                Fq6::new(Fq2::new(u.fq_val, Fq::zero()), Fq2::zero(), Fq2::zero()),
+                Fq6::new(l.neg_lam.value(), l.c.value(), Fq2::zero()),
+            );
+            let delta = Fq12::new(
+                Fq6::new(d.alpha, Fq2::zero(), Fq2::zero()),
+                Fq6::new(Fq2::new(x.fq_val, Fq::zero()), d.c.value(), Fq2::zero()),
+            );
+            line * delta
+        });
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2411,8 +2542,8 @@ impl SymFq12 {
         Ok(out)
     }
 
-    // h' * line = h². Initialization at c, with c * c_inv = 1, makes h a unit.
-    // Thus this equation also forces both h' and line to be units at every doubling.
+    // h' * line = h². Both layouts start h at c and make c a unit, so this equation
+    // also forces both h' and line to be units at every doubling.
     fn square_div_line(b: &mut BooleanRelationBuilder, h: &Self, line: &Self) -> Result<Self> {
         Self::product_div(b, h, h, line)
     }
@@ -3055,8 +3186,155 @@ impl MillerLoopLayout {
         pkg: &IronwoodGroth16Package,
         params: Option<&Params>,
     ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
-        compile_fused_groth16_core(pkg, params, self)
+        match self {
+            Self::CompactReciprocal => compile_compact_bn254(pkg, params),
+            Self::Forward | Self::Reciprocal => compile_fused_groth16_core(pkg, params, self),
+        }
     }
+}
+
+/// Evaluate the native `w = 4` Miller loop with the given line evaluations at `A` and
+/// `-C`, and solve its residue `(c, c^{-1}, k)`.
+fn solve_bn254_miller_residue(
+    pkg: &IronwoodGroth16Package,
+    pw: &Groth16PairingWitness,
+    naf4: &[i8],
+    delta_w4: &DeltaW4Precomp,
+    line_b: impl Fn(&AffineLine) -> Fq12,
+    line_d: impl Fn(&AffineLine) -> Result<Fq12>,
+) -> Result<(Fq12, Fq12, u8)> {
+    let b_pt = pkg.proof.b;
+    let (b2_pt, l_bb) = affine_double_g2(b_pt);
+    let (b3_pt, l_2b_b) = affine_add_g2(b2_pt, b_pt);
+    let (b5_pt, l_3b_2b) = affine_add_g2(b3_pt, b2_pt);
+    let (b7_pt, l_5b_2b) = affine_add_g2(b5_pt, b2_pt);
+    let neg_b3_pt = -b3_pt;
+    let neg_b5_pt = -b5_pt;
+    let neg_b7_pt = -b7_pt;
+    let neg_b_pt = -b_pt;
+
+    let p2_val = line_b(&l_bb) * line_d(&delta_w4.ld_dd)?;
+    let p3_step_val = line_b(&l_2b_b) * line_d(&delta_w4.ld_2d_d)?;
+    let p5_step_val = line_b(&l_3b_2b) * line_d(&delta_w4.ld_3d_2d)?;
+    let p7_step_val = line_b(&l_5b_2b) * line_d(&delta_w4.ld_5d_2d)?;
+
+    let f3_pair_val = p2_val * p3_step_val;
+    let f5_pair_val = f3_pair_val * (p2_val * p5_step_val);
+    let f7_pair_val = f5_pair_val * (p2_val * p7_step_val);
+    let f_m3_pair_val = f3_pair_val
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("f3_pair_val is zero".into()))?;
+    let f_m5_pair_val = f5_pair_val
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("f5_pair_val is zero".into()))?;
+    let f_m7_pair_val = f7_pair_val
+        .inverse()
+        .ok_or_else(|| PraxisError::InvalidWitness("f7_pair_val is zero".into()))?;
+
+    let mut t_b = b_pt;
+    let mut f_val = Fq12::one();
+    for (&digit4, d_step) in naf4.iter().rev().skip(1).zip(delta_w4.steps.iter()) {
+        f_val.square_in_place();
+        match d_step {
+            DeltaW4Step::Double(l_d) => {
+                debug_assert_eq!(digit4, 0);
+                let (t2, l_b) = affine_double_g2(t_b);
+                t_b = t2;
+                f_val *= line_b(&l_b) * line_d(l_d)?;
+            }
+            DeltaW4Step::DoubleAndAdd(l_d_dbl, l_d_add) => {
+                let (q_b, f_d_pair) = match digit4 {
+                    5 => (b5_pt, f5_pair_val),
+                    7 => (b7_pt, f7_pair_val),
+                    -3 => (neg_b3_pt, f_m3_pair_val),
+                    -5 => (neg_b5_pt, f_m5_pair_val),
+                    -7 => (neg_b7_pt, f_m7_pair_val),
+                    1 => (b_pt, Fq12::one()),
+                    -1 => (neg_b_pt, Fq12::one()),
+                    other => unreachable!("unexpected w=4 NAF digit {other}"),
+                };
+                let (t2, l_b_dbl) = affine_double_g2(t_b);
+                let (t3, l_b_add) = affine_add_g2(t2, q_b);
+                t_b = t3;
+                let lp_dbl = line_b(&l_b_dbl) * line_d(l_d_dbl)?;
+                let lp_add = line_b(&l_b_add) * line_d(l_d_add)?;
+                f_val *= lp_dbl * lp_add * f_d_pair;
+            }
+        }
+    }
+    let q1_b = g2_frobenius_p(b_pt);
+    let q2_b = g2_neg_frobenius_p2(b_pt);
+    let (t_bf1, l_b1) = affine_add_g2(t_b, q1_b);
+    f_val *= line_b(&l_b1) * line_d(&delta_w4.frob1_line)?;
+    let (_t_bf2, l_b2) = affine_add_g2(t_bf1, q2_b);
+    f_val *= line_b(&l_b2) * line_d(&delta_w4.frob2_line)?;
+
+    solve_bn254_lambda_root_w4(f_val * pw.m_const, pw.w0)
+}
+
+/// Allocate the proof `(A, B, C)` and enforce curve membership with zero-residual gates.
+fn alloc_bn254_proof(
+    b: &mut BooleanRelationBuilder,
+    pkg: &IronwoodGroth16Package,
+) -> (SymG1, SymG2, SymG1) {
+    let a_sym = SymG1 {
+        x: SymFq::from_var(Fq90Var::alloc(b, pkg.proof.a.x)),
+        y: SymFq::from_var(Fq90Var::alloc(b, pkg.proof.a.y)),
+    };
+    fused_enforce_g1_on_curve(b, &a_sym);
+
+    let b_sym = SymG2 {
+        x: SymFq2::alloc(b, pkg.proof.b.x),
+        y: SymFq2::alloc(b, pkg.proof.b.y),
+        value: pkg.proof.b,
+    };
+    fused_enforce_g2_on_curve(b, &b_sym);
+
+    let c_sym = SymG1 {
+        x: SymFq::from_var(Fq90Var::alloc(b, pkg.proof.c.x)),
+        y: SymFq::from_var(Fq90Var::alloc(b, pkg.proof.c.y)),
+    };
+    fused_enforce_g1_on_curve(b, &c_sym);
+
+    (a_sym, b_sym, c_sym)
+}
+
+/// Final pairing identity: `f_end * (M_const * w0^k) * c^(p^2) - c^p * c^(p^3) == 0`.
+fn enforce_bn254_final_identity(
+    b: &mut BooleanRelationBuilder,
+    f_end: &SymFq12,
+    c: &SymFq12,
+    k: u8,
+    pw: &Groth16PairingWitness,
+) {
+    let mw0_k_sym = fused_select_scaled_w0_pow(b, k, pw.m_const, pw.w0);
+    let f_mw = SymFq12::mul_fused(b, f_end, &mw0_k_sym);
+
+    let c_p = SymFq12::frobenius_fused(b, c, 1);
+    let c_p2 = SymFq12::frobenius_fused(b, c, 2);
+    let c_p3 = SymFq12::frobenius_fused(b, c, 3);
+
+    SymFq12::enforce_mul_eq_mul(b, &f_mw, &c_p2, &c_p, &c_p3);
+}
+
+fn build_bn254_verifier(
+    b: BooleanRelationBuilder,
+    params: Option<&Params>,
+    miller_loop_steps: usize,
+    k_residue: u8,
+) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
+    let (rel, witness) = match params {
+        Some(p) => b.build(p)?,
+        None => b.build_unpadded(),
+    };
+    let metrics = FullGroth16VerifierMetrics {
+        num_vars: rel.n_vars,
+        num_gates: rel.gates.len(),
+        max_products_per_gate: rel.gates.iter().map(|g| g.products()).max().unwrap_or(0),
+        miller_loop_steps,
+        k_residue,
+    };
+    Ok((rel, witness, metrics))
 }
 
 fn compile_fused_groth16_core(
@@ -3064,6 +3342,7 @@ fn compile_fused_groth16_core(
     params: Option<&Params>,
     layout: MillerLoopLayout,
 ) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
+    debug_assert_ne!(layout, MillerLoopLayout::CompactReciprocal);
     let pw = Groth16PairingWitness::compute(pkg)?;
     debug_assert!(!pkg.proof.a.is_zero() && !pkg.proof.b.is_zero() && !pkg.proof.c.is_zero());
     let naf4 = bn254_ate_naf4();
@@ -3074,116 +3353,22 @@ fn compile_fused_groth16_core(
     // Precompute w=4 delta lines and evaluate native w=4 Miller loop to solve (c_w4, c_inv_w4, k_w4)
     let delta_w4 = precompute_delta_w4_lines(pkg.vk.delta_g2, &naf4);
     let a_pt = pkg.proof.a;
-    let b_pt = pkg.proof.b;
     let neg_c_pt = -pkg.proof.c;
-    let (f_total_w4, c_w4, c_inv_w4, k_w4) = {
-        let (b2_pt, l_bb) = affine_double_g2(b_pt);
-        let (b3_pt, l_2b_b) = affine_add_g2(b2_pt, b_pt);
-        let (b5_pt, l_3b_2b) = affine_add_g2(b3_pt, b2_pt);
-        let (b7_pt, l_5b_2b) = affine_add_g2(b5_pt, b2_pt);
-        let neg_b3_pt = -b3_pt;
-        let neg_b5_pt = -b5_pt;
-        let neg_b7_pt = -b7_pt;
-        let neg_b_pt = -b_pt;
-
-        let p2_val = eval_line_at_g1(&l_bb, a_pt) * eval_line_at_g1(&delta_w4.ld_dd, neg_c_pt);
-        let p3_step_val =
-            eval_line_at_g1(&l_2b_b, a_pt) * eval_line_at_g1(&delta_w4.ld_2d_d, neg_c_pt);
-        let p5_step_val =
-            eval_line_at_g1(&l_3b_2b, a_pt) * eval_line_at_g1(&delta_w4.ld_3d_2d, neg_c_pt);
-        let p7_step_val =
-            eval_line_at_g1(&l_5b_2b, a_pt) * eval_line_at_g1(&delta_w4.ld_5d_2d, neg_c_pt);
-
-        let f3_pair_val = p2_val * p3_step_val;
-        let f5_pair_val = f3_pair_val * (p2_val * p5_step_val);
-        let f7_pair_val = f5_pair_val * (p2_val * p7_step_val);
-        let f_m3_pair_val = f3_pair_val
-            .inverse()
-            .ok_or_else(|| PraxisError::InvalidWitness("f3_pair_val is zero".into()))?;
-        let f_m5_pair_val = f5_pair_val
-            .inverse()
-            .ok_or_else(|| PraxisError::InvalidWitness("f5_pair_val is zero".into()))?;
-        let f_m7_pair_val = f7_pair_val
-            .inverse()
-            .ok_or_else(|| PraxisError::InvalidWitness("f7_pair_val is zero".into()))?;
-
-        let mut t_b = b_pt;
-        let mut f_val = Fq12::one();
-        for (&digit4, d_step) in naf4.iter().rev().skip(1).zip(delta_w4.steps.iter()) {
-            f_val.square_in_place();
-            match d_step {
-                DeltaW4Step::Double(l_d) => {
-                    debug_assert_eq!(digit4, 0);
-                    let (t2, l_b) = affine_double_g2(t_b);
-                    t_b = t2;
-                    f_val *= eval_line_at_g1(&l_b, a_pt) * eval_line_at_g1(l_d, neg_c_pt);
-                }
-                DeltaW4Step::DoubleAndAdd(l_d_dbl, l_d_add) => {
-                    let (q_b, f_d_pair) = match digit4 {
-                        5 => (b5_pt, f5_pair_val),
-                        7 => (b7_pt, f7_pair_val),
-                        -3 => (neg_b3_pt, f_m3_pair_val),
-                        -5 => (neg_b5_pt, f_m5_pair_val),
-                        -7 => (neg_b7_pt, f_m7_pair_val),
-                        1 => (b_pt, Fq12::one()),
-                        -1 => (neg_b_pt, Fq12::one()),
-                        other => unreachable!("unexpected w=4 NAF digit {other}"),
-                    };
-                    let (t2, l_b_dbl) = affine_double_g2(t_b);
-                    let (t3, l_b_add) = affine_add_g2(t2, q_b);
-                    t_b = t3;
-                    let lp_dbl =
-                        eval_line_at_g1(&l_b_dbl, a_pt) * eval_line_at_g1(l_d_dbl, neg_c_pt);
-                    let lp_add =
-                        eval_line_at_g1(&l_b_add, a_pt) * eval_line_at_g1(l_d_add, neg_c_pt);
-                    f_val *= lp_dbl * lp_add * f_d_pair;
-                }
-            }
-        }
-        let q1_b = g2_frobenius_p(b_pt);
-        let q2_b = g2_neg_frobenius_p2(b_pt);
-        let (t_bf1, l_b1) = affine_add_g2(t_b, q1_b);
-        f_val *= eval_line_at_g1(&l_b1, a_pt) * eval_line_at_g1(&delta_w4.frob1_line, neg_c_pt);
-        let (_t_bf2, l_b2) = affine_add_g2(t_bf1, q2_b);
-        f_val *= eval_line_at_g1(&l_b2, a_pt) * eval_line_at_g1(&delta_w4.frob2_line, neg_c_pt);
-
-        let f_tot = f_val * pw.m_const;
-        let (c_w4, c_inv_w4, k_w4) = solve_bn254_lambda_root_w4(f_tot, pw.w0)?;
-        (f_tot, c_w4, c_inv_w4, k_w4)
-    };
-    let _ = &f_total_w4;
+    let (c_w4, c_inv_w4, k_w4) = solve_bn254_miller_residue(
+        pkg,
+        &pw,
+        &naf4,
+        &delta_w4,
+        |l| eval_line_at_g1(l, a_pt),
+        |l| Ok(eval_line_at_g1(l, neg_c_pt)),
+    )?;
 
     let mut b = BooleanRelationBuilder::new();
 
     // 1. Allocate proof (A, B, C) and enforce curve membership with zero-residual gates
-    let a_sym = SymG1 {
-        x: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.a.x)),
-        y: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.a.y)),
-    };
-    fused_enforce_g1_on_curve(&mut b, &a_sym);
-
-    let b_sym = SymG2 {
-        x: SymFq2::alloc(&mut b, pkg.proof.b.x),
-        y: SymFq2::alloc(&mut b, pkg.proof.b.y),
-        value: pkg.proof.b,
-    };
-    fused_enforce_g2_on_curve(&mut b, &b_sym);
-
-    let c_sym = SymG1 {
-        x: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.c.x)),
-        y: SymFq::from_var(Fq90Var::alloc(&mut b, pkg.proof.c.y)),
-    };
-    fused_enforce_g1_on_curve(&mut b, &c_sym);
-
-    let neg_c_sym = SymG1 {
-        x: c_sym.x.clone(),
-        y: c_sym.y.neg(),
-    };
-    let neg_b_sym = SymG2 {
-        x: b_sym.x.clone(),
-        y: b_sym.y.neg(),
-        value: -pkg.proof.b,
-    };
+    let (a_sym, b_sym, c_sym) = alloc_bn254_proof(&mut b, pkg);
+    let neg_c_sym = c_sym.neg();
+    let neg_b_sym = b_sym.neg();
 
     // 2. Allocate c, c_inv ∈ Fq12* and enforce c * c_inv == 1 with 0 output vars
     let c_fq12 = SymFq12::alloc(&mut b, c_w4);
@@ -3203,22 +3388,9 @@ fn compile_fused_groth16_core(
     let (b3_sym, lb_2b_b) = fused_g2_add_and_eval_at_g1(&mut b, &b2_sym, &b_sym, &a_sym);
     let (b5_sym, lb_3b_2b) = fused_g2_add_and_eval_at_g1(&mut b, &b3_sym, &b2_sym, &a_sym);
     let (b7_sym, lb_5b_2b) = fused_g2_add_and_eval_at_g1(&mut b, &b5_sym, &b2_sym, &a_sym);
-
-    let neg_b3_sym = SymG2 {
-        x: b3_sym.x.clone(),
-        y: b3_sym.y.neg(),
-        value: -b3_sym.value,
-    };
-    let neg_b5_sym = SymG2 {
-        x: b5_sym.x.clone(),
-        y: b5_sym.y.neg(),
-        value: -b5_sym.value,
-    };
-    let neg_b7_sym = SymG2 {
-        x: b7_sym.x.clone(),
-        y: b7_sym.y.neg(),
-        value: -b7_sym.value,
-    };
+    let neg_b3_sym = b3_sym.neg();
+    let neg_b5_sym = b5_sym.neg();
+    let neg_b7_sym = b7_sym.neg();
 
     let ld_dd = fused_eval_const_line_at_g1(&mut b, &delta_w4.ld_dd, &neg_c_sym);
     let ld_2d_d = fused_eval_const_line_at_g1(&mut b, &delta_w4.ld_2d_d, &neg_c_sym);
@@ -3235,33 +3407,12 @@ fn compile_fused_groth16_core(
     let f5_pair = SymFq12::mul_fused(&mut b, &f3_p2, &p5_step_sym);
     let f5_p2 = SymFq12::mul_fused(&mut b, &f5_pair, &p2_sym);
 
-    // Each NAF quotient contains a power of the constrained unit c. The compact layout
-    // divides by each digit's inverse factor, so it needs fc_p3 in place of fc_m3, and
-    // checks fc_p7 * c7 = f5_p2 * p7_step without storing f7_pair. Its factors are units:
-    // fc_m5 * f5_pair = c5 makes f5_pair, and so its factor f3_pair, a unit, and
-    // fc_m7 * fc_p7 = 1 covers both sevens.
-    let compact = layout == MillerLoopLayout::CompactReciprocal;
-    let [fc_d5, fc_d7, fc_dm3, fc_dm5, fc_dm7] = if compact {
-        let fc_p5 = SymFq12::quotient(&mut b, &f5_pair, &c5)?;
-        let fc_p7 = SymFq12::product_div(&mut b, &f5_p2, &p7_step_sym, &c7)?;
-        let fc_p3 = SymFq12::quotient(&mut b, &f3_pair, &c3)?;
-        let fc_m5 = SymFq12::quotient(&mut b, &c5, &f5_pair)?;
-        let fc_m7 = SymFq12::inverse(&mut b, &fc_p7)?;
-        [fc_m5, fc_m7, fc_p3, fc_p5, fc_p7]
-    } else {
-        let f7_pair = SymFq12::mul_fused(&mut b, &f5_p2, &p7_step_sym);
-        let fc_p5 = SymFq12::quotient(&mut b, &f5_pair, &c5)?;
-        let fc_p7 = SymFq12::quotient(&mut b, &f7_pair, &c7)?;
-        let fc_m3 = SymFq12::quotient(&mut b, &c3, &f3_pair)?;
-        let fc_m5 = SymFq12::quotient(&mut b, &c5, &f5_pair)?;
-        let fc_m7 = SymFq12::quotient(&mut b, &c7, &f7_pair)?;
-        [fc_p5, fc_p7, fc_m3, fc_m5, fc_m7]
-    };
-    let (fc_d1, fc_dm1) = if compact {
-        (&c_fq12, &c_inv_fq12)
-    } else {
-        (&c_inv_fq12, &c_fq12)
-    };
+    let f7_pair = SymFq12::mul_fused(&mut b, &f5_p2, &p7_step_sym);
+    let fc_p5 = SymFq12::quotient(&mut b, &f5_pair, &c5)?;
+    let fc_p7 = SymFq12::quotient(&mut b, &f7_pair, &c7)?;
+    let fc_m3 = SymFq12::quotient(&mut b, &c3, &f3_pair)?;
+    let fc_m5 = SymFq12::quotient(&mut b, &c5, &f5_pair)?;
+    let fc_m7 = SymFq12::quotient(&mut b, &c7, &f7_pair)?;
 
     // 3. Fused 65-step optimal Ate Miller loop with w=4 NAF for (B, delta, c),
     //    2T + Q no-y2, 034 x 034 sparse pairing, and iter-0 c_inv2 reuse.
@@ -3295,13 +3446,13 @@ fn compile_fused_groth16_core(
             }
             DeltaW4Step::DoubleAndAdd(l_d_dbl_line, l_d_add_line) => {
                 let (q_add, fc_d) = match digit4 {
-                    5 => (&b5_sym, &fc_d5),
-                    7 => (&b7_sym, &fc_d7),
-                    -3 => (&neg_b3_sym, &fc_dm3),
-                    -5 => (&neg_b5_sym, &fc_dm5),
-                    -7 => (&neg_b7_sym, &fc_dm7),
-                    1 => (&b_sym, fc_d1),
-                    -1 => (&neg_b_sym, fc_dm1),
+                    5 => (&b5_sym, &fc_p5),
+                    7 => (&b7_sym, &fc_p7),
+                    -3 => (&neg_b3_sym, &fc_m3),
+                    -5 => (&neg_b5_sym, &fc_m5),
+                    -7 => (&neg_b7_sym, &fc_m7),
+                    1 => (&b_sym, &c_inv_fq12),
+                    -1 => (&neg_b_sym, &c_fq12),
                     other => unreachable!("unexpected w=4 NAF digit {other}"),
                 };
                 let (t3, l_b_dbl, l_b_add) =
@@ -3312,18 +3463,11 @@ fn compile_fused_groth16_core(
                 let l_pair_dbl = SymFq12::mul_fused(&mut b, &l_b_dbl, &l_d_dbl);
                 let l_pair_add = SymFq12::mul_fused(&mut b, &l_b_add, &l_d_add);
                 let doubled = double_with_line(&mut b, &l_pair_dbl)?;
-                accumulator = if compact {
-                    // h' * l_pair_add = doubled * fc_d. Both factors on the right are units.
-                    SymFq12::product_div(&mut b, &doubled, fc_d, &l_pair_add)?
-                } else {
-                    let l_add_fc = SymFq12::mul_fused(&mut b, &l_pair_add, fc_d);
-                    match layout {
-                        MillerLoopLayout::Forward => {
-                            SymFq12::mul_fused(&mut b, &doubled, &l_add_fc)
-                        }
-                        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
-                            SymFq12::quotient(&mut b, &doubled, &l_add_fc)?
-                        }
+                let l_add_fc = SymFq12::mul_fused(&mut b, &l_pair_add, fc_d);
+                accumulator = match layout {
+                    MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &doubled, &l_add_fc),
+                    MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                        SymFq12::quotient(&mut b, &doubled, &l_add_fc)?
                     }
                 };
             }
@@ -3338,16 +3482,12 @@ fn compile_fused_groth16_core(
 
     let (t_f1, l_b1) = fused_g2_add_and_eval_at_g1(&mut b, &t_sym, &q1_sym, &a_sym);
     let l_d1 = fused_eval_const_line_at_g1(&mut b, &delta_w4.frob1_line, &neg_c_sym);
-    // This step consumes h = 1/f and returns to the usual forward coordinates.
-    let f_1 = if compact {
-        SymFq12::product_div(&mut b, &l_b1, &l_d1, &accumulator)?
-    } else {
-        let l_pair1 = SymFq12::mul_fused(&mut b, &l_b1, &l_d1);
-        match layout {
-            MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &accumulator, &l_pair1),
-            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
-                SymFq12::quotient(&mut b, &l_pair1, &accumulator)?
-            }
+    let l_pair1 = SymFq12::mul_fused(&mut b, &l_b1, &l_d1);
+    // The reciprocal layout's step consumes h = 1/f and returns to forward coordinates.
+    let f_1 = match layout {
+        MillerLoopLayout::Forward => SymFq12::mul_fused(&mut b, &accumulator, &l_pair1),
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+            SymFq12::quotient(&mut b, &l_pair1, &accumulator)?
         }
     };
 
@@ -3357,32 +3497,161 @@ fn compile_fused_groth16_core(
     let f_end = SymFq12::mul_fused(&mut b, &f_1, &l_pair2);
 
     // 5. Final pairing identity: f_end * (M_const * w0^k) * c^(p^2) - c^p * c^(p^3) == 0
-    let mw0_k_sym = fused_select_scaled_w0_pow(&mut b, k_w4, pw.m_const, pw.w0);
-    let f_mw = SymFq12::mul_fused(&mut b, &f_end, &mw0_k_sym);
+    enforce_bn254_final_identity(&mut b, &f_end, &c_fq12, k_w4, &pw);
+    build_bn254_verifier(b, params, naf4.len() - 1, k_w4)
+}
 
-    let c_p = SymFq12::frobenius_fused(&mut b, &c_fq12, 1);
-    let c_p2 = SymFq12::frobenius_fused(&mut b, &c_fq12, 2);
-    let c_p3 = SymFq12::frobenius_fused(&mut b, &c_fq12, 3);
+/// The compact reciprocal layout of the BN254 verifier. It tracks `h = 1/f` like the
+/// reciprocal layout, and scales every line by an element of `Fq2` (`ScaledLineFrame`).
+/// It stores no `c^{-1}`: every line pair is nonzero, as its lines have the nonzero `w^0`
+/// coefficients `y_A / x_A` (`G1` has odd order, so no point has `y = 0`) and
+/// `-1 / lambda`, so `h' * l_pair = h^2` and the final `f_end * h = l_pair1 * l_pair2`
+/// make each `h`, and with it `c`, a unit.
+fn compile_compact_bn254(
+    pkg: &IronwoodGroth16Package,
+    params: Option<&Params>,
+) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
+    let pw = Groth16PairingWitness::compute(pkg)?;
+    debug_assert!(!pkg.proof.a.is_zero() && !pkg.proof.b.is_zero() && !pkg.proof.c.is_zero());
+    let naf4 = bn254_ate_naf4();
+    debug_assert_eq!(naf4.len(), 66);
+    debug_assert_eq!(*naf4.last().unwrap(), 1);
+    debug_assert!(!naf4.iter().rev().skip(1).any(|&d| matches!(d, 3 | 1 | -1)));
 
-    SymFq12::enforce_mul_eq_mul(&mut b, &f_mw, &c_p2, &c_p, &c_p3);
+    let delta_w4 = precompute_delta_w4_lines(pkg.vk.delta_g2, &naf4);
+    let a_pt = pkg.proof.a;
+    let neg_c_pt = -pkg.proof.c;
+    let inv_x_a = Fq2::new(
+        a_pt.x
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidWitness("A has x = 0".into()))?,
+        Fq::zero(),
+    );
+    let inv_y_p = Fq2::new(
+        neg_c_pt
+            .y
+            .inverse()
+            .ok_or_else(|| PraxisError::InvalidWitness("C has y = 0".into()))?,
+        Fq::zero(),
+    );
+    let (c_w4, _, k_w4) = solve_bn254_miller_residue(
+        pkg,
+        &pw,
+        &naf4,
+        &delta_w4,
+        |l| scale_fq12(eval_line_at_g1(l, a_pt), inv_x_a),
+        |l| {
+            let (alpha, _) = scaled_delta_consts(l)?;
+            Ok(scale_fq12(eval_line_at_g1(l, neg_c_pt), alpha * inv_y_p))
+        },
+    )?;
 
-    let (rel, witness) = match params {
-        Some(p) => b.build(p)?,
-        None => b.build_unpadded(),
-    };
-    let num_vars = rel.n_vars;
-    let num_gates = rel.gates.len();
-    let max_products_per_gate = rel.gates.iter().map(|g| g.products()).max().unwrap_or(0);
+    let mut b = BooleanRelationBuilder::new();
+    let (a_sym, b_sym, c_sym) = alloc_bn254_proof(&mut b, pkg);
+    let frame = ScaledLineFrame::alloc(&mut b, &a_sym, &c_sym.neg())?;
 
-    let metrics = FullGroth16VerifierMetrics {
-        num_vars,
-        num_gates,
-        max_products_per_gate,
-        miller_loop_steps: naf4.len() - 1,
-        k_residue: k_w4,
-    };
+    let c_fq12 = SymFq12::alloc(&mut b, c_w4);
 
-    Ok((rel, witness, metrics))
+    // 2B, 3B, 5B and 7B, and the line pairs of their Miller functions at (A, B) and (-C, delta).
+    let (b2_sym, lam) = fused_g2_double_slope(&mut b, &b_sym);
+    let lb_bb = frame.line(&mut b, &lam, &b_sym.x, &b_sym.y);
+    let (b3_sym, lam) = fused_g2_add_slope(&mut b, &b2_sym, &b_sym);
+    let lb_2b_b = frame.line(&mut b, &lam, &b2_sym.x, &b2_sym.y);
+    let (b5_sym, lam) = fused_g2_add_slope(&mut b, &b3_sym, &b2_sym);
+    let lb_3b_2b = frame.line(&mut b, &lam, &b3_sym.x, &b3_sym.y);
+    let (b7_sym, lam) = fused_g2_add_slope(&mut b, &b5_sym, &b2_sym);
+    let lb_5b_2b = frame.line(&mut b, &lam, &b5_sym.x, &b5_sym.y);
+
+    let ld_dd = frame.delta_line(&mut b, &delta_w4.ld_dd)?;
+    let ld_2d_d = frame.delta_line(&mut b, &delta_w4.ld_2d_d)?;
+    let ld_3d_2d = frame.delta_line(&mut b, &delta_w4.ld_3d_2d)?;
+    let ld_5d_2d = frame.delta_line(&mut b, &delta_w4.ld_5d_2d)?;
+
+    let p2 = frame.pair(&mut b, &lb_bb, &ld_dd);
+    let p3_step = frame.pair(&mut b, &lb_2b_b, &ld_2d_d);
+    let p5_step = frame.pair(&mut b, &lb_3b_2b, &ld_3d_2d);
+    let p7_step = frame.pair(&mut b, &lb_5b_2b, &ld_5d_2d);
+
+    // The loop starts at f = 1/c, so h = 1/f = c. Its first step doubles B with the
+    // tangents at B and delta, which are 2B and p2 above: h_1 = c^2 / p2.
+    debug_assert!(matches!(
+        delta_w4.steps.first(),
+        Some(DeltaW4Step::Double(l)) if l.lambda == delta_w4.ld_dd.lambda && l.mu == delta_w4.ld_dd.mu
+    ));
+    let h_1 = SymFq12::square_div_line(&mut b, &c_fq12, &p2)?;
+
+    // Each NAF digit d multiplies f by f_d / c^d, f_d being the line pairs' Miller function
+    // of d: f_3 = p2 * p3_step, f_5 = f_3 * p2 * p5_step, f_7 = f_5 * p2 * p7_step. Since
+    // p2 / c^2 = 1 / h_1, each factor follows from the previous one in one equation. The
+    // compact loop divides by the factor's inverse, so the digits 5 and 7 use c^d / f_d.
+    let fc_m3 = SymFq12::product_div(&mut b, &c_fq12, &h_1, &p3_step)?;
+    let fc_p3 = SymFq12::inverse(&mut b, &fc_m3)?;
+    let fc_p5 = SymFq12::product_div(&mut b, &fc_p3, &p5_step, &h_1)?;
+    let fc_m5 = SymFq12::product_div(&mut b, &fc_m3, &h_1, &p5_step)?;
+    let fc_p7 = SymFq12::product_div(&mut b, &fc_p5, &p7_step, &h_1)?;
+    let fc_m7 = SymFq12::product_div(&mut b, &fc_m5, &h_1, &p7_step)?;
+
+    let neg_b3_sym = b3_sym.neg();
+    let neg_b5_sym = b5_sym.neg();
+    let neg_b7_sym = b7_sym.neg();
+
+    // Miller loop on h = 1/f from its second step.
+    let mut t_sym = b2_sym.clone();
+    let mut h = h_1;
+    for (&digit4, d_step) in naf4.iter().rev().skip(2).zip(delta_w4.steps.iter().skip(1)) {
+        match d_step {
+            DeltaW4Step::Double(l_d_line) => {
+                debug_assert_eq!(digit4, 0);
+                let (t2, lam) = fused_g2_double_slope(&mut b, &t_sym);
+                let l_b = frame.line(&mut b, &lam, &t_sym.x, &t_sym.y);
+                t_sym = t2;
+                let l_d = frame.delta_line(&mut b, l_d_line)?;
+                let l_pair = frame.pair(&mut b, &l_b, &l_d);
+                h = SymFq12::square_div_line(&mut b, &h, &l_pair)?;
+            }
+            DeltaW4Step::DoubleAndAdd(l_d_dbl_line, l_d_add_line) => {
+                let (q_add, fc_d) = match digit4 {
+                    5 => (&b5_sym, &fc_m5),
+                    7 => (&b7_sym, &fc_m7),
+                    -3 => (&neg_b3_sym, &fc_p3),
+                    -5 => (&neg_b5_sym, &fc_p5),
+                    -7 => (&neg_b7_sym, &fc_p7),
+                    other => unreachable!("unexpected w=4 NAF digit {other}"),
+                };
+                let (t3, lam_dbl, lam_add) =
+                    fused_g2_double_and_add_no_y2_slopes(&mut b, &t_sym, q_add);
+                let l_b_dbl = frame.line(&mut b, &lam_dbl, &t_sym.x, &t_sym.y);
+                let l_b_add = frame.line(&mut b, &lam_add, &q_add.x, &q_add.y);
+                t_sym = t3;
+                let l_d_dbl = frame.delta_line(&mut b, l_d_dbl_line)?;
+                let l_d_add = frame.delta_line(&mut b, l_d_add_line)?;
+                let l_pair_dbl = frame.pair(&mut b, &l_b_dbl, &l_d_dbl);
+                let l_pair_add = frame.pair(&mut b, &l_b_add, &l_d_add);
+                let doubled = SymFq12::square_div_line(&mut b, &h, &l_pair_dbl)?;
+                // h' * l_pair_add = doubled * fc_d. Both factors on the right are units.
+                h = SymFq12::product_div(&mut b, &doubled, fc_d, &l_pair_add)?;
+            }
+        }
+    }
+
+    // Frobenius steps Q1 = pi_p(B), Q2 = -pi_{p^2}(B), with T_f2 == -pi_{p^3}(B) enforcing B ∈ G2.
+    let q1_sym = fused_g2_frobenius_p(&mut b, &b_sym);
+    let q2_sym = fused_g2_neg_frobenius_p2(&mut b, &b_sym);
+    let neg_q3_sym = fused_g2_neg_frobenius_p3_from_p(&mut b, &q1_sym, &b_sym);
+
+    let (t_f1, lam) = fused_g2_add_slope(&mut b, &t_sym, &q1_sym);
+    let l_b1 = frame.line(&mut b, &lam, &t_sym.x, &t_sym.y);
+    let l_d1 = frame.delta_line(&mut b, &delta_w4.frob1_line)?;
+    let l_pair1 = frame.pair(&mut b, &l_b1, &l_d1);
+    let lam = fused_g2_add_with_target_slope(&mut b, &t_f1, &q2_sym, &neg_q3_sym);
+    let l_b2 = frame.line(&mut b, &lam, &t_f1.x, &t_f1.y);
+    let l_d2 = frame.delta_line(&mut b, &delta_w4.frob2_line)?;
+    let l_pair2 = frame.pair(&mut b, &l_b2, &l_d2);
+    // f_end * h = l_pair1 * l_pair2 returns to forward coordinates in one step.
+    let f_end = SymFq12::product_div(&mut b, &l_pair1, &l_pair2, &h)?;
+
+    enforce_bn254_final_identity(&mut b, &f_end, &c_fq12, k_w4, &pw);
+    build_bn254_verifier(b, params, naf4.len() - 1, k_w4)
 }
 
 #[cfg(test)]
