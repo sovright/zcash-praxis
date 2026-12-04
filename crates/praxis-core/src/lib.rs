@@ -8,6 +8,7 @@ pub mod error;
 pub mod forms;
 #[cfg(feature = "gpu")]
 pub use ark_bn254_metal as gpu;
+mod decompress;
 pub mod grid;
 pub mod groups;
 pub mod keys;

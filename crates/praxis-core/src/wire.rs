@@ -1052,6 +1052,7 @@ fn skip_exact<R: Read>(r: &mut R, n_bytes: usize, scratch: &mut [u8]) -> Result<
 }
 
 #[inline]
+#[cfg(test)]
 fn validate_g2_affine(aff: G2Affine) -> Result<G2Affine> {
     if !aff.is_on_curve() {
         return Err(PraxisError::DecryptionError(
@@ -1075,34 +1076,16 @@ fn decode_point_chunk<const POINT_BYTES: usize, T: Send>(
 }
 
 fn decode_g1(slot: &[u8]) -> Result<G1Affine> {
-    if slot.len() == BN254_G1_COMPRESSED_BYTES
-        && (slot[31] & 0x40) != 0
-        && (slot[31] != 0x40 || slot[..31].iter().any(|&b| b != 0))
-    {
-        return Err(PraxisError::DecryptionError(
-            "G1 deserialize failed: non-canonical infinity encoding".into(),
-        ));
-    }
-    G1Affine::deserialize_compressed(slot)
-        .map_err(|e| PraxisError::DecryptionError(format!("G1 deserialize failed: {e}")))
+    crate::decompress::g1_decompress(slot)
 }
 
 fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
     decode_point_chunk::<BN254_G1_COMPRESSED_BYTES, _>(raw, decode_g1)
 }
 
+// On the curve, subgroup unchecked: callers record the point with a subgroup checker.
 fn decode_g2(slot: &[u8]) -> Result<G2Affine> {
-    if slot.len() == BN254_G2_COMPRESSED_BYTES
-        && (slot[63] & 0x40) != 0
-        && (slot[63] != 0x40 || slot[..63].iter().any(|&b| b != 0))
-    {
-        return Err(PraxisError::DecryptionError(
-            "G2 deserialize failed: non-canonical infinity encoding".into(),
-        ));
-    }
-    G2Affine::deserialize_compressed_unchecked(slot)
-        .map_err(|e| PraxisError::DecryptionError(format!("G2 deserialize failed: {e}")))
-        .and_then(validate_g2_affine)
+    crate::decompress::g2_decompress(slot)
 }
 
 fn deser_g2_chunk_unchecked(raw: &[u8]) -> Result<Vec<G2Affine>> {
