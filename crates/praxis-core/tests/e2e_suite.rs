@@ -2633,6 +2633,45 @@ fn t2_f01_3_nested_rayon_pool_encrypt_decrypt_no_deadlock() {
     assert_eq!(results, vec![[0x30u8; 32], [0x31u8; 32]]);
 }
 
+/// Decryption on every worker of the pool at once: each caller waits on its side thread,
+/// whose parallel loops need a worker, so the waits must keep serving the pool.
+#[test]
+fn t2_f01_3b_decrypt_on_every_pool_worker_no_deadlock() {
+    let p = p_toy();
+    let (rel, w) = toy_relation(&p);
+    let pp = setup_sparse_pp(&p, rel);
+
+    let msg: Msg = [0x41; 32];
+    let mut rng = StdRng::seed_from_u64(0x2F01_0004);
+    let mut wire = Vec::new();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &msg,
+        &mut rng,
+    )
+    .unwrap();
+
+    let tasks = 2 * rayon::current_num_threads();
+    let recovered: Vec<Msg> = (0..tasks)
+        .into_par_iter()
+        .map(|_| {
+            decrypt_streaming_bn254(
+                &mut Cursor::new(&wire),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &w,
+            )
+            .unwrap()
+            .unwrap()
+        })
+        .collect();
+    assert!(recovered.iter().all(|m| *m == msg));
+}
+
 #[test]
 fn t2_f01_4_prime_and_odd_chunk_lengths_batch_enc() {
     let mut rng = StdRng::seed_from_u64(0x2F01_0004);

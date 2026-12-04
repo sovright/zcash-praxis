@@ -1,6 +1,7 @@
 //! Core implementation of the Praxis practical witness encryption scheme,
 //! aligned with the Lean 4 formalization `psivesely/praxis-lean`.
 
+mod coop;
 pub mod dec;
 pub mod enc;
 pub mod error;

@@ -15,6 +15,7 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::{Read, Write};
 
+use crate::coop;
 use crate::dec::honest_cross_scalars;
 use crate::enc::{
     Ciphertext, Coins, SectorG2, SparsePublicParams, c_tie, cross_val, gamma_cell_raw,
@@ -2249,11 +2250,12 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     let (weights, quot_res) = std::thread::scope(|s| {
         let q_handle =
             s.spawn(|| prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x)));
-        let w = prof::time("dec.witness_scalars.honest_weights", || {
-            HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x)
+        let (w, q) = coop::join_after(q_handle, || {
+            prof::time("dec.witness_scalars.honest_weights", || {
+                HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x)
+            })
         });
-        let q = q_handle.join().expect("honest_quot thread panicked");
-        (w, q)
+        (w, q.expect("honest_quot thread panicked"))
     });
     let wk = weights.w_key();
     if wk.is_zero() {
@@ -4018,9 +4020,10 @@ fn decrypt_bw6_rows<R: Read, H: FormOracle<Bw6Fr>, K: Kdf>(
 
     let (weights, quot_res) = std::thread::scope(|s| {
         let q_handle = s.spawn(|| pp.qap.honest_quot(p, &pp.relation, x));
-        let w = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x);
-        let q = q_handle.join().expect("honest_quot thread panicked");
-        (w, q)
+        let (w, q) = coop::join_after(q_handle, || {
+            HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x)
+        });
+        (w, q.expect("honest_quot thread panicked"))
     });
     let wk = weights.w_key();
     if wk.is_zero() {
