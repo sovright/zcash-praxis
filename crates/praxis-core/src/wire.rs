@@ -43,6 +43,9 @@ pub const WIRE_VERSION_V2: u16 = 2;
 pub const WIRE_VERSION_BN254_COMPACT: u16 = 3;
 /// ZCPX v4: BW6-761 streaming in the v2 layout with unused trailing witness columns omitted.
 pub const WIRE_VERSION_BW6_761_COMPACT: u16 = 4;
+/// ZCPX v5: BN254 compact streaming with Koshelev 96-byte 3-point `G1` batch compression
+/// (1 sixth root per 3 `G1` points, exact same byte length as v3).
+pub const WIRE_VERSION_BN254_KOSHELEV: u16 = 5;
 
 /// Compressed BN254 group element sizes in bytes (`ark-serialize` canonical compressed format).
 pub const BN254_G1_COMPRESSED_BYTES: usize = 32;
@@ -141,6 +144,7 @@ pub const fn wire_byte_len(params: &Params) -> usize {
 enum Bn254Rows {
     Full,
     Compact { columns: usize },
+    Koshelev { columns: usize },
 }
 
 impl Bn254Rows {
@@ -152,10 +156,22 @@ impl Bn254Rows {
         })
     }
 
+    fn koshelev(params: &Params, relation: &Relation) -> Result<Self> {
+        params.validate_bn254()?;
+        relation.check_in_shape(params)?;
+        Ok(Self::Koshelev {
+            columns: public_columns(relation),
+        })
+    }
+
+    fn is_koshelev(self) -> bool {
+        matches!(self, Self::Koshelev { .. })
+    }
+
     fn columns(self, params: &Params) -> usize {
         match self {
             Self::Full => params.n_vars + 1,
-            Self::Compact { columns } => columns,
+            Self::Compact { columns } | Self::Koshelev { columns } => columns,
         }
     }
 
@@ -168,6 +184,13 @@ impl Bn254Rows {
                 h.update(&params_fingerprint_v2(params, CurveId::Bn254));
                 h.update(&(columns as u64).to_le_bytes());
                 (WIRE_VERSION_BN254_COMPACT, *h.finalize().as_bytes())
+            }
+            Self::Koshelev { columns } => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"zcash-praxis/koshelev-rows/bn254/v5");
+                h.update(&params_fingerprint_v2(params, CurveId::Bn254));
+                h.update(&(columns as u64).to_le_bytes());
+                (WIRE_VERSION_BN254_KOSHELEV, *h.finalize().as_bytes())
             }
         }
     }
@@ -222,6 +245,15 @@ impl Bn254Rows {
 /// their v1 values. Dense relations use the same number of bytes as v1.
 pub fn wire_byte_len_bn254_compact(params: &Params, relation: &Relation) -> Result<usize> {
     let columns = Bn254Rows::compact(params, relation)?.columns(params);
+    rows_wire_len(params, columns, WIRE_HEADER_BYTES, CurveId::Bn254)
+}
+
+/// Exact ZCPX v5 length for this public BN254 relation and its original parameters.
+///
+/// Identical in byte length to ZCPX v3 (96 bytes per 3 `G1` points = 32 bytes/point),
+/// while encoding `G1` sections as Koshelev sixth-root triples for faster decompression.
+pub fn wire_byte_len_bn254_koshelev(params: &Params, relation: &Relation) -> Result<usize> {
+    let columns = Bn254Rows::koshelev(params, relation)?.columns(params);
     rows_wire_len(params, columns, WIRE_HEADER_BYTES, CurveId::Bn254)
 }
 
@@ -671,34 +703,71 @@ struct G1BatchWriter<'a, W: Write> {
     proj: Vec<G1Projective>,
     z: Vec<ark_bn254::Fq>,
     out: Vec<u8>,
+    koshelev: bool,
 }
 
 impl<'a, W: Write> G1BatchWriter<'a, W> {
-    fn new(w: &'a mut W) -> Self {
+    fn with_koshelev(w: &'a mut W, koshelev: bool) -> Self {
         Self {
             w,
             exps: Vec::new(),
             proj: Vec::new(),
             z: Vec::new(),
             out: Vec::new(),
+            koshelev,
         }
     }
 
+    /// Flush buffered points mid-section: in Koshelev mode, flushes the largest multiple of 3
+    /// as 96-byte Koshelev triples and retains the 0..2 remainder until `flush_section()`.
     fn flush(&mut self) -> Result<()> {
         if self.exps.is_empty() {
             return Ok(());
         }
-        Bn254Groups::batch_enc1_compressed_into(
-            &self.exps,
-            &mut self.proj,
-            &mut self.z,
-            &mut self.out,
-        )
-        .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
-        self.w
-            .write_all(&self.out)
-            .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
-        self.exps.clear();
+        if !self.koshelev {
+            Bn254Groups::batch_enc1_compressed_into(
+                &self.exps,
+                &mut self.proj,
+                &mut self.z,
+                &mut self.out,
+            )
+            .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
+            self.w
+                .write_all(&self.out)
+                .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
+            self.exps.clear();
+            return Ok(());
+        }
+        let triples_len = (self.exps.len() / 3) * 3;
+        if triples_len > 0 {
+            let aff = Bn254Groups::batch_enc1_affine(&self.exps[..triples_len]);
+            crate::koshelev::compress_g1_triples_into(&aff, &mut self.out)
+                .map_err(|e| PraxisError::EncryptionError(format!("G1 Koshelev failed: {e}")))?;
+            self.w
+                .write_all(&self.out)
+                .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
+            self.exps.drain(..triples_len);
+        }
+        Ok(())
+    }
+
+    /// End of a logical `G1` section: flushes all remaining Koshelev triples plus any 0..2
+    /// standard compressed tail points.
+    fn flush_section(&mut self) -> Result<()> {
+        self.flush()?;
+        if !self.exps.is_empty() {
+            Bn254Groups::batch_enc1_compressed_into(
+                &self.exps,
+                &mut self.proj,
+                &mut self.z,
+                &mut self.out,
+            )
+            .map_err(|e| PraxisError::EncryptionError(format!("G1 tail serialize failed: {e}")))?;
+            self.w
+                .write_all(&self.out)
+                .map_err(|e| PraxisError::EncryptionError(format!("G1 tail write failed: {e}")))?;
+            self.exps.clear();
+        }
         Ok(())
     }
 
@@ -1344,6 +1413,101 @@ fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1P
     Ok(acc)
 }
 
+/// Fold a `G1` row encoded as ZCPX v5 Koshelev 96-byte triples + 0..2 standard tail points.
+fn fold_g1_row_koshelev<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1Projective> {
+    debug_assert!(x.iter().all(|bit| bit.is_zero() || bit.is_one()));
+    let mut acc = G1Projective::zero();
+    let total_triples = x.len() / 3;
+    let max_chunk_triples = (DEC_ROW_FOLD_CHUNK_PTS / 3).max(1);
+    let mut triple_offset = 0usize;
+
+    while triple_offset < total_triples {
+        let take_triples = (total_triples - triple_offset).min(max_chunk_triples);
+        let byte_len = take_triples * 96;
+        let raw = &mut chunk_buf[..byte_len];
+        r.read_exact(raw)
+            .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
+
+        let mut selected_bytes = Vec::with_capacity(byte_len);
+        let mut selected_masks = Vec::with_capacity(take_triples);
+        for t in 0..take_triples {
+            let base = (triple_offset + t) * 3;
+            let m0 = !x[base].is_zero();
+            let m1 = !x[base + 1].is_zero();
+            let m2 = !x[base + 2].is_zero();
+            if m0 || m1 || m2 {
+                selected_bytes.extend_from_slice(&raw[t * 96..(t + 1) * 96]);
+                selected_masks.push((u8::from(m0)) | (u8::from(m1) << 1) | (u8::from(m2) << 2));
+            }
+        }
+        if !selected_masks.is_empty() {
+            let pts = crate::koshelev::decompress_g1_triples(&selected_bytes)
+                .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G1: {e}")))?;
+            if selected_masks.len() < PAR_FOLD_THRESHOLD / 3 {
+                for (i, &mask) in selected_masks.iter().enumerate() {
+                    if (mask & 1) != 0 {
+                        acc += pts[i * 3];
+                    }
+                    if (mask & 2) != 0 {
+                        acc += pts[i * 3 + 1];
+                    }
+                    if (mask & 4) != 0 {
+                        acc += pts[i * 3 + 2];
+                    }
+                }
+            } else {
+                acc += selected_masks
+                    .par_iter()
+                    .enumerate()
+                    .fold(G1Projective::zero, |mut sum, (i, &mask)| {
+                        if (mask & 1) != 0 {
+                            sum += pts[i * 3];
+                        }
+                        if (mask & 2) != 0 {
+                            sum += pts[i * 3 + 1];
+                        }
+                        if (mask & 4) != 0 {
+                            sum += pts[i * 3 + 2];
+                        }
+                        sum
+                    })
+                    .reduce(G1Projective::zero, |a, b| a + b);
+            }
+        }
+        triple_offset += take_triples;
+    }
+
+    // Read 0..2 standard compressed tail points.
+    let tail_start = total_triples * 3;
+    for bit in &x[tail_start..] {
+        let mut slot = [0u8; BN254_G1_COMPRESSED_BYTES];
+        r.read_exact(&mut slot)
+            .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
+        if !bit.is_zero() {
+            acc += decode_g1(&slot)?;
+        }
+    }
+    Ok(acc)
+}
+
+/// Decompress a ZCPX v5 Koshelev `G1` chunk (`k` 96-byte triples + 0..2 standard tail points).
+fn deser_g1_koshelev_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
+    debug_assert_eq!(raw.len() % BN254_G1_COMPRESSED_BYTES, 0);
+    let n_pts = raw.len() / BN254_G1_COMPRESSED_BYTES;
+    let n_triples = n_pts / 3;
+    let triples_bytes = n_triples * 96;
+    let mut pts = if n_triples > 0 {
+        crate::koshelev::decompress_g1_triples(&raw[..triples_bytes])
+            .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G1: {e}")))?
+    } else {
+        Vec::with_capacity(n_pts)
+    };
+    for slot in raw[triples_bytes..].chunks_exact(BN254_G1_COMPRESSED_BYTES) {
+        pts.push(decode_g1(slot)?);
+    }
+    Ok(pts)
+}
+
 // `x` must be Boolean, as for `fold_g1_row`. Record and sum each selected point in wire order.
 fn fold_checked_row<P: SWCurveConfig>(
     r: &mut impl Read,
@@ -1513,6 +1677,21 @@ pub fn encrypt_streaming_bn254_compact_with_coins<W: Write, H: FormOracle, K: Kd
     encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, coins), rows)
 }
 
+/// Deterministic raw ZCPX v5 encryption with explicit randomness: compact column projection
+/// plus Koshelev 96-byte 3-point `G1` batch compression (exact same byte length as v3).
+pub fn encrypt_streaming_bn254_koshelev_with_coins<W: Write, H: FormOracle, K: Kdf>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    seed: Seed,
+    coins: &Coins,
+) -> Result<Header> {
+    let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
+    encrypt_bn254_rows(w, pp, form_oracle, kdf, msg, (seed, coins), rows)
+}
+
 fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -1549,7 +1728,8 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     rows.write_header(w, p, &header)?;
 
     // 3. Stream G1 in exact `g1Order`: L1, L2, totL1, totL2, QP, RP, GY
-    let mut g1_writer = G1BatchWriter::new(w);
+    let koshelev = rows.is_koshelev();
+    let mut g1_writer = G1BatchWriter::with_koshelev(w, koshelev);
     let y_slice = &coins.y[..n_cols];
     let sum_y: Fr = y_slice.iter().copied().sum();
     let mut tot_l1_exps = Vec::with_capacity(p.k1);
@@ -1557,6 +1737,9 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         let pk1 = pi_at_raw(pp.beta, coins, k1);
         tot_l1_exps.push(pk1 * sum_y);
         g1_writer.push_scaled(pk1, &y_slice[..wire_cols])?;
+        if koshelev {
+            g1_writer.flush_section()?;
+        }
     }
 
     let l2_base = l2_row_base(coins, &qap_ev.a_tau, wire_cols, sum_y);
@@ -1565,16 +1748,25 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         let pk1 = pi_at_raw(pp.beta, coins, k1);
         tot_l2_exps.push(pk1 * l2_base.total);
         g1_writer.push_scaled(pk1, &l2_base.values)?;
+        if koshelev {
+            g1_writer.flush_section()?;
+        }
     }
     drop(l2_base);
 
     g1_writer.extend_from_slice(&tot_l1_exps)?;
     g1_writer.extend_from_slice(&tot_l2_exps)?;
+    if koshelev {
+        g1_writer.flush_section()?;
+    }
 
     let mut tau_pow = Fr::one();
     for _ in 0..p.e1 {
         g1_writer.push(coins.s.zeta * tau_pow)?;
         tau_pow *= coins.s.tau;
+    }
+    if koshelev {
+        g1_writer.flush_section()?;
     }
 
     tau_pow = Fr::one();
@@ -1584,9 +1776,12 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         }
         tau_pow *= coins.s.tau;
     }
+    if koshelev {
+        g1_writer.flush_section()?;
+    }
 
     g1_writer.push_scaled(coins.s.zeta4, &y_slice[..wire_cols])?;
-    g1_writer.flush()?;
+    g1_writer.flush_section()?;
     drop(g1_writer);
 
     // 4. Precompute shared G2 scalar ingredients and stream Plain then Alpha sector
@@ -1746,6 +1941,20 @@ pub fn encrypt_streaming_bn254_compact<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, rows)
 }
 
+/// Randomized ZCPX v5 encryption for a BN254 relation: compact column projection plus
+/// Koshelev 96-byte 3-point `G1` batch compression (exact same byte length as v3).
+pub fn encrypt_streaming_bn254_koshelev<W: Write, H: FormOracle, K: Kdf, R: Rng>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    msg: &Msg,
+    rng: &mut R,
+) -> Result<Header> {
+    let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
+    encrypt_bn254_randomized(w, pp, form_oracle, kdf, msg, rng, rows)
+}
+
 fn encrypt_bn254_randomized<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -1787,6 +1996,18 @@ pub fn decrypt_streaming_bn254_compact<R: Read, H: FormOracle, K: Kdf>(
     x: &[Fr],
 ) -> Result<Option<Msg>> {
     let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows)
+}
+
+/// Open a raw ZCPX v5 stream (compact columns + Koshelev 3-point `G1` batch records).
+pub fn decrypt_streaming_bn254_koshelev<R: Read, H: FormOracle, K: Kdf>(
+    r: &mut R,
+    pp: &SparsePublicParams,
+    form_oracle: &H,
+    kdf: &K,
+    x: &[Fr],
+) -> Result<Option<Msg>> {
+    let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
     decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows)
 }
 
@@ -1837,28 +2058,48 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     let mut skip_scratch = [0u8; 4096];
 
     // 1. Stream G1 block using bounded <= 512 KiB row-fold and <= 1.1 MiB MSM chunks
+    let koshelev = rows.is_koshelev();
     let mut g1_chunk_buf =
         vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G1_COMPRESSED_BYTES];
     let mut l1_x = Vec::with_capacity(p.k1);
     for _ in 0..p.k1 {
-        l1_x.push(fold_g1_row(r, x_slice, &mut g1_chunk_buf)?);
+        let row = if koshelev {
+            fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)?
+        } else {
+            fold_g1_row(r, x_slice, &mut g1_chunk_buf)?
+        };
+        l1_x.push(row);
     }
     let mut l2_x = Vec::with_capacity(p.k1);
     for _ in 0..p.k1 {
-        l2_x.push(fold_g1_row(r, x_slice, &mut g1_chunk_buf)?);
+        let row = if koshelev {
+            fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)?
+        } else {
+            fold_g1_row(r, x_slice, &mut g1_chunk_buf)?
+        };
+        l2_x.push(row);
     }
     skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
 
     // Stream QP[a] in bounded chunks and accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM
+    let msm_chunk_pts = if koshelev {
+        (DEC_G1_CHUNK_PTS / 3) * 3
+    } else {
+        DEC_G1_CHUNK_PTS
+    };
     let mut hk_qp = vec![G1Projective::zero(); p.mq];
     let mut ho_qp = vec![G1Projective::zero(); p.mq];
-    let mut g1_raw_buf = vec![0u8; p.e1.min(DEC_G1_CHUNK_PTS) * BN254_G1_COMPRESSED_BYTES];
-    let mut g1_scalars = Vec::with_capacity(p.e1.min(DEC_G1_CHUNK_PTS));
-    for start in (0..p.e1).step_by(DEC_G1_CHUNK_PTS) {
-        let len = (p.e1 - start).min(DEC_G1_CHUNK_PTS);
+    let mut g1_raw_buf = vec![0u8; p.e1.min(msm_chunk_pts) * BN254_G1_COMPRESSED_BYTES];
+    let mut g1_scalars = Vec::with_capacity(p.e1.min(msm_chunk_pts));
+    for start in (0..p.e1).step_by(msm_chunk_pts) {
+        let len = (p.e1 - start).min(msm_chunk_pts);
         let byte_len = len * BN254_G1_COMPRESSED_BYTES;
         r.read_exact(&mut g1_raw_buf[..byte_len]).map_err(io_err)?;
-        let pts = deser_g1_chunk(&g1_raw_buf[..byte_len])?;
+        let pts = if koshelev {
+            deser_g1_koshelev_chunk(&g1_raw_buf[..byte_len])?
+        } else {
+            deser_g1_chunk(&g1_raw_buf[..byte_len])?
+        };
         for j in 0..p.mq {
             g1_scalars.clear();
             let mut any_nz = false;
@@ -1892,15 +2133,19 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     let mut r_rp = vec![G1Projective::zero(); p.wr];
     let mut a_cursor = 0usize;
     let mut remaining_rp = (p.u - 1) * p.e1p;
-    let mut a_indices = Vec::with_capacity(remaining_rp.min(DEC_G1_CHUNK_PTS));
+    let mut a_indices = Vec::with_capacity(remaining_rp.min(msm_chunk_pts));
     while remaining_rp > 0 {
-        let len = remaining_rp.min(DEC_G1_CHUNK_PTS);
+        let len = remaining_rp.min(msm_chunk_pts);
         let byte_len = len * BN254_G1_COMPRESSED_BYTES;
         if g1_raw_buf.len() < byte_len {
             g1_raw_buf.resize(byte_len, 0);
         }
         r.read_exact(&mut g1_raw_buf[..byte_len]).map_err(io_err)?;
-        let pts = deser_g1_chunk(&g1_raw_buf[..byte_len])?;
+        let pts = if koshelev {
+            deser_g1_koshelev_chunk(&g1_raw_buf[..byte_len])?
+        } else {
+            deser_g1_chunk(&g1_raw_buf[..byte_len])?
+        };
         a_indices.clear();
         for _ in 0..len {
             while a_cursor.is_multiple_of(p.u) {
@@ -1926,7 +2171,11 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         remaining_rp -= len;
     }
 
-    let gy_x = fold_g1_row(r, x_slice, &mut g1_chunk_buf)?;
+    let gy_x = if koshelev {
+        fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)?
+    } else {
+        fold_g1_row(r, x_slice, &mut g1_chunk_buf)?
+    };
     drop(g1_chunk_buf);
     drop(g1_raw_buf);
     drop(g1_scalars);

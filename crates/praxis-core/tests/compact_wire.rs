@@ -462,3 +462,105 @@ fn compact_length_at_full_params_depends_on_public_wires_only() {
     rel.gates[0].linear.push((p.n_vars + 1, Fr::one()));
     assert!(wire_byte_len_bn254_compact(&p, &rel).is_err());
 }
+
+#[test]
+fn zcpx_v5_koshelev_roundtrip_length_framing_and_tamper_rejection() {
+    use praxis_core::{
+        Msg, RowPoints, SparseQap, WIRE_VERSION_BN254_KOSHELEV, decrypt_streaming_bn254_koshelev,
+        encrypt_streaming_bn254_koshelev_with_coins, wire_byte_len_bn254_koshelev,
+    };
+
+    let p = Params::toy_bn254();
+    let pts = RowPoints::construct_bn254(&p).unwrap();
+    let qap = SparseQap::new(&p, pts).unwrap();
+    let mut rng = StdRng::seed_from_u64(0x5a5a_c0de);
+    let msg: Msg = [0x42u8; 32];
+
+    // Test column counts 3, 4, 5 (congruent to 0, 1, 2 mod 3) to cover Koshelev tail paths.
+    for used_vars in [2usize, 3, 4] {
+        let mut rel = Relation::new(p.n_vars, p.gates_max);
+        let mut x = vec![Fr::from(0u64); p.n_vars + 1];
+        x[0] = Fr::one();
+        for (i, slot) in x.iter_mut().enumerate().take(used_vars + 1).skip(1) {
+            *slot = if i % 2 == 1 { Fr::one() } else { Fr::from(0u64) };
+        }
+        // Simple satisfiable Boolean gate referencing column `used_vars`.
+        let expected = x[used_vars];
+        rel.gates[0].linear.push((used_vars, Fr::one()));
+        rel.gates[0].linear.push((0, -expected));
+        assert!(rel.is_witness(&x));
+
+        let pp = SparsePublicParams::setup(p.clone(), rel.clone(), qap.clone()).unwrap();
+        let coins = Coins::sample_valid_sparse(&pp, &mut rng);
+        let seed = [0x11u8; 32];
+
+        let mut v5_bytes = Vec::new();
+        encrypt_streaming_bn254_koshelev_with_coins(
+            &mut v5_bytes,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            seed,
+            &coins,
+        )
+        .unwrap();
+
+        let expected_len = wire_byte_len_bn254_koshelev(&p, &rel).unwrap();
+        assert_eq!(expected_len, wire_byte_len_bn254_compact(&p, &rel).unwrap());
+        assert_eq!(v5_bytes.len(), expected_len);
+        assert_eq!(
+            u16::from_le_bytes([v5_bytes[4], v5_bytes[5]]),
+            WIRE_VERSION_BN254_KOSHELEV
+        );
+
+        // Decrypt with original witness AND with arbitrary valid trailing padding bits set.
+        let got = decrypt_streaming_bn254_koshelev(
+            &mut std::io::Cursor::new(&v5_bytes),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &x,
+        )
+        .unwrap();
+        assert_eq!(got, Some(msg));
+
+        let mut x_padded = x.clone();
+        if used_vars < p.n_vars {
+            x_padded[used_vars + 1] = Fr::one();
+        }
+        let got_padded = decrypt_streaming_bn254_koshelev(
+            &mut std::io::Cursor::new(&v5_bytes),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &x_padded,
+        )
+        .unwrap();
+        assert_eq!(got_padded, Some(msg));
+
+        // Cross-version rejection: v3 reader rejects v5 stream.
+        assert!(
+            decrypt_streaming_bn254_compact(
+                &mut std::io::Cursor::new(&v5_bytes),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &x,
+            )
+            .is_err()
+        );
+
+        // Truncated stream rejected cleanly.
+        assert!(
+            decrypt_streaming_bn254_koshelev(
+                &mut std::io::Cursor::new(&v5_bytes[..v5_bytes.len() - 1]),
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &x,
+            )
+            .is_err()
+        );
+    }
+}

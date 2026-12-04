@@ -90,8 +90,9 @@ CORE COMMANDS:
     arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
                              locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
-    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact] [--inverse-miller|--compact-miller] [--keep-files] [--json]
-                             Run streaming WE end-to-end. --compact omits public padding in ZCPX v3.
+    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--keep-files] [--json]
+                             Run streaming WE end-to-end. --compact omits public padding in ZCPX v3;
+                             --koshelev uses ZCPX v5 (compact columns + Koshelev 3-point G1 records).
                              --compact-miller uses fewer witness variables in the main benchmark.
                              --inverse-miller selects the original reciprocal layout.
                              padded-fr2 runs the medium relation in the full main parameters.
@@ -1089,6 +1090,7 @@ struct ProdE2eTierReport {
 #[derive(Clone, Copy, Default)]
 struct ProdE2eOptions {
     compact: bool,
+    koshelev: bool,
     keep_files: bool,
     json_out: bool,
 }
@@ -1103,6 +1105,7 @@ fn run_prod_e2e_tier(
     use std::io::{BufReader, BufWriter, Write};
     let ProdE2eOptions {
         compact,
+        koshelev,
         keep_files,
         json_out,
     } = options;
@@ -1119,7 +1122,11 @@ fn run_prod_e2e_tier(
     }
 
     let full_wire_bytes = wire_byte_len(&params);
-    let (wire_version, wire_bytes) = if compact {
+    let (wire_version, wire_bytes) = if koshelev {
+        let bytes = praxis_core::wire_byte_len_bn254_koshelev(&params, &rel)
+            .map_err(|e| format!("{tier_name}: koshelev size: {e}"))?;
+        (praxis_core::WIRE_VERSION_BN254_KOSHELEV, bytes)
+    } else if compact {
         let bytes = praxis_core::wire_byte_len_bn254_compact(&params, &rel)
             .map_err(|e| format!("{tier_name}: compact size: {e}"))?;
         (praxis_core::WIRE_VERSION_BN254_COMPACT, bytes)
@@ -1161,7 +1168,12 @@ fn run_prod_e2e_tier(
         let file = fs::File::create(&tmp_path)
             .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if compact {
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+            (
+                praxis_core::encrypt_streaming_bn254_koshelev,
+                "encrypt_streaming_bn254_koshelev",
+            )
+        } else if compact {
             (
                 praxis_core::encrypt_streaming_bn254_compact,
                 "encrypt_streaming_bn254_compact",
@@ -1208,7 +1220,12 @@ fn run_prod_e2e_tier(
         let file = fs::File::open(&tmp_path)
             .map_err(|e| format!("{tier_name}: open {} failed: {e}", tmp_path.display()))?;
         let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
-        let (decrypt, decrypt_name): (fn(_, _, _, _, _) -> _, _) = if compact {
+        let (decrypt, decrypt_name): (fn(_, _, _, _, _) -> _, _) = if koshelev {
+            (
+                praxis_core::decrypt_streaming_bn254_koshelev,
+                "decrypt_streaming_bn254_koshelev",
+            )
+        } else if compact {
             (
                 praxis_core::decrypt_streaming_bn254_compact,
                 "decrypt_streaming_bn254_compact",
@@ -1268,6 +1285,7 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         match arg.as_str() {
             "--tier" => tier = req_opt(args.next(), "--tier")?,
             "--compact" => options.compact = true,
+            "--koshelev" => options.koshelev = true,
             "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
             "--compact-miller" => {
                 set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?
