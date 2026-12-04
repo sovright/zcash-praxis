@@ -7,6 +7,7 @@
 //! other thread they are the ordinary blocking calls.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::ScopedJoinHandle;
 use std::time::Duration;
 
@@ -21,6 +22,33 @@ fn wait(mut done: impl FnMut() -> bool) {
         if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+}
+
+/// `SyncSender::send`; hands the value back when the receiver is gone.
+pub(crate) fn send<T>(tx: &SyncSender<T>, value: T) -> Result<(), T> {
+    if !on_pool_thread() {
+        return tx.send(value).map_err(|e| e.0);
+    }
+    let mut slot = Some(value);
+    let mut gone = false;
+    wait(
+        || match tx.try_send(slot.take().expect("value present until sent")) {
+            Ok(()) => true,
+            Err(TrySendError::Full(v)) => {
+                slot = Some(v);
+                false
+            }
+            Err(TrySendError::Disconnected(v)) => {
+                slot = Some(v);
+                gone = true;
+                true
+            }
+        },
+    );
+    match slot {
+        Some(v) if gone => Err(v),
+        _ => Ok(()),
     }
 }
 
@@ -52,6 +80,7 @@ pub(crate) fn join_after<T, R>(
 mod tests {
     use super::*;
     use rayon::prelude::*;
+    use std::sync::mpsc::sync_channel;
 
     /// A side thread that needs the pool, joined from the pool's only worker.
     #[test]
@@ -96,5 +125,40 @@ mod tests {
             })
         });
         assert_eq!((r, side.unwrap()), (7, 499_500));
+    }
+
+    /// A side thread that needs the pool, fed and then joined by the pool's only worker.
+    #[test]
+    fn waits_serve_the_pool_from_its_only_worker() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool_sum = |n: u64| pool.install(|| (0..n).into_par_iter().sum::<u64>());
+        let total = pool.install(|| {
+            std::thread::scope(|s| {
+                let (tx, rx) = sync_channel::<u64>(1);
+                // Needs the pool whose only worker is sending to, then joining, this thread.
+                let side = s.spawn(move || rx.into_iter().map(pool_sum).sum::<u64>());
+                for n in [10u64, 1_000, 100_000, 7] {
+                    assert!(send(&tx, n).is_ok());
+                }
+                drop(tx);
+                join(side).unwrap()
+            })
+        });
+        assert_eq!(total, 45 + 499_500 + 4_999_950_000 + 21);
+    }
+
+    #[test]
+    fn send_returns_the_value_when_the_receiver_is_gone() {
+        let (tx, rx) = sync_channel::<u32>(1);
+        drop(rx);
+        assert_eq!(send(&tx, 7), Err(7));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert_eq!(pool.install(|| send(&tx, 8)), Err(8));
     }
 }

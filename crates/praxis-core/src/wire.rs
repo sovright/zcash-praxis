@@ -14,6 +14,7 @@ use rand::Rng;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::coop;
 use crate::dec::honest_cross_scalars;
@@ -695,7 +696,15 @@ pub fn read_ciphertext_bn254<R: Read>(
 const G1_ENC_CHUNK_ELEMS: usize = 65_536; // 2 MiB serialized G1 wire chunk
 const G2_ENC_CHUNK_ELEMS: usize = 32_768; // 2 MiB serialized G2 wire chunk
 const DEC_G1_CHUNK_PTS: usize = 8_192;
+/// Points per QP/RP Pippenger MSM chunk; wider buckets need fewer additions per point.
+/// Unit tests use tiny chunks so that toy parameters still span several of them.
+const DEC_G1_MSM_CHUNK_PTS: usize = if cfg!(test) { 2 } else { 1 << 16 };
+/// Decompressed QP/RP chunks that may wait for the MSM thread. Together with the chunk being
+/// read and the one being multiplied this bounds the points held in memory to four chunks:
+/// 18 MiB of affine points at the production chunk size.
+const DEC_G1_STREAM_DEPTH: usize = 2;
 const DEC_G2_CHUNK_PTS: usize = 8_192;
+/// Columns per decrypt row-fold chunk.
 const DEC_ROW_FOLD_CHUNK_PTS: usize = 16_384;
 const PAR_FILL_THRESHOLD: usize = 2048;
 const PAR_FOLD_THRESHOLD: usize = 512;
@@ -1446,6 +1455,20 @@ fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1P
         }
     }
     Ok(acc)
+}
+
+/// Fold a `G1` row in the layout's point encoding: Koshelev triples for ZCPX v5.
+fn fold_g1_row_as<R: Read>(
+    r: &mut R,
+    x: &[Fr],
+    chunk_buf: &mut [u8],
+    koshelev: bool,
+) -> Result<G1Projective> {
+    if koshelev {
+        fold_g1_row_koshelev(r, x, chunk_buf)
+    } else {
+        fold_g1_row(r, x, chunk_buf)
+    }
 }
 
 /// Fold a `G1` row encoded as ZCPX v5 Koshelev 96-byte triples + 0..2 standard tail points.
@@ -2235,7 +2258,8 @@ impl DecryptOptions {
 ///
 /// Folds every `G1` and `G2` ciphertext block on the fly into witness projections and
 /// uses the `2*K1 + 2*Mq + Wr + 1` pairing factoring (418 pairings per sector at full
-/// 100-bit `Params.main`, keeping RAM in the tens of megabytes even for 7.88 GiB streams).
+/// 100-bit `Params.main`). The ciphertext is never held in memory: every block is read,
+/// folded and dropped in bounded chunks.
 pub fn decrypt_streaming_bn254<R: Read, H: FormOracle, K: Kdf>(
     r: &mut R,
     pp: &SparsePublicParams,
@@ -2345,38 +2369,20 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     }
     let x = witness.as_ref();
 
-    // Compute witness-side scalars up front before streaming group elements without materializing v
-    let s_ws = prof::span("dec.witness_scalars");
-    let (weights, quot_res) = std::thread::scope(|s| {
-        let q_handle =
-            s.spawn(|| prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x)));
-        let (w, q) = coop::join_after(q_handle, || {
-            prof::time("dec.witness_scalars.honest_weights", || {
-                HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x)
-            })
-        });
-        (w, q.expect("honest_quot thread panicked"))
-    });
-    let wk = weights.w_key();
-    if wk.is_zero() {
-        return Ok(None);
-    }
-    let quot = quot_res?;
-    let (_tp, tie_quot) = prof::time("dec.witness_scalars.tie_scalars", || {
-        honest_tie_scalars(p, pp.beta, &weights)
-    });
-    let cross_scalars = prof::time("dec.witness_scalars.cross_scalars", || {
-        honest_cross_scalars(p, pp.beta, &weights)
-    });
-    drop(s_ws);
-
     let x_slice = &x[..n_cols];
     let legs = leg_list(p);
     let cells = cell_list(p);
     let mut skip_scratch = [0u8; 4096];
+    let mut g1_chunk_buf =
+        vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G1_COMPRESSED_BYTES];
 
-    // 1. Stream G1 block using bounded <= 512 KiB row-fold and <= 1.1 MiB MSM chunks
+    // ZCPX v5 stores each G1 section as Koshelev triples; chunks then hold whole triples.
     let koshelev = rows.is_koshelev();
+    let g1_chunk_pts = if koshelev {
+        (DEC_G1_MSM_CHUNK_PTS / 3) * 3
+    } else {
+        DEC_G1_MSM_CHUNK_PTS
+    };
     let ones_count = x_slice.iter().filter(|v| !v.is_zero()).count();
     let use_complement =
         options.use_complement_sums && n_cols == p.n_vars + 1 && ones_count > n_cols / 2;
@@ -2394,415 +2400,440 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         x_slice
     };
 
-    let s_g1 = prof::span("dec.g1");
-    let s_ph = prof::span("dec.g1.L1_L2_fold");
-    let mut g1_chunk_buf =
-        vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G1_COMPRESSED_BYTES];
-    let mut l1_x = Vec::with_capacity(p.k1);
-    for _ in 0..p.k1 {
-        let row = if koshelev {
-            fold_g1_row_koshelev(r, fold_bits, &mut g1_chunk_buf)?
-        } else {
-            fold_g1_row(r, fold_bits, &mut g1_chunk_buf)?
-        };
-        l1_x.push(row);
-    }
-    let mut l2_x = Vec::with_capacity(p.k1);
-    for _ in 0..p.k1 {
-        let row = if koshelev {
-            fold_g1_row_koshelev(r, fold_bits, &mut g1_chunk_buf)?
-        } else {
-            fold_g1_row(r, fold_bits, &mut g1_chunk_buf)?
-        };
-        l2_x.push(row);
-    }
-    if use_complement {
-        let tot_bytes = 2 * p.k1 * BN254_G1_COMPRESSED_BYTES;
-        let mut tot_raw = vec![0u8; tot_bytes];
-        r.read_exact(&mut tot_raw).map_err(io_err)?;
-        let tot_pts = if koshelev {
-            deser_g1_koshelev_chunk(&tot_raw)?
-        } else {
-            deser_g1_chunk(&tot_raw)?
-        };
-        for k1 in 0..p.k1 {
-            l1_x[k1] = G1Projective::from(tot_pts[k1]) - l1_x[k1];
-            l2_x[k1] = G1Projective::from(tot_pts[p.k1 + k1]) - l2_x[k1];
-        }
-    } else {
-        skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
-    }
-    drop(s_ph);
+    // The quotient only feeds the QP/RP MSMs, whose results are first needed by the pairings.
+    // A side thread computes it and then consumes the QP/RP points, which this thread
+    // decompresses and hands over in bounded chunks between the L1/L2 folds and the G2 sectors.
+    type G1Msms = (Vec<G1Projective>, Vec<G1Projective>, Vec<G1Projective>);
+    let scoped = std::thread::scope(|s| -> Result<Option<_>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<G1Affine>>(DEC_G1_STREAM_DEPTH);
+        // `Ok(None)` means the stream ended before every QP/RP point arrived.
+        let g1_handle = s.spawn(move || -> Result<Option<G1Msms>> {
+            let quot = prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x))?;
+            let mut g1_scalars = Vec::with_capacity(DEC_G1_MSM_CHUNK_PTS);
 
-    let s_ph = prof::span("dec.g1.QP_msm");
-    // Stream QP[a] in bounded chunks and accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM
-    let msm_chunk_pts = if koshelev {
-        (DEC_G1_CHUNK_PTS / 3) * 3
-    } else {
-        DEC_G1_CHUNK_PTS
-    };
-    let mut hk_qp = vec![G1Projective::zero(); p.mq];
-    let mut ho_qp = vec![G1Projective::zero(); p.mq];
-    let mut g1_raw_buf = vec![0u8; p.e1.min(msm_chunk_pts) * BN254_G1_COMPRESSED_BYTES];
-    let mut g1_scalars = Vec::with_capacity(p.e1.min(msm_chunk_pts));
-    for start in (0..p.e1).step_by(msm_chunk_pts) {
-        let len = (p.e1 - start).min(msm_chunk_pts);
-        let byte_len = len * BN254_G1_COMPRESSED_BYTES;
-        r.read_exact(&mut g1_raw_buf[..byte_len]).map_err(io_err)?;
-        let pts = if koshelev {
-            deser_g1_koshelev_chunk(&g1_raw_buf[..byte_len])?
-        } else {
-            deser_g1_chunk(&g1_raw_buf[..byte_len])?
-        };
-        for j in 0..p.mq {
-            g1_scalars.clear();
-            let mut any_nz = false;
-            for a in start..start + len {
-                let ck = poly_coeff(&quot.hk, a + p.e1 * j);
-                if !ck.is_zero() {
-                    any_nz = true;
+            // QP[a]: accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM, one chunk at a time.
+            let mut hk_qp = vec![G1Projective::zero(); p.mq];
+            let mut ho_qp = vec![G1Projective::zero(); p.mq];
+            let mut start = 0usize;
+            while start < p.e1 {
+                let Ok(pts) = rx.recv() else {
+                    return Ok(None);
+                };
+                let _s_ph = prof::span("dec.g1.QP_msm");
+                let len = pts.len();
+                debug_assert!(len > 0 && start + len <= p.e1);
+                for j in 0..p.mq {
+                    g1_scalars.clear();
+                    let mut any_nz = false;
+                    for a in start..start + len {
+                        let ck = poly_coeff(&quot.hk, a + p.e1 * j);
+                        if !ck.is_zero() {
+                            any_nz = true;
+                        }
+                        g1_scalars.push(-ck);
+                    }
+                    if any_nz {
+                        hk_qp[j] += msm_g1(&pts, &g1_scalars);
+                    }
+
+                    g1_scalars.clear();
+                    let mut any_nz_ho = false;
+                    for a in start..start + len {
+                        let co = poly_coeff(&quot.ho, a + p.e1 * j);
+                        if !co.is_zero() {
+                            any_nz_ho = true;
+                        }
+                        g1_scalars.push(-co);
+                    }
+                    if any_nz_ho {
+                        ho_qp[j] += msm_g1(&pts, &g1_scalars);
+                    }
                 }
-                g1_scalars.push(-ck);
-            }
-            if any_nz {
-                hk_qp[j] += msm_g1(&pts, &g1_scalars);
+                start += len;
             }
 
-            g1_scalars.clear();
-            let mut any_nz_ho = false;
-            for a in start..start + len {
-                let co = poly_coeff(&quot.ho, a + p.e1 * j);
-                if !co.is_zero() {
-                    any_nz_ho = true;
+            // RP[s] (non-multiples of U): accumulate r_rp[j] via VariableBaseMSM, one chunk at
+            // a time.
+            let mut r_rp = vec![G1Projective::zero(); p.wr];
+            let mut a_cursor = 0usize;
+            let mut remaining_rp = (p.u - 1) * p.e1p;
+            let mut a_indices = Vec::with_capacity(remaining_rp.min(DEC_G1_MSM_CHUNK_PTS));
+            while remaining_rp > 0 {
+                let Ok(pts) = rx.recv() else {
+                    return Ok(None);
+                };
+                let _s_ph = prof::span("dec.g1.RP_msm");
+                let len = pts.len();
+                debug_assert!(len > 0 && len <= remaining_rp);
+                a_indices.clear();
+                for _ in 0..len {
+                    while a_cursor.is_multiple_of(p.u) {
+                        a_cursor += 1;
+                    }
+                    a_indices.push(a_cursor);
+                    a_cursor += 1;
                 }
-                g1_scalars.push(-co);
-            }
-            if any_nz_ho {
-                ho_qp[j] += msm_g1(&pts, &g1_scalars);
-            }
-        }
-    }
-
-    drop(s_ph);
-    let s_ph = prof::span("dec.g1.RP_msm");
-    // Stream RP[s] (non-multiples of U) in bounded chunks and accumulate r_rp[j] via VariableBaseMSM
-    let mut r_rp = vec![G1Projective::zero(); p.wr];
-    let mut a_cursor = 0usize;
-    let mut remaining_rp = (p.u - 1) * p.e1p;
-    let mut a_indices = Vec::with_capacity(remaining_rp.min(msm_chunk_pts));
-    while remaining_rp > 0 {
-        let len = remaining_rp.min(msm_chunk_pts);
-        let byte_len = len * BN254_G1_COMPRESSED_BYTES;
-        if g1_raw_buf.len() < byte_len {
-            g1_raw_buf.resize(byte_len, 0);
-        }
-        r.read_exact(&mut g1_raw_buf[..byte_len]).map_err(io_err)?;
-        let pts = if koshelev {
-            deser_g1_koshelev_chunk(&g1_raw_buf[..byte_len])?
-        } else {
-            deser_g1_chunk(&g1_raw_buf[..byte_len])?
-        };
-        a_indices.clear();
-        for _ in 0..len {
-            while a_cursor.is_multiple_of(p.u) {
-                a_cursor += 1;
-            }
-            a_indices.push(a_cursor);
-            a_cursor += 1;
-        }
-        for (j, acc) in r_rp.iter_mut().enumerate().take(p.wr) {
-            g1_scalars.clear();
-            let mut any_nz = false;
-            for &a in &a_indices {
-                let c = poly_coeff(&quot.r, a + p.u * p.e1p * j);
-                if !c.is_zero() {
-                    any_nz = true;
+                for (j, acc) in r_rp.iter_mut().enumerate().take(p.wr) {
+                    g1_scalars.clear();
+                    let mut any_nz = false;
+                    for &a in &a_indices {
+                        let c = poly_coeff(&quot.r, a + p.u * p.e1p * j);
+                        if !c.is_zero() {
+                            any_nz = true;
+                        }
+                        g1_scalars.push(-c);
+                    }
+                    if any_nz {
+                        *acc += msm_g1(&pts, &g1_scalars);
+                    }
                 }
-                g1_scalars.push(-c);
+                remaining_rp -= len;
             }
-            if any_nz {
-                *acc += msm_g1(&pts, &g1_scalars);
+            Ok(Some((hk_qp, ho_qp, r_rp)))
+        });
+        // Dropping the sender is what lets the side thread finish when this one stops early.
+        let mut tx = Some(tx);
+        let mut g1_handle = Some(g1_handle);
+
+        let streamed = catch_unwind(AssertUnwindSafe(|| -> Result<Option<_>> {
+            let s_ws = prof::span("dec.witness_scalars");
+            let weights = prof::time("dec.witness_scalars.honest_weights", || {
+                HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x)
+            });
+            if weights.w_key().is_zero() {
+                return Ok(None);
             }
-        }
-        remaining_rp -= len;
-    }
+            let (_tp, tie_quot) = prof::time("dec.witness_scalars.tie_scalars", || {
+                honest_tie_scalars(p, pp.beta, &weights)
+            });
+            let cross_scalars = prof::time("dec.witness_scalars.cross_scalars", || {
+                honest_cross_scalars(p, pp.beta, &weights)
+            });
+            drop(s_ws);
+            let wk = weights.w_key();
 
-    drop(s_ph);
-    let gy_x = prof::time("dec.g1.GY_fold", || {
-        if koshelev {
-            fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)
-        } else {
-            fold_g1_row(r, x_slice, &mut g1_chunk_buf)
-        }
-    })?;
-    drop(s_g1);
-    drop(g1_chunk_buf);
-    drop(g1_raw_buf);
-    drop(g1_scalars);
-    drop(a_indices);
-
-    // Pre-normalize G1 points once and reuse across both Plain and Alpha multi-pairings
-    let mut g1_lam_proj = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
-    for k1 in 0..p.k1 {
-        g1_lam_proj.push(l1_x[k1]);
-        g1_lam_proj.push(l2_x[k1]);
-    }
-    for j in 0..p.mq {
-        g1_lam_proj.push(hk_qp[j]);
-        g1_lam_proj.push(ho_qp[j]);
-    }
-    g1_lam_proj.extend_from_slice(&r_rp);
-    g1_lam_proj.push(gy_x);
-    let g1_lam_aff = G1Projective::normalize_batch(&g1_lam_proj);
-    let g1_psi_aff: Vec<G1Affine> = (0..p.k1).map(|k1| g1_lam_aff[2 * k1]).collect();
-    drop(g1_lam_proj);
-
-    // 2. Stream Plain then Alpha G2 sectors and evaluate (lam0, psi0), (lam1, psi1)
-    let mut g2_chunk_buf =
-        vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G2_COMPRESSED_BYTES];
-    let mut g2_checker = G2SubgroupChecker::new();
-    let mut g2_raw_buf = Vec::new();
-    let mut g2_col_pts = Vec::new();
-    let mut g2_scalars = Vec::new();
-
-    let skip_g2_sg = options.skip_g2_subgroup_check;
-    let mut eval_sector = |r: &mut R| -> Result<(PairingOutput<Bn254>, PairingOutput<Bn254>)> {
-        let _s_sector = prof::span("dec.g2");
-        let s_ph = prof::span("dec.g2.R1_R2_fold");
-        let mut r1_x = Vec::with_capacity(legs.len());
-        for _ in 0..legs.len() {
-            r1_x.push(fold_g2_row(
-                r,
-                fold_bits,
-                &mut g2_chunk_buf,
-                &mut g2_checker,
-                skip_g2_sg,
-                koshelev,
-            )?);
-        }
-        let mut r2_x = Vec::with_capacity(legs.len());
-        for _ in 0..legs.len() {
-            r2_x.push(fold_g2_row(
-                r,
-                fold_bits,
-                &mut g2_chunk_buf,
-                &mut g2_checker,
-                skip_g2_sg,
-                koshelev,
-            )?);
-        }
-        if use_complement {
-            let tot_bytes = 2 * legs.len() * BN254_G2_COMPRESSED_BYTES;
-            g2_raw_buf.resize(tot_bytes, 0);
-            r.read_exact(&mut g2_raw_buf[..tot_bytes]).map_err(io_err)?;
-            let tot_pts = deser_g2_chunk_mode(&g2_raw_buf[..tot_bytes], koshelev)?;
-            if !skip_g2_sg {
-                g2_checker.record_slice(&tot_pts);
-            }
-            for l in 0..legs.len() {
-                r1_x[l] = G2Projective::from(tot_pts[l]) - r1_x[l];
-                r2_x[l] = G2Projective::from(tot_pts[legs.len() + l]) - r2_x[l];
-            }
-        } else {
-            skip_exact(
-                r,
-                2 * legs.len() * BN254_G2_COMPRESSED_BYTES,
-                &mut skip_scratch,
-            )?;
-        }
-        drop(s_ph);
-
-        // Fold QB directly into qb_key[j] and qb_other[j], skipping zero-weight cells
-        let s_ph = prof::span("dec.g2.QB_msm");
-        let mut qb_key = vec![G2Projective::zero(); p.mq];
-        let mut qb_other = vec![G2Projective::zero(); p.mq];
-        if !cells.is_empty() {
-            debug_assert!(cells[0].is_key_cell());
-            let key_bytes = p.mq * BN254_G2_COMPRESSED_BYTES;
-            g2_raw_buf.resize(key_bytes, 0);
-            r.read_exact(&mut g2_raw_buf[..key_bytes]).map_err(io_err)?;
-            let key_pts = deser_g2_chunk_mode(&g2_raw_buf[..key_bytes], koshelev)?;
-            if !skip_g2_sg {
-                g2_checker.record_slice(&key_pts);
-            }
-            for (j, &pt) in key_pts.iter().enumerate() {
-                if wk.is_one() {
-                    qb_key[j] += &pt;
+            // 1. Stream G1 block using bounded row-fold chunks
+            let (l1_x, l2_x) = prof::time("dec.g1.L1_L2_fold", || -> Result<_> {
+                let mut l1_x = Vec::with_capacity(p.k1);
+                for _ in 0..p.k1 {
+                    l1_x.push(fold_g1_row_as(r, fold_bits, &mut g1_chunk_buf, koshelev)?);
+                }
+                let mut l2_x = Vec::with_capacity(p.k1);
+                for _ in 0..p.k1 {
+                    l2_x.push(fold_g1_row_as(r, fold_bits, &mut g1_chunk_buf, koshelev)?);
+                }
+                if use_complement {
+                    let tot_bytes = 2 * p.k1 * BN254_G1_COMPRESSED_BYTES;
+                    let mut tot_raw = vec![0u8; tot_bytes];
+                    r.read_exact(&mut tot_raw).map_err(io_err)?;
+                    let tot_pts = if koshelev {
+                        deser_g1_koshelev_chunk(&tot_raw)?
+                    } else {
+                        deser_g1_chunk(&tot_raw)?
+                    };
+                    for k1 in 0..p.k1 {
+                        l1_x[k1] = G1Projective::from(tot_pts[k1]) - l1_x[k1];
+                        l2_x[k1] = G1Projective::from(tot_pts[p.k1 + k1]) - l2_x[k1];
+                    }
                 } else {
-                    qb_key[j] += G2Projective::from(pt) * wk;
+                    skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
+                }
+                Ok((l1_x, l2_x))
+            })?;
+
+            // QP then RP: decompress each chunk here, so a malformed point is rejected before
+            // any later block is read, and hand it to the MSM thread.
+            {
+                let rp_pts = (p.u - 1) * p.e1p;
+                let mut raw =
+                    vec![0u8; p.e1.max(rp_pts).min(g1_chunk_pts) * BN254_G1_COMPRESSED_BYTES];
+                for section_pts in [p.e1, rp_pts] {
+                    let mut left = section_pts;
+                    while left > 0 {
+                        let len = left.min(g1_chunk_pts);
+                        let raw = &mut raw[..len * BN254_G1_COMPRESSED_BYTES];
+                        r.read_exact(raw).map_err(io_err)?;
+                        let pts = if koshelev {
+                            deser_g1_koshelev_chunk(raw)?
+                        } else {
+                            deser_g1_chunk(raw)?
+                        };
+                        if coop::send(tx.as_ref().expect("sender open"), pts).is_err() {
+                            // The MSM thread only stops early when the quotient failed.
+                            let stopped = coop::join(g1_handle.take().expect("joined once"))
+                                .expect("QP/RP MSM thread panicked");
+                            return Err(stopped.err().unwrap_or_else(|| {
+                                PraxisError::DecryptionError("QP/RP MSM stopped early".into())
+                            }));
+                        }
+                        left -= len;
+                    }
                 }
             }
+            drop(tx.take());
 
-            let cells_per_chunk = (DEC_G2_CHUNK_PTS / p.mq.max(1)).max(1);
-            let mut skip_bytes = 0usize;
-            g2_raw_buf.clear();
-            g2_scalars.clear();
-            let flush_qb = |raw: &mut Vec<u8>,
-                            weights_buf: &mut Vec<Fr>,
-                            col_pts: &mut Vec<G2Affine>,
-                            checker: &mut G2SubgroupChecker,
-                            qb_other: &mut [G2Projective]|
-             -> Result<()> {
-                if weights_buf.is_empty() {
-                    return Ok(());
+            let gy_x = prof::time("dec.g1.GY_fold", || {
+                fold_g1_row_as(r, x_slice, &mut g1_chunk_buf, koshelev)
+            })?;
+            drop(g1_chunk_buf);
+
+            // 2. Stream Plain then Alpha G2 sectors and evaluate (lam0, psi0), (lam1, psi1)
+            let mut g2_chunk_buf =
+                vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G2_COMPRESSED_BYTES];
+            let mut g2_checker = G2SubgroupChecker::new();
+            let mut g2_raw_buf = Vec::new();
+            let mut g2_col_pts = Vec::new();
+            let mut g2_scalars = Vec::new();
+
+            let skip_g2_sg = options.skip_g2_subgroup_check;
+            let mut stream_sector = |r: &mut R| -> Result<(Vec<G2Projective>, Vec<G2Projective>)> {
+                let _s_sector = prof::span("dec.g2");
+                let s_ph = prof::span("dec.g2.R1_R2_fold");
+                let mut r1_x = Vec::with_capacity(legs.len());
+                for _ in 0..legs.len() {
+                    r1_x.push(fold_g2_row(
+                        r,
+                        fold_bits,
+                        &mut g2_chunk_buf,
+                        &mut g2_checker,
+                        skip_g2_sg,
+                        koshelev,
+                    )?);
                 }
-                let pts = deser_g2_chunk_mode(raw, koshelev)?;
+                let mut r2_x = Vec::with_capacity(legs.len());
+                for _ in 0..legs.len() {
+                    r2_x.push(fold_g2_row(
+                        r,
+                        fold_bits,
+                        &mut g2_chunk_buf,
+                        &mut g2_checker,
+                        skip_g2_sg,
+                        koshelev,
+                    )?);
+                }
+                if use_complement {
+                    let tot_bytes = 2 * legs.len() * BN254_G2_COMPRESSED_BYTES;
+                    g2_raw_buf.resize(tot_bytes, 0);
+                    r.read_exact(&mut g2_raw_buf[..tot_bytes]).map_err(io_err)?;
+                    let tot_pts = deser_g2_chunk_mode(&g2_raw_buf[..tot_bytes], koshelev)?;
+                    if !skip_g2_sg {
+                        g2_checker.record_slice(&tot_pts);
+                    }
+                    for l in 0..legs.len() {
+                        r1_x[l] = G2Projective::from(tot_pts[l]) - r1_x[l];
+                        r2_x[l] = G2Projective::from(tot_pts[legs.len() + l]) - r2_x[l];
+                    }
+                } else {
+                    skip_exact(
+                        r,
+                        2 * legs.len() * BN254_G2_COMPRESSED_BYTES,
+                        &mut skip_scratch,
+                    )?;
+                }
+                drop(s_ph);
+
+                // Fold QB directly into qb_key[j] and qb_other[j], skipping zero-weight cells
+                let s_ph = prof::span("dec.g2.QB_msm");
+                let mut qb_key = vec![G2Projective::zero(); p.mq];
+                let mut qb_other = vec![G2Projective::zero(); p.mq];
+                if !cells.is_empty() {
+                    debug_assert!(cells[0].is_key_cell());
+                    let key_bytes = p.mq * BN254_G2_COMPRESSED_BYTES;
+                    g2_raw_buf.resize(key_bytes, 0);
+                    r.read_exact(&mut g2_raw_buf[..key_bytes]).map_err(io_err)?;
+                    let key_pts = deser_g2_chunk_mode(&g2_raw_buf[..key_bytes], koshelev)?;
+                    if !skip_g2_sg {
+                        g2_checker.record_slice(&key_pts);
+                    }
+                    for (j, &pt) in key_pts.iter().enumerate() {
+                        if wk.is_one() {
+                            qb_key[j] += &pt;
+                        } else {
+                            qb_key[j] += G2Projective::from(pt) * wk;
+                        }
+                    }
+
+                    let cells_per_chunk = (DEC_G2_CHUNK_PTS / p.mq.max(1)).max(1);
+                    let mut skip_bytes = 0usize;
+                    g2_raw_buf.clear();
+                    g2_scalars.clear();
+                    let flush_qb = |raw: &mut Vec<u8>,
+                                    weights_buf: &mut Vec<Fr>,
+                                    col_pts: &mut Vec<G2Affine>,
+                                    checker: &mut G2SubgroupChecker,
+                                    qb_other: &mut [G2Projective]|
+                     -> Result<()> {
+                        if weights_buf.is_empty() {
+                            return Ok(());
+                        }
+                        let pts = deser_g2_chunk_mode(raw, koshelev)?;
+                        if !skip_g2_sg {
+                            checker.record_slice(&pts);
+                        }
+                        for (j, slot) in qb_other.iter_mut().enumerate().take(p.mq) {
+                            col_pts.clear();
+                            for c_idx in 0..weights_buf.len() {
+                                col_pts.push(pts[c_idx * p.mq + j]);
+                            }
+                            *slot += msm_g2(col_pts, weights_buf);
+                        }
+                        raw.clear();
+                        weights_buf.clear();
+                        Ok(())
+                    };
+
+                    for &cell in &cells[1..] {
+                        let w = cell.weight(p, &weights);
+                        if w.is_zero() {
+                            skip_bytes += key_bytes;
+                        } else {
+                            if skip_bytes > 0 {
+                                skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                                skip_bytes = 0;
+                            }
+                            let old_len = g2_raw_buf.len();
+                            g2_raw_buf.resize(old_len + key_bytes, 0);
+                            r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
+                            g2_scalars.push(w);
+                            if g2_scalars.len() == cells_per_chunk {
+                                flush_qb(
+                                    &mut g2_raw_buf,
+                                    &mut g2_scalars,
+                                    &mut g2_col_pts,
+                                    &mut g2_checker,
+                                    &mut qb_other,
+                                )?;
+                            }
+                        }
+                    }
+                    flush_qb(
+                        &mut g2_raw_buf,
+                        &mut g2_scalars,
+                        &mut g2_col_pts,
+                        &mut g2_checker,
+                        &mut qb_other,
+                    )?;
+                    if skip_bytes > 0 {
+                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                    }
+                }
+
+                drop(s_ph);
+                // Fold RB directly into rb_sum[j], skipping zero-weight cells
+                let s_ph = prof::span("dec.g2.RB_msm");
+                let mut rb_sum = vec![G2Projective::zero(); p.wr];
+                {
+                    let cell_bytes = p.wr * BN254_G2_COMPRESSED_BYTES;
+                    let cells_per_chunk = (DEC_G2_CHUNK_PTS / p.wr.max(1)).max(1);
+                    let mut skip_bytes = 0usize;
+                    g2_raw_buf.clear();
+                    g2_scalars.clear();
+                    let flush_rb = |raw: &mut Vec<u8>,
+                                    weights_buf: &mut Vec<Fr>,
+                                    col_pts: &mut Vec<G2Affine>,
+                                    checker: &mut G2SubgroupChecker,
+                                    rb_sum: &mut [G2Projective]|
+                     -> Result<()> {
+                        if weights_buf.is_empty() {
+                            return Ok(());
+                        }
+                        let pts = deser_g2_chunk_mode(raw, koshelev)?;
+                        if !skip_g2_sg {
+                            checker.record_slice(&pts);
+                        }
+                        for (j, slot) in rb_sum.iter_mut().enumerate().take(p.wr) {
+                            col_pts.clear();
+                            for c_idx in 0..weights_buf.len() {
+                                col_pts.push(pts[c_idx * p.wr + j]);
+                            }
+                            *slot += msm_g2(col_pts, weights_buf);
+                        }
+                        raw.clear();
+                        weights_buf.clear();
+                        Ok(())
+                    };
+
+                    for &cell in &cells {
+                        let w = cell.weight(p, &weights);
+                        if w.is_zero() {
+                            skip_bytes += cell_bytes;
+                        } else {
+                            if skip_bytes > 0 {
+                                skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                                skip_bytes = 0;
+                            }
+                            let old_len = g2_raw_buf.len();
+                            g2_raw_buf.resize(old_len + cell_bytes, 0);
+                            r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
+                            g2_scalars.push(w);
+                            if g2_scalars.len() == cells_per_chunk {
+                                flush_rb(
+                                    &mut g2_raw_buf,
+                                    &mut g2_scalars,
+                                    &mut g2_col_pts,
+                                    &mut g2_checker,
+                                    &mut rb_sum,
+                                )?;
+                            }
+                        }
+                    }
+                    flush_rb(
+                        &mut g2_raw_buf,
+                        &mut g2_scalars,
+                        &mut g2_col_pts,
+                        &mut g2_checker,
+                        &mut rb_sum,
+                    )?;
+                    if skip_bytes > 0 {
+                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                    }
+                }
+
+                drop(s_ph);
+                // Read SC
+                let sc_bytes = legs.len() * BN254_G2_COMPRESSED_BYTES;
+                g2_raw_buf.resize(sc_bytes, 0);
+                r.read_exact(&mut g2_raw_buf[..sc_bytes]).map_err(io_err)?;
+                let sc_aff = deser_g2_chunk_mode(&g2_raw_buf[..sc_bytes], koshelev)?;
                 if !skip_g2_sg {
-                    checker.record_slice(&pts);
+                    g2_checker.record_slice(&sc_aff);
                 }
-                for (j, slot) in qb_other.iter_mut().enumerate().take(p.mq) {
-                    col_pts.clear();
-                    for c_idx in 0..weights_buf.len() {
-                        col_pts.push(pts[c_idx * p.mq + j]);
-                    }
-                    *slot += msm_g2(col_pts, weights_buf);
-                }
-                raw.clear();
-                weights_buf.clear();
-                Ok(())
-            };
 
-            for &cell in &cells[1..] {
-                let w = cell.weight(p, &weights);
-                if w.is_zero() {
-                    skip_bytes += key_bytes;
-                } else {
-                    if skip_bytes > 0 {
-                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
-                        skip_bytes = 0;
+                // Fold GB and GM directly into acc_gy_g2 via bounded chunked MSM, skipping zero scalars
+                let s_ph = prof::span("dec.g2.GB_GM_msm");
+                let mut acc_gy_g2 = G2Projective::zero();
+                {
+                    let mut skip_bytes = 0usize;
+                    g2_raw_buf.clear();
+                    g2_scalars.clear();
+                    let gb_gm_scalars = cross_scalars
+                        .iter()
+                        .flat_map(|row| row.iter().take(2 * p.n - 1))
+                        .chain(tie_quot.iter().flat_map(|row| row.iter().take(p.n - 1)));
+                    for &c in gb_gm_scalars {
+                        if c.is_zero() {
+                            skip_bytes += BN254_G2_COMPRESSED_BYTES;
+                        } else {
+                            if skip_bytes > 0 {
+                                skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                                skip_bytes = 0;
+                            }
+                            let old_len = g2_raw_buf.len();
+                            g2_raw_buf.resize(old_len + BN254_G2_COMPRESSED_BYTES, 0);
+                            r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
+                            g2_scalars.push(-c);
+                            if g2_scalars.len() == DEC_G2_CHUNK_PTS {
+                                let pts = deser_g2_chunk_mode(&g2_raw_buf, koshelev)?;
+                                if !skip_g2_sg {
+                                    g2_checker.record_slice(&pts);
+                                }
+                                acc_gy_g2 += msm_g2(&pts, &g2_scalars);
+                                g2_raw_buf.clear();
+                                g2_scalars.clear();
+                            }
+                        }
                     }
-                    let old_len = g2_raw_buf.len();
-                    g2_raw_buf.resize(old_len + key_bytes, 0);
-                    r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
-                    g2_scalars.push(w);
-                    if g2_scalars.len() == cells_per_chunk {
-                        flush_qb(
-                            &mut g2_raw_buf,
-                            &mut g2_scalars,
-                            &mut g2_col_pts,
-                            &mut g2_checker,
-                            &mut qb_other,
-                        )?;
-                    }
-                }
-            }
-            flush_qb(
-                &mut g2_raw_buf,
-                &mut g2_scalars,
-                &mut g2_col_pts,
-                &mut g2_checker,
-                &mut qb_other,
-            )?;
-            if skip_bytes > 0 {
-                skip_exact(r, skip_bytes, &mut skip_scratch)?;
-            }
-        }
-
-        drop(s_ph);
-        // Fold RB directly into rb_sum[j], skipping zero-weight cells
-        let s_ph = prof::span("dec.g2.RB_msm");
-        let mut rb_sum = vec![G2Projective::zero(); p.wr];
-        {
-            let cell_bytes = p.wr * BN254_G2_COMPRESSED_BYTES;
-            let cells_per_chunk = (DEC_G2_CHUNK_PTS / p.wr.max(1)).max(1);
-            let mut skip_bytes = 0usize;
-            g2_raw_buf.clear();
-            g2_scalars.clear();
-            let flush_rb = |raw: &mut Vec<u8>,
-                            weights_buf: &mut Vec<Fr>,
-                            col_pts: &mut Vec<G2Affine>,
-                            checker: &mut G2SubgroupChecker,
-                            rb_sum: &mut [G2Projective]|
-             -> Result<()> {
-                if weights_buf.is_empty() {
-                    return Ok(());
-                }
-                let pts = deser_g2_chunk_mode(raw, koshelev)?;
-                if !skip_g2_sg {
-                    checker.record_slice(&pts);
-                }
-                for (j, slot) in rb_sum.iter_mut().enumerate().take(p.wr) {
-                    col_pts.clear();
-                    for c_idx in 0..weights_buf.len() {
-                        col_pts.push(pts[c_idx * p.wr + j]);
-                    }
-                    *slot += msm_g2(col_pts, weights_buf);
-                }
-                raw.clear();
-                weights_buf.clear();
-                Ok(())
-            };
-
-            for &cell in &cells {
-                let w = cell.weight(p, &weights);
-                if w.is_zero() {
-                    skip_bytes += cell_bytes;
-                } else {
-                    if skip_bytes > 0 {
-                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
-                        skip_bytes = 0;
-                    }
-                    let old_len = g2_raw_buf.len();
-                    g2_raw_buf.resize(old_len + cell_bytes, 0);
-                    r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
-                    g2_scalars.push(w);
-                    if g2_scalars.len() == cells_per_chunk {
-                        flush_rb(
-                            &mut g2_raw_buf,
-                            &mut g2_scalars,
-                            &mut g2_col_pts,
-                            &mut g2_checker,
-                            &mut rb_sum,
-                        )?;
-                    }
-                }
-            }
-            flush_rb(
-                &mut g2_raw_buf,
-                &mut g2_scalars,
-                &mut g2_col_pts,
-                &mut g2_checker,
-                &mut rb_sum,
-            )?;
-            if skip_bytes > 0 {
-                skip_exact(r, skip_bytes, &mut skip_scratch)?;
-            }
-        }
-
-        drop(s_ph);
-        // Read SC
-        let sc_bytes = legs.len() * BN254_G2_COMPRESSED_BYTES;
-        g2_raw_buf.resize(sc_bytes, 0);
-        r.read_exact(&mut g2_raw_buf[..sc_bytes]).map_err(io_err)?;
-        let sc_aff = deser_g2_chunk_mode(&g2_raw_buf[..sc_bytes], koshelev)?;
-        if !skip_g2_sg {
-            g2_checker.record_slice(&sc_aff);
-        }
-
-        // Fold GB and GM directly into acc_gy_g2 via bounded chunked MSM, skipping zero scalars
-        let s_ph = prof::span("dec.g2.GB_GM_msm");
-        let mut acc_gy_g2 = G2Projective::zero();
-        {
-            let mut skip_bytes = 0usize;
-            g2_raw_buf.clear();
-            g2_scalars.clear();
-            let gb_gm_scalars = cross_scalars
-                .iter()
-                .flat_map(|row| row.iter().take(2 * p.n - 1))
-                .chain(tie_quot.iter().flat_map(|row| row.iter().take(p.n - 1)));
-            for &c in gb_gm_scalars {
-                if c.is_zero() {
-                    skip_bytes += BN254_G2_COMPRESSED_BYTES;
-                } else {
-                    if skip_bytes > 0 {
-                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
-                        skip_bytes = 0;
-                    }
-                    let old_len = g2_raw_buf.len();
-                    g2_raw_buf.resize(old_len + BN254_G2_COMPRESSED_BYTES, 0);
-                    r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
-                    g2_scalars.push(-c);
-                    if g2_scalars.len() == DEC_G2_CHUNK_PTS {
+                    if !g2_scalars.is_empty() {
                         let pts = deser_g2_chunk_mode(&g2_raw_buf, koshelev)?;
                         if !skip_g2_sg {
                             g2_checker.record_slice(&pts);
@@ -2811,91 +2842,128 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                         g2_raw_buf.clear();
                         g2_scalars.clear();
                     }
+                    if skip_bytes > 0 {
+                        skip_exact(r, skip_bytes, &mut skip_scratch)?;
+                    }
                 }
-            }
-            if !g2_scalars.is_empty() {
-                let pts = deser_g2_chunk_mode(&g2_raw_buf, koshelev)?;
+
+                drop(s_ph);
+                // Verify batched 128-bit RLC G2 subgroup check for the entire sector before multi_pairing
                 if !skip_g2_sg {
-                    g2_checker.record_slice(&pts);
+                    prof::time("dec.g2.subgroup_verify", || g2_checker.verify_and_reset())?;
                 }
-                acc_gy_g2 += msm_g2(&pts, &g2_scalars);
-                g2_raw_buf.clear();
-                g2_scalars.clear();
-            }
-            if skip_bytes > 0 {
-                skip_exact(r, skip_bytes, &mut skip_scratch)?;
-            }
-        }
 
-        drop(s_ph);
-        // Verify batched 128-bit RLC G2 subgroup check for the entire sector before multi_pairing
-        if !skip_g2_sg {
-            prof::time("dec.g2.subgroup_verify", || g2_checker.verify_and_reset())?;
-        }
+                // Assemble G2 inputs for Lambda (2*K1 + 2*Mq + Wr + 1 pairings total) and Psi (K1 pairings)
+                let s_ph = prof::span("dec.g2.assemble");
+                let mut g2_lam = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
+                let mut g2_psi = Vec::with_capacity(p.k1);
 
-        // Assemble G2 inputs for Lambda (2*K1 + 2*Mq + Wr + 1 pairings total) and Psi (K1 pairings)
-        let s_ph = prof::span("dec.g2.assemble");
-        let mut g2_lam = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
-        let mut g2_psi = Vec::with_capacity(p.k1);
-
-        // Each of the 3 * legs bases is multiplied by K1 weights: a fixed-base table per
-        // base makes that one mixed addition per window instead of a scalar multiplication.
-        // The 3 * legs * K1 multiples are held at once and, while they are being built,
-        // one window table per rayon worker.
-        let leg_weights: Vec<Vec<Fr>> = legs
-            .par_iter()
-            .map(|&leg| {
-                (0..p.k1)
-                    .map(|k1| Cell { k1, leg }.weight(p, &weights))
-                    .collect()
-            })
-            .collect();
-        let multiples: Vec<Vec<G2Affine>> = (0..3 * legs.len())
-            .into_par_iter()
-            .map(|b| {
-                let l_idx = b % legs.len();
-                let base = match b / legs.len() {
-                    0 => r1_x[l_idx],
-                    1 => r2_x[l_idx],
-                    _ => sc_aff[l_idx].into(),
-                };
-                ark_ec::ScalarMul::batch_mul(base, &leg_weights[l_idx])
-            })
-            .collect();
-        let assembled: Vec<[G2Projective; 3]> = (0..p.k1)
-            .into_par_iter()
-            .map(|k1| {
-                let mut acc = [G2Projective::zero(); 3];
-                for (b, column) in multiples.iter().enumerate() {
-                    acc[b / legs.len()] += &column[k1];
+                // Each of the 3 * legs bases is multiplied by K1 weights: a fixed-base table per
+                // base makes that one mixed addition per window instead of a scalar multiplication.
+                // The 3 * legs * K1 multiples are held at once and, while they are being built,
+                // one window table per rayon worker.
+                let leg_weights: Vec<Vec<Fr>> = legs
+                    .par_iter()
+                    .map(|&leg| {
+                        (0..p.k1)
+                            .map(|k1| Cell { k1, leg }.weight(p, &weights))
+                            .collect()
+                    })
+                    .collect();
+                let multiples: Vec<Vec<G2Affine>> = (0..3 * legs.len())
+                    .into_par_iter()
+                    .map(|b| {
+                        let l_idx = b % legs.len();
+                        let base = match b / legs.len() {
+                            0 => r1_x[l_idx],
+                            1 => r2_x[l_idx],
+                            _ => sc_aff[l_idx].into(),
+                        };
+                        ark_ec::ScalarMul::batch_mul(base, &leg_weights[l_idx])
+                    })
+                    .collect();
+                let assembled: Vec<[G2Projective; 3]> = (0..p.k1)
+                    .into_par_iter()
+                    .map(|k1| {
+                        let mut acc = [G2Projective::zero(); 3];
+                        for (b, column) in multiples.iter().enumerate() {
+                            acc[b / legs.len()] += &column[k1];
+                        }
+                        acc
+                    })
+                    .collect();
+                for [acc_r1, acc_r2, acc_sc] in assembled {
+                    g2_lam.push(acc_r1);
+                    g2_lam.push(acc_r2);
+                    g2_psi.push(acc_sc);
                 }
-                acc
-            })
-            .collect();
-        for [acc_r1, acc_r2, acc_sc] in assembled {
-            g2_lam.push(acc_r1);
-            g2_lam.push(acc_r2);
-            g2_psi.push(acc_sc);
-        }
 
-        for j in 0..p.mq {
-            g2_lam.push(qb_key[j]);
-            g2_lam.push(qb_other[j]);
-        }
-        for slot in rb_sum.iter().take(p.wr) {
-            g2_lam.push(*slot);
-        }
-        g2_lam.push(acc_gy_g2);
-        drop(s_ph);
+                for j in 0..p.mq {
+                    g2_lam.push(qb_key[j]);
+                    g2_lam.push(qb_other[j]);
+                }
+                for slot in rb_sum.iter().take(p.wr) {
+                    g2_lam.push(*slot);
+                }
+                g2_lam.push(acc_gy_g2);
+                drop(s_ph);
 
-        let _s_pair = prof::span("dec.multi_pairing");
-        let lam_val = Bn254Groups::multi_pairing_g1_affine(&g1_lam_aff, &g2_lam);
-        let psi_val = Bn254Groups::multi_pairing_g1_affine(&g1_psi_aff, &g2_psi);
-        Ok((lam_val, psi_val))
+                Ok((g2_lam, g2_psi))
+            };
+
+            let sector0 = stream_sector(r)?;
+            let sector1 = stream_sector(r)?;
+            let Some((hk_qp, ho_qp, r_rp)) = coop::join(g1_handle.take().expect("joined once"))
+                .expect("QP/RP MSM thread panicked")?
+            else {
+                return Err(PraxisError::DecryptionError(
+                    "QP/RP MSM stopped early".into(),
+                ));
+            };
+
+            // Pre-normalize G1 points once and reuse across both Plain and Alpha multi-pairings
+            let mut g1_lam_proj = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
+            for k1 in 0..p.k1 {
+                g1_lam_proj.push(l1_x[k1]);
+                g1_lam_proj.push(l2_x[k1]);
+            }
+            for j in 0..p.mq {
+                g1_lam_proj.push(hk_qp[j]);
+                g1_lam_proj.push(ho_qp[j]);
+            }
+            g1_lam_proj.extend_from_slice(&r_rp);
+            g1_lam_proj.push(gy_x);
+            let g1_lam_aff = G1Projective::normalize_batch(&g1_lam_proj);
+            let g1_psi_aff: Vec<G1Affine> = (0..p.k1).map(|k1| g1_lam_aff[2 * k1]).collect();
+            drop(g1_lam_proj);
+            let pair = |(g2_lam, g2_psi): &(Vec<G2Projective>, Vec<G2Projective>)| {
+                let _s_pair = prof::span("dec.multi_pairing");
+                (
+                    Bn254Groups::multi_pairing_g1_affine(&g1_lam_aff, g2_lam),
+                    Bn254Groups::multi_pairing_g1_affine(&g1_psi_aff, g2_psi),
+                )
+            };
+            let (lam0, psi0) = pair(&sector0);
+            let (lam1, psi1) = pair(&sector1);
+            Ok(Some((wk, (lam0, psi0, lam1, psi1))))
+        }));
+        drop(tx.take());
+        // Stopped early, or panicked: wait for the side thread here rather than at the end of
+        // the scope, which would block without serving the pool.
+        let side = g1_handle.take().map(coop::join);
+        let streamed = streamed.unwrap_or_else(|payload| resume_unwind(payload));
+        if let Some(side) = side {
+            let side = side.expect("QP/RP MSM thread panicked");
+            if streamed.is_err() {
+                // A witness (quotient) error takes precedence over a stream error.
+                side?;
+            }
+        }
+        streamed
+    })?;
+    let Some((wk, (lam0, psi0, lam1, psi1))) = scoped else {
+        return Ok(None);
     };
-
-    let (lam0, psi0) = eval_sector(r)?;
-    let (lam1, psi1) = eval_sector(r)?;
 
     let gt = read_gt_bn254(r)?;
     if Bn254Groups::gt_is_invalid(&lam0)
@@ -4761,6 +4829,10 @@ mod tests {
         .expect("streaming decrypt must recover exact message");
         assert_eq!(recovered, msg);
 
+        // QP and RP must span several chunks here.
+        assert!(params.e1 > DEC_G1_MSM_CHUNK_PTS + DEC_G1_STREAM_DEPTH * DEC_G1_MSM_CHUNK_PTS);
+        assert!((params.u - 1) * params.e1p > DEC_G1_MSM_CHUNK_PTS);
+
         // No memory preset changes the ciphertext.
         for memory in MemoryPreset::ALL {
             let mut bytes = Vec::new();
@@ -5108,6 +5180,37 @@ mod tests {
             assert!(
                 res.is_err(),
                 "truncated stream inside skipped {name} must error"
+            );
+        }
+    }
+
+    /// The stream ends after QP/RP chunks were handed to the MSM thread: the read failure is
+    /// reported and the MSM thread, which is still waiting for points, is released.
+    #[test]
+    fn decrypt_streaming_reports_a_stream_that_ends_inside_qp_or_rp() {
+        let (params, pp, witness, _msg, _seed, _coins, bytes) = setup_toy_sparse_stream();
+        let n_cols = params.n_vars + 1;
+        let rp_pts = (params.u - 1) * params.e1p;
+        // More chunks than the hand-off queue holds, in both sections.
+        assert!(params.e1 > (DEC_G1_STREAM_DEPTH + 1) * DEC_G1_MSM_CHUNK_PTS);
+        assert!(rp_pts > DEC_G1_MSM_CHUNK_PTS);
+        let qp_start = WIRE_HEADER_BYTES
+            + (2 * params.k1 * n_cols + 2 * params.k1) * BN254_G1_COMPRESSED_BYTES;
+        for (name, pts) in [
+            ("QP", (DEC_G1_STREAM_DEPTH + 1) * DEC_G1_MSM_CHUNK_PTS),
+            ("RP", params.e1 + DEC_G1_MSM_CHUNK_PTS),
+        ] {
+            let cut = qp_start + pts * BN254_G1_COMPRESSED_BYTES + 16;
+            let res = decrypt_streaming_bn254(
+                &mut &bytes[..cut],
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness,
+            );
+            assert!(
+                matches!(&res, Err(PraxisError::DecryptionError(e)) if e.starts_with("read failed")),
+                "stream ending inside {name}: {res:?}"
             );
         }
     }

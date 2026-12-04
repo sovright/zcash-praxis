@@ -2672,6 +2672,52 @@ fn t2_f01_3b_decrypt_on_every_pool_worker_no_deadlock() {
     assert!(recovered.iter().all(|m| *m == msg));
 }
 
+/// A reader that panics while decryption runs on the pool's workers: the panic must reach
+/// the caller, not leave a worker blocked on a side thread that still needs the pool.
+#[test]
+fn t2_f01_3c_reader_panic_on_pool_workers_propagates() {
+    struct PanicsAfter<'a> {
+        inner: Cursor<&'a [u8]>,
+        left: usize,
+    }
+    impl io::Read for PanicsAfter<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(self.left > 0, "reader failed after the header");
+            let n = buf.len().min(self.left);
+            let n = self.inner.read(&mut buf[..n])?;
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    let p = p_toy();
+    let (rel, w) = toy_relation(&p);
+    let pp = setup_sparse_pp(&p, rel);
+    let mut rng = StdRng::seed_from_u64(0x2F01_0005);
+    let mut wire = Vec::new();
+    encrypt_streaming_bn254(
+        &mut wire,
+        &pp,
+        &Blake3FormOracle,
+        &Blake3Kdf,
+        &[0x42; 32],
+        &mut rng,
+    )
+    .unwrap();
+
+    let tasks = 2 * rayon::current_num_threads();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (0..tasks).into_par_iter().for_each(|_| {
+            let mut reader = PanicsAfter {
+                inner: Cursor::new(&wire),
+                left: WIRE_HEADER_BYTES,
+            };
+            let _ = decrypt_streaming_bn254(&mut reader, &pp, &Blake3FormOracle, &Blake3Kdf, &w);
+        })
+    }));
+    assert!(outcome.is_err());
+}
+
 #[test]
 fn t2_f01_4_prime_and_odd_chunk_lengths_batch_enc() {
     let mut rng = StdRng::seed_from_u64(0x2F01_0004);
