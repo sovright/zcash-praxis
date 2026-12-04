@@ -645,13 +645,15 @@ where
         let stage0_bound = (stage0_f as u128).max(1);
         if stage0_bound > (1u128 << 20)
             && stage0_bound < t_bound
-            && let Some(t) = find_t_kangaroo_parallel_with_budget::<B>(
-                target,
-                base,
-                stage0_bound,
-                rayon::current_num_threads(),
-                6.0,
-            )
+            && let Some(t) = crate::prof::time("dec.dlog.kangaroo_2sigma", || {
+                find_t_kangaroo_parallel_with_budget::<B>(
+                    target,
+                    base,
+                    stage0_bound,
+                    rayon::current_num_threads(),
+                    6.0,
+                )
+            })
         {
             return Some(t);
         }
@@ -660,6 +662,7 @@ where
     if stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
         let stage1_bound = (stage1_f as u128).max(1);
         if stage1_bound < t_bound {
+            let _s = crate::prof::span("dec.dlog.kangaroo_6sigma");
             let hit = if stage1_bound <= (1u128 << 20) {
                 find_t_bsgs::<B>(target, base, stage1_bound as u64)
             } else {
@@ -677,7 +680,9 @@ where
         }
     }
 
-    find_t_auto::<B>(target, base, t_bound)
+    crate::prof::time("dec.dlog.full_range", || {
+        find_t_auto::<B>(target, base, t_bound)
+    })
 }
 
 #[cfg(test)]

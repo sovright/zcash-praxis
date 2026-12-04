@@ -27,6 +27,7 @@ use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups};
 use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::HonestWeights;
 use crate::params::{CurveId, Params, i128_to_field, i128_to_fr};
+use crate::prof;
 use crate::published::{CrossIdx, count_g1, count_g1_for_columns, count_g2, count_g2_for_columns};
 use crate::qap::{QapTauEval, poly_coeff};
 use crate::relation::Relation;
@@ -725,13 +726,17 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
             return Ok(());
         }
         if !self.koshelev {
-            Bn254Groups::batch_enc1_compressed_into(
-                &self.exps,
-                &mut self.proj,
-                &mut self.z,
-                &mut self.out,
-            )
-            .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
+            {
+                let _s = prof::span("enc.g1.fixed_base_encode");
+                Bn254Groups::batch_enc1_compressed_into(
+                    &self.exps,
+                    &mut self.proj,
+                    &mut self.z,
+                    &mut self.out,
+                )
+                .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
+            }
+            let _s = prof::span("enc.g1.write");
             self.w
                 .write_all(&self.out)
                 .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
@@ -740,8 +745,14 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         }
         let triples_len = (self.exps.len() / 3) * 3;
         if triples_len > 0 {
-            crate::koshelev::batch_enc1_koshelev_into(&self.exps[..triples_len], &mut self.out)
-                .map_err(|e| PraxisError::EncryptionError(format!("G1 Koshelev failed: {e}")))?;
+            {
+                let _s = prof::span("enc.g1.fixed_base_encode");
+                crate::koshelev::batch_enc1_koshelev_into(&self.exps[..triples_len], &mut self.out)
+                    .map_err(|e| {
+                        PraxisError::EncryptionError(format!("G1 Koshelev failed: {e}"))
+                    })?;
+            }
+            let _s = prof::span("enc.g1.write");
             self.w
                 .write_all(&self.out)
                 .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
@@ -842,18 +853,23 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
         if self.exps.is_empty() {
             return Ok(());
         }
-        if self.koshelev {
-            crate::koshelev::batch_enc2_koshelev_into(&self.exps, &mut self.out)
-                .map_err(|e| PraxisError::EncryptionError(format!("G2 Koshelev failed: {e}")))?;
-        } else {
-            Bn254Groups::batch_enc2_compressed_into(
-                &self.exps,
-                &mut self.proj,
-                &mut self.z,
-                &mut self.out,
-            )
-            .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))?;
+        {
+            let _s = prof::span("enc.g2.fixed_base_encode");
+            if self.koshelev {
+                crate::koshelev::batch_enc2_koshelev_into(&self.exps, &mut self.out).map_err(
+                    |e| PraxisError::EncryptionError(format!("G2 Koshelev failed: {e}")),
+                )?;
+            } else {
+                Bn254Groups::batch_enc2_compressed_into(
+                    &self.exps,
+                    &mut self.proj,
+                    &mut self.z,
+                    &mut self.out,
+                )
+                .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))?;
+            }
         }
+        let _s = prof::span("enc.g2.write");
         self.w
             .write_all(&self.out)
             .map_err(|e| PraxisError::EncryptionError(format!("G2 write failed: {e}")))?;
@@ -1684,6 +1700,7 @@ fn prepare_g2_row_bases<F: PrimeField, H: FormOracle<F>>(
 ) -> Result<[RowBase<F>; 5]> {
     let p = &pp.params;
     let s = &coins.s;
+    let s_prep = prof::span("enc.g2_prep.eval_lam_batch");
     let mut masks: [Vec<F>; 3] = form_oracle
         .eval_lam_batch(
             p,
@@ -1692,6 +1709,8 @@ fn prepare_g2_row_bases<F: PrimeField, H: FormOracle<F>>(
         )
         .try_into()
         .map_err(|_| PraxisError::EncryptionError("expected three form evaluations".into()))?;
+    drop(s_prep);
+    let _s_prep = prof::span("enc.g2_prep.masks");
     for mask in &mut masks {
         if mask.len() < coins.y.len() {
             return Err(PraxisError::EncryptionError(
@@ -1799,9 +1818,12 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let wire_cols = rows.columns(p);
 
     // 1. Sparse QAP evaluation at tau in O(D + nnz(S))
-    let mut qap_ev = pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)?;
+    let mut qap_ev = prof::time("enc.qap_eval_at_tau", || {
+        pp.qap.eval_at_tau(p, &pp.relation, coins.s.tau)
+    })?;
 
     // 2. Compute kappa, gT, header, and write framing header first
+    let s_hdr = prof::span("enc.header_kappa_gt");
     let key_cell = Cell {
         k1: 0,
         leg: Leg {
@@ -1816,8 +1838,11 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let header = Header { seed, cm };
 
     rows.write_header(w, p, &header)?;
+    drop(s_hdr);
 
     // 3. Stream G1 in exact `g1Order`: L1, L2, totL1, totL2, QP, RP, GY
+    let s_g1 = prof::span("enc.g1");
+    let s_ph = prof::span("enc.g1.L1");
     let koshelev = rows.is_koshelev();
     let mut g1_writer = G1BatchWriter::with_koshelev(w, koshelev);
     let y_slice = &coins.y[..n_cols];
@@ -1831,7 +1856,9 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
             g1_writer.flush_section()?;
         }
     }
+    drop(s_ph);
 
+    let s_ph = prof::span("enc.g1.L2");
     let l2_base = l2_row_base(coins, &qap_ev.a_tau, wire_cols, sum_y);
     let mut tot_l2_exps = Vec::with_capacity(p.k1);
     for k1 in 0..p.k1 {
@@ -1849,7 +1876,9 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     if koshelev {
         g1_writer.flush_section()?;
     }
+    drop(s_ph);
 
+    let s_ph = prof::span("enc.g1.QP");
     let mut tau_pow = Fr::one();
     for _ in 0..p.e1 {
         g1_writer.push(coins.s.zeta * tau_pow)?;
@@ -1858,7 +1887,9 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     if koshelev {
         g1_writer.flush_section()?;
     }
+    drop(s_ph);
 
+    let s_ph = prof::span("enc.g1.RP");
     tau_pow = Fr::one();
     for s in 0..(p.u * p.e1p) {
         if s % p.u != 0 {
@@ -1869,10 +1900,14 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     if koshelev {
         g1_writer.flush_section()?;
     }
+    drop(s_ph);
 
+    let s_ph = prof::span("enc.g1.GY");
     g1_writer.push_scaled(coins.s.zeta4, &y_slice[..wire_cols])?;
     g1_writer.flush_section()?;
     drop(g1_writer);
+    drop(s_ph);
+    drop(s_g1);
 
     // 4. Precompute shared G2 scalar ingredients and stream Plain then Alpha sector
     let u = coins.s.u;
@@ -1892,9 +1927,11 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let tau_e1 = coins.s.tau.pow([p.e1 as u64]);
     let tau_u_e1p = coins.s.tau.pow([(p.u * p.e1p) as u64]);
 
+    let s_g2 = prof::span("enc.g2");
     let mut g2_writer = G2BatchWriter::with_koshelev(w, koshelev);
     for sector_scale in [Fr::one(), coins.s.alpha] {
         // R1 rows
+        let s_ph = prof::span("enc.g2.R1");
         let mut tot_r1 = Vec::with_capacity(legs.len());
         let mut tot_r2 = Vec::with_capacity(legs.len());
         for &leg in &legs {
@@ -1938,7 +1975,9 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
                 }
             }
         }
+        drop(s_ph);
         // R2 rows
+        let s_ph = prof::span("enc.g2.R2");
         for &leg in &legs {
             let lscale = leg_scale_raw(p, coins, leg);
             let s_r2 = sector_scale * lscale * om22_inv;
@@ -1947,8 +1986,10 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         }
         g2_writer.extend_from_slice(&tot_r1)?;
         g2_writer.extend_from_slice(&tot_r2)?;
+        drop(s_ph);
 
         // QB
+        let s_ph = prof::span("enc.g2.QB");
         for &cell in &cells {
             let g_cl = gamma_cell_raw(p, pp.beta, coins, cell);
             let base = sector_scale * g_cl * qap_ev.z_cell(cell.is_key_cell()) * zeta_inv;
@@ -1958,8 +1999,10 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
                 t_pow *= tau_e1;
             }
         }
+        drop(s_ph);
 
         // RB
+        let s_ph = prof::span("enc.g2.RB");
         for &cell in &cells {
             let g_cl = gamma_cell_raw(p, pp.beta, coins, cell);
             let base = sector_scale * g_cl * qap_ev.z0_tau * zeta_p_inv;
@@ -1969,6 +2012,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
                 t_pow *= tau_u_e1p;
             }
         }
+        drop(s_ph);
 
         // SC
         for &leg in &legs {
@@ -1976,6 +2020,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         }
 
         // GB
+        let s_ph = prof::span("enc.g2.GB_GM");
         for cross in CrossIdx::ALL {
             let base = sector_scale * coins.s.pi * cross_val(coins, cross) * zeta4_inv;
             let mut u_pow = Fr::one();
@@ -1994,9 +2039,11 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
                 u_pow *= u;
             }
         }
+        drop(s_ph);
     }
     g2_writer.flush()?;
     drop(g2_writer);
+    drop(s_g2);
 
     // 5. Write gT
     gt.0.serialize_compressed(w)
@@ -2181,7 +2228,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
 ) -> Result<Option<Msg>> {
     let p = &pp.params;
     p.validate_bounds()?;
-    if !pp.relation.is_witness(x) {
+    if !prof::time("dec.is_witness", || pp.relation.is_witness(x)) {
         return Err(PraxisError::InvalidWitness(
             "x is not a valid witness for relation".into(),
         ));
@@ -2198,9 +2245,13 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     let x = witness.as_ref();
 
     // Compute witness-side scalars up front before streaming group elements without materializing v
+    let s_ws = prof::span("dec.witness_scalars");
     let (weights, quot_res) = std::thread::scope(|s| {
-        let q_handle = s.spawn(|| pp.qap.honest_quot(p, &pp.relation, x));
-        let w = HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x);
+        let q_handle =
+            s.spawn(|| prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x)));
+        let w = prof::time("dec.witness_scalars.honest_weights", || {
+            HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x)
+        });
         let q = q_handle.join().expect("honest_quot thread panicked");
         (w, q)
     });
@@ -2209,8 +2260,13 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         return Ok(None);
     }
     let quot = quot_res?;
-    let (_tp, tie_quot) = honest_tie_scalars(p, pp.beta, &weights);
-    let cross_scalars = honest_cross_scalars(p, pp.beta, &weights);
+    let (_tp, tie_quot) = prof::time("dec.witness_scalars.tie_scalars", || {
+        honest_tie_scalars(p, pp.beta, &weights)
+    });
+    let cross_scalars = prof::time("dec.witness_scalars.cross_scalars", || {
+        honest_cross_scalars(p, pp.beta, &weights)
+    });
+    drop(s_ws);
 
     let x_slice = &x[..n_cols];
     let legs = leg_list(p);
@@ -2236,6 +2292,8 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         x_slice
     };
 
+    let s_g1 = prof::span("dec.g1");
+    let s_ph = prof::span("dec.g1.L1_L2_fold");
     let mut g1_chunk_buf =
         vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G1_COMPRESSED_BYTES];
     let mut l1_x = Vec::with_capacity(p.k1);
@@ -2272,7 +2330,9 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     } else {
         skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
     }
+    drop(s_ph);
 
+    let s_ph = prof::span("dec.g1.QP_msm");
     // Stream QP[a] in bounded chunks and accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM
     let msm_chunk_pts = if koshelev {
         (DEC_G1_CHUNK_PTS / 3) * 3
@@ -2321,6 +2381,8 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         }
     }
 
+    drop(s_ph);
+    let s_ph = prof::span("dec.g1.RP_msm");
     // Stream RP[s] (non-multiples of U) in bounded chunks and accumulate r_rp[j] via VariableBaseMSM
     let mut r_rp = vec![G1Projective::zero(); p.wr];
     let mut a_cursor = 0usize;
@@ -2363,11 +2425,15 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         remaining_rp -= len;
     }
 
-    let gy_x = if koshelev {
-        fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)?
-    } else {
-        fold_g1_row(r, x_slice, &mut g1_chunk_buf)?
-    };
+    drop(s_ph);
+    let gy_x = prof::time("dec.g1.GY_fold", || {
+        if koshelev {
+            fold_g1_row_koshelev(r, x_slice, &mut g1_chunk_buf)
+        } else {
+            fold_g1_row(r, x_slice, &mut g1_chunk_buf)
+        }
+    })?;
+    drop(s_g1);
     drop(g1_chunk_buf);
     drop(g1_raw_buf);
     drop(g1_scalars);
@@ -2399,6 +2465,8 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
 
     let skip_g2_sg = options.skip_g2_subgroup_check;
     let mut eval_sector = |r: &mut R| -> Result<(PairingOutput<Bn254>, PairingOutput<Bn254>)> {
+        let _s_sector = prof::span("dec.g2");
+        let s_ph = prof::span("dec.g2.R1_R2_fold");
         let mut r1_x = Vec::with_capacity(legs.len());
         for _ in 0..legs.len() {
             r1_x.push(fold_g2_row(
@@ -2440,8 +2508,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 &mut skip_scratch,
             )?;
         }
+        drop(s_ph);
 
         // Fold QB directly into qb_key[j] and qb_other[j], skipping zero-weight cells
+        let s_ph = prof::span("dec.g2.QB_msm");
         let mut qb_key = vec![G2Projective::zero(); p.mq];
         let mut qb_other = vec![G2Projective::zero(); p.mq];
         if !cells.is_empty() {
@@ -2526,7 +2596,9 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             }
         }
 
+        drop(s_ph);
         // Fold RB directly into rb_sum[j], skipping zero-weight cells
+        let s_ph = prof::span("dec.g2.RB_msm");
         let mut rb_sum = vec![G2Projective::zero(); p.wr];
         {
             let cell_bytes = p.wr * BN254_G2_COMPRESSED_BYTES;
@@ -2595,6 +2667,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             }
         }
 
+        drop(s_ph);
         // Read SC
         let sc_bytes = legs.len() * BN254_G2_COMPRESSED_BYTES;
         g2_raw_buf.resize(sc_bytes, 0);
@@ -2605,6 +2678,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         }
 
         // Fold GB and GM directly into acc_gy_g2 via bounded chunked MSM, skipping zero scalars
+        let s_ph = prof::span("dec.g2.GB_GM_msm");
         let mut acc_gy_g2 = G2Projective::zero();
         {
             let mut skip_bytes = 0usize;
@@ -2651,12 +2725,14 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             }
         }
 
+        drop(s_ph);
         // Verify batched 128-bit RLC G2 subgroup check for the entire sector before multi_pairing
         if !skip_g2_sg {
-            g2_checker.verify_and_reset()?;
+            prof::time("dec.g2.subgroup_verify", || g2_checker.verify_and_reset())?;
         }
 
         // Assemble G2 inputs for Lambda (2*K1 + 2*Mq + Wr + 1 pairings total) and Psi (K1 pairings)
+        let s_ph = prof::span("dec.g2.assemble");
         let mut g2_lam = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
         let mut g2_psi = Vec::with_capacity(p.k1);
 
@@ -2691,7 +2767,9 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             g2_lam.push(*slot);
         }
         g2_lam.push(acc_gy_g2);
+        drop(s_ph);
 
+        let _s_pair = prof::span("dec.multi_pairing");
         let lam_val = Bn254Groups::multi_pairing_g1_affine(&g1_lam_aff, &g2_lam);
         let psi_val = Bn254Groups::multi_pairing_g1_affine(&g1_psi_aff, &g2_psi);
         Ok((lam_val, psi_val))
@@ -2717,8 +2795,9 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         &Bn254Groups::gt_sub(&lam1, &Bn254Groups::gt_scalar_mul(&gt, wk)),
         &Bn254Groups::gt_scalar_mul(&psi1, i128_to_fr(cx)),
     );
-    let Some(t) = find_t_auto_windowed::<Bn254Groups>(&h_prime, &psi1, p.n_vars, p.g, p.t_bound)
-    else {
+    let Some(t) = prof::time("dec.dlog", || {
+        find_t_auto_windowed::<Bn254Groups>(&h_prime, &psi1, p.n_vars, p.g, p.t_bound)
+    }) else {
         return Ok(None);
     };
     let key_gt = Bn254Groups::gt_scalar_mul(

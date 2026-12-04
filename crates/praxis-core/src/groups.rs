@@ -790,7 +790,7 @@ impl BilinearGroups for Bn254Groups {
         max_abs: u128,
         step_factor: f64,
     ) -> Option<Option<i128>> {
-        let ctx = crate::gpu::GpuContext::global()?;
+        let ctx = crate::prof::time("dec.dlog.gpu_init", crate::gpu::GpuContext::global)?;
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
         // Prefer XTR trace-recurrence BSGS (6 Fq muls/candidate) for all practical
         // sub-Gaussian windows (up to ~4.6e18); fall back to Pollard's Kangaroo for

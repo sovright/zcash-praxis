@@ -663,6 +663,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         let gates_max = params.gates_max;
         let n_gate_pts = gates_max * u;
 
+        let _s_ph = crate::prof::span("dec.quot.s1_evals");
         // Step 1: Populate S_0 evaluations (Ax, Bx) and S_1 evaluations (R, P_{1,A}, P_{1,B}).
         let mut ax_s0 = Vec::with_capacity(n_cols + 1);
         let mut bx_s0 = Vec::with_capacity(n_cols + 1);
@@ -711,6 +712,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
                 },
             );
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s2_gate_interp");
         // Step 2: Build G-leaf CosetSubproductTree on {delta_t^U} and interpolate R, P_{1,A}, P_{1,B}.
         let delta_u: Vec<F> = self
             .points
@@ -782,6 +785,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         drop(delta_u);
         drop(coset_tree);
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s3_s0_interp");
         // Step 3: Build (N+2)-leaf S0SubproductTree and interpolate P_{0,A}, P_{0,B}.
         let s0_tree = SubproductTree::new(&self.all_pts[..=rho_idx], false);
         let u_a: Vec<F> = ax_s0
@@ -803,6 +808,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         drop(u_b);
         drop(s0_tree);
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s4_reconstruct");
         // Step 4: Reconstruct Ax = Z0 * P_{1,A} + P_delta(X^U) * P_{0,A} and Bx = Z0 * P_{1,B} + P_delta(X^U) * P_{0,B}.
         let (mut ax_coeffs, mut bx_coeffs) =
             if let Some(domain_d) = GeneralEvaluationDomain::<F>::new(d_deg) {
@@ -851,6 +858,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         let ax = DensePolynomial::from_coefficients_vec(ax_coeffs);
         let bx = DensePolynomial::from_coefficients_vec(bx_coeffs);
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s5_quotient");
         // Step 5: Compute ho = (Ax * Bx - Z0 * R) / Z via two disjoint cosets of size M >= D
         // (degree 2M >= 2D > 2D - 2), cutting peak FFT RAM in half vs a single 2M-size domain.
         let ho = if let Some(domain_m) = GeneralEvaluationDomain::<F>::new(d_deg) {
@@ -988,6 +997,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             ho
         };
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s6_hk");
         // Step 6: Compute hk(X) = (ho(X) - Z(rho)^{-1}) / (X - rho) in a single O(D) pass.
         let (hk, ho_at_rho) = poly_div_linear(&ho, self.points.rho);
         if ho_at_rho != self.bary_weights[rho_idx] {
