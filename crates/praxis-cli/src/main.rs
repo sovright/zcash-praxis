@@ -90,8 +90,11 @@ CORE COMMANDS:
     arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
                              locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
-    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact] [--inverse-miller|--compact-miller] [--keep-files] [--json]
-                             Run streaming WE end-to-end. --compact omits public padding in ZCPX v3.
+    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--in-memory] [--skip-g2-subgroup] [--keep-files] [--json]
+                             Run streaming WE end-to-end. --compact omits public padding in ZCPX v3;
+                             --koshelev uses ZCPX v5 (compact columns + Koshelev 3-point G1 records).
+                             --in-memory keeps the ciphertext in RAM (zero disk I/O); --skip-g2-subgroup
+                             enables honest-ciphertext fast decrypt (skips G2 subgroup check + uses complement sums).
                              --compact-miller uses fewer witness variables in the main benchmark.
                              --inverse-miller selects the original reciprocal layout.
                              padded-fr2 runs the medium relation in the full main parameters.
@@ -1089,6 +1092,9 @@ struct ProdE2eTierReport {
 #[derive(Clone, Copy, Default)]
 struct ProdE2eOptions {
     compact: bool,
+    koshelev: bool,
+    in_memory: bool,
+    skip_g2_subgroup: bool,
     keep_files: bool,
     json_out: bool,
 }
@@ -1100,12 +1106,20 @@ fn run_prod_e2e_tier(
     wit: Vec<Fr>,
     options: ProdE2eOptions,
 ) -> Result<ProdE2eTierReport, String> {
-    use std::io::{BufReader, BufWriter, Write};
+    use std::io::{BufReader, BufWriter, Cursor, Write};
     let ProdE2eOptions {
         compact,
+        koshelev,
+        in_memory,
+        skip_g2_subgroup,
         keep_files,
         json_out,
     } = options;
+    let dec_opts = if skip_g2_subgroup {
+        praxis_core::DecryptOptions::fast_honest()
+    } else {
+        praxis_core::DecryptOptions::default()
+    };
 
     params
         .validate_bn254()
@@ -1119,7 +1133,11 @@ fn run_prod_e2e_tier(
     }
 
     let full_wire_bytes = wire_byte_len(&params);
-    let (wire_version, wire_bytes) = if compact {
+    let (wire_version, wire_bytes) = if koshelev {
+        let bytes = praxis_core::wire_byte_len_bn254_koshelev(&params, &rel)
+            .map_err(|e| format!("{tier_name}: koshelev size: {e}"))?;
+        (praxis_core::WIRE_VERSION_BN254_KOSHELEV, bytes)
+    } else if compact {
         let bytes = praxis_core::wire_byte_len_bn254_compact(&params, &rel)
             .map_err(|e| format!("{tier_name}: compact size: {e}"))?;
         (praxis_core::WIRE_VERSION_BN254_COMPACT, bytes)
@@ -1156,12 +1174,46 @@ fn run_prod_e2e_tier(
     let mut secret_msg: Msg = [0u8; 32];
     rng.fill_bytes(&mut secret_msg);
 
+    let mut mem_buf: Vec<u8> = if in_memory {
+        Vec::with_capacity(wire_bytes)
+    } else {
+        Vec::new()
+    };
+
     let t_enc = Instant::now();
-    {
+    if in_memory {
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+            (
+                praxis_core::encrypt_streaming_bn254_koshelev,
+                "encrypt_streaming_bn254_koshelev",
+            )
+        } else if compact {
+            (
+                praxis_core::encrypt_streaming_bn254_compact,
+                "encrypt_streaming_bn254_compact",
+            )
+        } else {
+            (encrypt_streaming_bn254, "encrypt_streaming_bn254")
+        };
+        encrypt(
+            &mut mem_buf,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &secret_msg,
+            &mut rng,
+        )
+        .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
+    } else {
         let file = fs::File::create(&tmp_path)
             .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if compact {
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+            (
+                praxis_core::encrypt_streaming_bn254_koshelev,
+                "encrypt_streaming_bn254_koshelev",
+            )
+        } else if compact {
             (
                 praxis_core::encrypt_streaming_bn254_compact,
                 "encrypt_streaming_bn254_compact",
@@ -1184,45 +1236,97 @@ fn run_prod_e2e_tier(
     }
     let encrypt_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
     let encrypt_mib_s = wire_mib / (encrypt_ms / 1000.0);
-    let actual_len = fs::metadata(&tmp_path)
-        .map_err(|e| format!("{tier_name}: stat failed: {e}"))?
-        .len() as usize;
+    let actual_len = if in_memory {
+        mem_buf.len()
+    } else {
+        fs::metadata(&tmp_path)
+            .map_err(|e| format!("{tier_name}: stat failed: {e}"))?
+            .len() as usize
+    };
     if actual_len != wire_bytes {
-        let _ = fs::remove_file(&tmp_path);
+        if !in_memory {
+            let _ = fs::remove_file(&tmp_path);
+        }
         return Err(format!(
             "{tier_name}: wire size mismatch {actual_len} != {wire_bytes}"
         ));
     }
     if !json_out {
+        let dest = if in_memory {
+            "<in-memory RAM>".to_string()
+        } else {
+            tmp_path.display().to_string()
+        };
         println!(
-            "  Streaming encrypt: {:.2}s ({:.2} MiB/s) -> {}",
+            "  Streaming encrypt: {:.2}s ({:.2} MiB/s) -> {dest}",
             encrypt_ms / 1000.0,
             encrypt_mib_s,
-            tmp_path.display()
         );
         let _ = std::io::stdout().flush();
     }
 
     let t_dec = Instant::now();
-    let recovered = {
+    let recovered = if in_memory {
+        let mut reader = Cursor::new(&mem_buf);
+        let (decrypt, decrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+            (
+                praxis_core::decrypt_streaming_bn254_koshelev_with_options,
+                "decrypt_streaming_bn254_koshelev_with_options",
+            )
+        } else if compact {
+            (
+                praxis_core::decrypt_streaming_bn254_compact_with_options,
+                "decrypt_streaming_bn254_compact_with_options",
+            )
+        } else {
+            (
+                praxis_core::decrypt_streaming_bn254_with_options,
+                "decrypt_streaming_bn254_with_options",
+            )
+        };
+        decrypt(
+            &mut reader,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &full_wit,
+            dec_opts,
+        )
+        .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?
+    } else {
         let file = fs::File::open(&tmp_path)
             .map_err(|e| format!("{tier_name}: open {} failed: {e}", tmp_path.display()))?;
         let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
-        let (decrypt, decrypt_name): (fn(_, _, _, _, _) -> _, _) = if compact {
+        let (decrypt, decrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
             (
-                praxis_core::decrypt_streaming_bn254_compact,
-                "decrypt_streaming_bn254_compact",
+                praxis_core::decrypt_streaming_bn254_koshelev_with_options,
+                "decrypt_streaming_bn254_koshelev_with_options",
+            )
+        } else if compact {
+            (
+                praxis_core::decrypt_streaming_bn254_compact_with_options,
+                "decrypt_streaming_bn254_compact_with_options",
             )
         } else {
-            (decrypt_streaming_bn254, "decrypt_streaming_bn254")
+            (
+                praxis_core::decrypt_streaming_bn254_with_options,
+                "decrypt_streaming_bn254_with_options",
+            )
         };
-        decrypt(&mut reader, &pp, &Blake3FormOracle, &Blake3Kdf, &full_wit)
-            .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?
+        decrypt(
+            &mut reader,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &full_wit,
+            dec_opts,
+        )
+        .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?
     };
     let decrypt_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let decrypt_mib_s = wire_mib / (decrypt_ms / 1000.0);
 
-    if !keep_files {
+    if !in_memory && !keep_files {
         let _ = fs::remove_file(&tmp_path);
     }
 
@@ -1268,6 +1372,9 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         match arg.as_str() {
             "--tier" => tier = req_opt(args.next(), "--tier")?,
             "--compact" => options.compact = true,
+            "--koshelev" => options.koshelev = true,
+            "--in-memory" => options.in_memory = true,
+            "--skip-g2-subgroup" => options.skip_g2_subgroup = true,
             "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
             "--compact-miller" => {
                 set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?

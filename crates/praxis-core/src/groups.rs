@@ -83,6 +83,18 @@ pub trait BilinearGroups: Sized {
         let _ = (target, base, max_abs, step_factor);
         None
     }
+
+    /// Optional hardware-accelerated multi-stage windowed discrete-log hook that
+    /// builds the baby-step table once and reuses it across progressive bounds.
+    #[doc(hidden)]
+    fn try_gpu_windowed_dlog(
+        target: &Self::GT,
+        base: &Self::GT,
+        bounds: &[u128],
+    ) -> Option<Option<i128>> {
+        let _ = (target, base, bounds);
+        None
+    }
 }
 
 #[inline(always)]
@@ -780,6 +792,12 @@ impl BilinearGroups for Bn254Groups {
     ) -> Option<Option<i128>> {
         let ctx = crate::gpu::GpuContext::global()?;
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+        // Prefer XTR trace-recurrence BSGS (6 Fq muls/candidate) for all practical
+        // sub-Gaussian windows (up to ~4.6e18); fall back to Pollard's Kangaroo for
+        // ultra-wide worst-case theoretical bounds.
+        if max_abs <= (1u128 << 62) {
+            return Some(crate::gpu::find_t_xtr_bsgs(&backend, target, base, max_abs));
+        }
         Some(crate::gpu::find_t_kangaroo_parallel(
             &backend,
             target,
@@ -787,6 +805,40 @@ impl BilinearGroups for Bn254Groups {
             max_abs,
             step_factor,
         ))
+    }
+
+    #[cfg(feature = "gpu")]
+    fn try_gpu_windowed_dlog(
+        target: &Self::GT,
+        base: &Self::GT,
+        bounds: &[u128],
+    ) -> Option<Option<i128>> {
+        let ctx = crate::gpu::GpuContext::global()?;
+        let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+        let xtr_bounds: Vec<u128> = bounds
+            .iter()
+            .copied()
+            .filter(|&b| b > (1u128 << 20) && b <= (1u128 << 62))
+            .collect();
+        if let Some(&widest_xtr) = xtr_bounds.last() {
+            // Build the XTR baby-step table ONCE and reuse it across Stage 0, Stage 1, and Stage 2.
+            if let Some(precomp) = crate::gpu::XtrBabyPrecomp::build(&backend, base, widest_xtr) {
+                for &b in &xtr_bounds {
+                    if let Some(t) = precomp.search(&backend, target, b) {
+                        return Some(Some(t));
+                    }
+                }
+            }
+        }
+        // If all XTR windows missed and the final bound exceeds 2^62, fall back to Kangaroo.
+        if let Some(&last_b) = bounds.last()
+            && last_b > (1u128 << 62)
+        {
+            return Some(crate::gpu::find_t_kangaroo_parallel(
+                &backend, target, base, last_b, 16.0,
+            ));
+        }
+        Some(None)
     }
 }
 
