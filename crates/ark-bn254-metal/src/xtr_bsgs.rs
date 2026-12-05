@@ -748,7 +748,7 @@ impl XtrBabyPrecomp {
 
     /// Run outward-from-center giant steps against this precomputed baby-step table.
     pub fn search(
-        self,
+        &self,
         backend: &GpuBackend,
         target: &PairingOutput<Bn254>,
         max_abs: u128,
@@ -766,8 +766,10 @@ impl XtrBabyPrecomp {
 
         #[cfg(target_os = "macos")]
         if let (GpuBackend::Device(ctx), Some((bitmap_buf, bitmap_mask))) =
-            (backend, self.gpu_bitmap)
+            (backend, self.gpu_bitmap.as_ref())
         {
+            let bitmap_buf = bitmap_buf.clone();
+            let bitmap_mask = *bitmap_mask;
             let stride = (2u128 * (m_baby as u128)) + 1;
             let max_k = max_abs.div_ceil(stride) + 1;
             let g_step = unitary_inv(&fq12_pow_u128(*base_fq, stride));

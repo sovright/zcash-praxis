@@ -274,21 +274,19 @@ pub fn batch_enc1_compressed_into(
             let split = exps.len() / 2;
             let (gpu_exps, cpu_exps) = exps.split_at(split);
             let (gpu_out, cpu_out) = out.split_at_mut(split * 32);
-            let (gpu_res, cpu_res) = rayon::join(
-                || {
-                    gpu_enc1_compressed_into_slice(
-                        &ctx.metal,
-                        gpu_exps,
-                        proj_scratch,
-                        z_scratch,
-                        gpu_out,
-                    )
-                },
-                || batch_enc1_compressed_batched_cpu(cpu_exps, cpu_out),
-            );
-            if let Some(g_ok) = gpu_res {
-                g_ok?;
-                return cpu_res;
+            let gpu_scalars: Vec<GpuU256> = gpu_exps
+                .par_iter()
+                .copied()
+                .map(GpuU256::from_fr_canonical)
+                .collect();
+            if let Some(job) = ctx.metal.submit_enc1_compressed_async(&gpu_scalars) {
+                // All CPU cores run batched-affine encoding while Metal GPU executes asynchronously.
+                let cpu_res = batch_enc1_compressed_batched_cpu(cpu_exps, cpu_out);
+                if job.wait_into(gpu_out) {
+                    return cpu_res;
+                }
+                cpu_res?;
+                return batch_enc1_compressed_batched_cpu(gpu_exps, gpu_out);
             }
         } else if let Some(res) =
             gpu_enc1_compressed_into_slice(&ctx.metal, exps, proj_scratch, z_scratch, out)
@@ -328,21 +326,19 @@ pub fn batch_enc2_compressed_into(
             let split = (exps.len() * 13) / 20;
             let (gpu_exps, cpu_exps) = exps.split_at(split);
             let (gpu_out, cpu_out) = out.split_at_mut(split * 64);
-            let (gpu_res, cpu_res) = rayon::join(
-                || {
-                    gpu_enc2_compressed_into_slice(
-                        &ctx.metal,
-                        gpu_exps,
-                        proj_scratch,
-                        z_scratch,
-                        gpu_out,
-                    )
-                },
-                || batch_enc2_compressed_batched_cpu(cpu_exps, cpu_out),
-            );
-            if let Some(g_ok) = gpu_res {
-                g_ok?;
-                return cpu_res;
+            let gpu_scalars: Vec<GpuU256> = gpu_exps
+                .par_iter()
+                .copied()
+                .map(GpuU256::from_fr_canonical)
+                .collect();
+            if let Some(job) = ctx.metal.submit_enc2_compressed_async(&gpu_scalars) {
+                // All CPU cores run batched-affine encoding while Metal GPU executes asynchronously.
+                let cpu_res = batch_enc2_compressed_batched_cpu(cpu_exps, cpu_out);
+                if job.wait_into(gpu_out) {
+                    return cpu_res;
+                }
+                cpu_res?;
+                return batch_enc2_compressed_batched_cpu(gpu_exps, gpu_out);
             }
         } else if let Some(res) =
             gpu_enc2_compressed_into_slice(&ctx.metal, exps, proj_scratch, z_scratch, out)
@@ -540,6 +536,32 @@ pub fn batch_decompress_g2(
     batch_decompress_g2_cpu(in_bytes)
 }
 
+/// True batched-affine 16-bit signed Booth `G1` fixed-base encoding directly on the Metal GPU
+/// (16 windows of affine additions sharing `fq_batch_inv_32` per window, zero Z-normalization).
+/// Falls back to CPU batched-affine when Metal is unavailable.
+pub fn batch_enc1_affine_batched_gpu(backend: &GpuBackend, exps: &[Fr]) -> Vec<G1Affine> {
+    if exps.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    if let GpuBackend::Device(ctx) = backend {
+        let scalars: Vec<GpuU256> = exps
+            .par_iter()
+            .copied()
+            .map(GpuU256::from_fr_canonical)
+            .collect();
+        if let Some(raw) = ctx.metal.batch_enc1_affine_gpu(&scalars) {
+            return raw
+                .into_par_iter()
+                .map(|p| p.to_affine_checked().expect("valid GPU affine G1 point"))
+                .collect();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = backend;
+    batch_enc1_affine_batched_cpu(exps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,5 +640,25 @@ mod tests {
             .serialize_compressed(&mut ref_gen)
             .unwrap();
         assert_eq!(&gpu_g1_bytes[32..64], ref_gen.as_slice());
+
+        // True batched-affine 16-bit GPU fixed-base parity + benchmark vs Jacobian 16-bit
+        let aff_gpu = batch_enc1_affine_batched_gpu(&gpu, &exps);
+        let aff_cpu = batch_enc1_affine(&cpu, &exps);
+        assert_eq!(aff_gpu, aff_cpu, "GPU batched-affine G1 enc1 mismatch");
+
+        let bench_n = 32_768usize;
+        let bench_s: Vec<Fr> = (0..bench_n as u64)
+            .map(|i| Fr::from(i.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1)))
+            .collect();
+        let t0 = std::time::Instant::now();
+        let res_aff = batch_enc1_affine_batched_gpu(&gpu, &bench_s);
+        let aff_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let res_hyb = batch_enc1_affine(&gpu, &bench_s);
+        let hyb_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res_aff, res_hyb);
+        eprintln!(
+            "[bench 32k G1 enc1] gpu_batched_affine={aff_ms:.2}ms vs hybrid_proj={hyb_ms:.2}ms"
+        );
     }
 }

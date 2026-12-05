@@ -19,7 +19,7 @@
 //!   vanishes, probability ~`1/p` on random points):
 //!   - Stores the 3 standard 32-byte arkworks compressed `G1` points directly in `0..96`.
 
-use ark_bn254::{Fq, G1Affine};
+use ark_bn254::{Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ec::AffineRepr;
 use ark_ff::{BigInt, Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError};
@@ -27,7 +27,11 @@ use rayon::prelude::*;
 
 use super::GpuBackend;
 use crate::aarch64_fq::{fq_add_fast, fq_mul_fast, fq_sqr_fast, fq_sub_fast};
-use crate::booth::batch_inversion_serial;
+use crate::booth::{
+    batch_enc1_affine_batched_cpu, batch_enc2_affine_batched_cpu, batch_inversion_serial,
+};
+#[cfg(target_os = "macos")]
+use crate::fq_mont::GpuU256;
 
 /// 6^{-1} mod ((p - 1) / 18) for BN254 sixth-root extraction.
 const SIXTH_ROOT_EXP: [u64; 4] = [
@@ -452,6 +456,404 @@ pub fn koshelev_decompress_g1_triples(
     koshelev_decompress_g1_triples_cpu(records)
 }
 
+#[inline]
+fn fq_mul9_fast(a: Fq) -> Fq {
+    let a2 = fq_add_fast(a, a);
+    let a4 = fq_add_fast(a2, a2);
+    let a8 = fq_add_fast(a4, a4);
+    fq_add_fast(a8, a)
+}
+
+#[inline]
+fn fq_mul18_fast(a: Fq) -> Fq {
+    let a9 = fq_mul9_fast(a);
+    fq_add_fast(a9, a9)
+}
+
+fn write_fallback_g2(pt: &G2Affine, dst: &mut [u8]) -> Result<(), SerializationError> {
+    let mut slot = &mut dst[..64];
+    pt.serialize_compressed(&mut slot)
+}
+
+/// Batch-compress `G2Affine` points into 64-byte self-framing Koshelev `[Kos21]` sixth-root
+/// records (zero exponentiations, shared Montgomery batch inversion).
+///
+/// Layout per 64 bytes:
+/// - Koshelev mode (`(rec[31] & 0x80) != 0`, impossible in standard arkworks `G2` because `x0 < p < 2^254`):
+///   - `0..32`: `alpha = x1/x0` (254 bits LE) | `0x80` | `((k & 1) << 6)`
+///   - `32..64`: `beta = y1/y0` (254 bits LE) | `(((k >> 1) & 3) << 6)`
+/// - Fallback mode (`(rec[31] & 0x80) == 0`): standard 64-byte arkworks compressed `G2Affine`.
+pub fn koshelev_compress_g2(pts: &[G2Affine]) -> Result<Vec<u8>, SerializationError> {
+    let count = pts.len();
+    let mut out = vec![0u8; count * 64];
+    if count == 0 {
+        return Ok(out);
+    }
+
+    let z1 = zeta6_1();
+    let z2 = zeta6_2();
+    let one = Fq::one();
+    let three = Fq::from(3u64);
+
+    const CHUNK: usize = 512;
+    out.par_chunks_mut(CHUNK * 64)
+        .zip(pts.par_chunks(CHUNK))
+        .try_for_each(|(out_chunk, pt_chunk)| -> Result<(), SerializationError> {
+            let n = pt_chunk.len();
+            let mut inv_buf = Vec::with_capacity(n * 2);
+            let mut valid = vec![false; n];
+            for i in 0..n {
+                if let Some((x, y)) = pt_chunk[i].xy()
+                    && !x.c0.is_zero()
+                    && !y.c0.is_zero()
+                {
+                    valid[i] = true;
+                    inv_buf.push(x.c0);
+                    inv_buf.push(y.c0);
+                }
+            }
+            batch_inversion_serial(&mut inv_buf);
+
+            let mut inv_cursor = 0usize;
+            for i in 0..n {
+                let rec = &mut out_chunk[i * 64..(i + 1) * 64];
+                if !valid[i] {
+                    write_fallback_g2(&pt_chunk[i], rec)?;
+                    continue;
+                }
+                let inv_x0 = inv_buf[inv_cursor];
+                let inv_y0 = inv_buf[inv_cursor + 1];
+                inv_cursor += 2;
+
+                let (x, y) = pt_chunk[i].xy().unwrap();
+                let alpha = fq_mul_fast(x.c1, inv_x0);
+                let beta = fq_mul_fast(y.c1, inv_y0);
+
+                let omb2 = fq_sub_fast(one, fq_sqr_fast(beta));
+                let a0 = fq_sub_fast(fq_mul9_fast(omb2), fq_add_fast(beta, beta));
+                let a1 = fq_add_fast(omb2, fq_mul18_fast(beta));
+                let a2 = fq_sqr_fast(alpha);
+                let c0 = fq_sub_fast(one, fq_add_fast(fq_add_fast(a2, a2), a2));
+                let c1 = fq_mul_fast(alpha, fq_sub_fast(three, a2));
+                let b0 = fq_sub_fast(fq_mul9_fast(c0), c1);
+                let b1 = fq_add_fast(c0, fq_mul9_fast(c1));
+                let diff = fq_sub_fast(fq_mul_fast(a0, b1), fq_mul_fast(a1, b0));
+                let b1_3 = fq_mul_fast(fq_sqr_fast(b1), b1);
+                let m = fq_mul_fast(fq_mul_fast(fq_sqr_fast(a1), diff), b1_3);
+                let d = fq_mul_fast(b1, m);
+                if d.is_zero() {
+                    write_fallback_g2(&pt_chunk[i], rec)?;
+                    continue;
+                }
+
+                let t = fq_mul_fast(y.c0, inv_x0);
+                let k = sixth_root_rank(t, z1, z2);
+                debug_assert!(k < 6);
+
+                write_fq_le(alpha, &mut rec[0..32]);
+                write_fq_le(beta, &mut rec[32..64]);
+                rec[31] |= 0x80 | ((k & 1) << 6);
+                rec[63] |= ((k >> 1) & 3) << 6;
+            }
+            Ok(())
+        })?;
+
+    Ok(out)
+}
+
+/// CPU batch-decompression of 64-byte Koshelev `G2` records (1 sixth root in `Fq` per point,
+/// shared Montgomery batch inversion per chunk).
+pub fn koshelev_decompress_g2_cpu(
+    records: &[u8],
+    skip_subgroup_check: bool,
+) -> Result<Vec<G2Affine>, SerializationError> {
+    if !records.len().is_multiple_of(64) {
+        return Err(SerializationError::InvalidData);
+    }
+    let count = records.len() / 64;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let z1 = zeta6_1();
+    let z2 = zeta6_2();
+    let one = Fq::one();
+    let three = Fq::from(3u64);
+
+    let mut out = vec![G2Affine::identity(); count];
+    const CHUNK: usize = 256;
+
+    out.par_chunks_mut(CHUNK)
+        .zip(records.par_chunks(CHUNK * 64))
+        .try_for_each(|(out_chunk, rec_chunk)| -> Result<(), SerializationError> {
+            let n = rec_chunk.len() / 64;
+            struct Prep {
+                alpha: Fq,
+                beta: Fq,
+                a1: Fq,
+                b1: Fq,
+                m: Fq,
+                k: u8,
+            }
+            let mut preps: Vec<Option<Prep>> = Vec::with_capacity(n);
+            let mut d_buf = Vec::with_capacity(n);
+
+            for i in 0..n {
+                let rec = &rec_chunk[i * 64..(i + 1) * 64];
+                if (rec[31] & 0x80) == 0 {
+                    preps.push(None);
+                    continue;
+                }
+                let k = ((rec[31] >> 6) & 1) | (((rec[63] >> 6) & 3) << 1);
+                if k >= 6 {
+                    return Err(SerializationError::InvalidData);
+                }
+                let alpha =
+                    read_fq_le_masked(&rec[0..32]).ok_or(SerializationError::InvalidData)?;
+                let beta =
+                    read_fq_le_masked(&rec[32..64]).ok_or(SerializationError::InvalidData)?;
+
+                let omb2 = fq_sub_fast(one, fq_sqr_fast(beta));
+                let a0 = fq_sub_fast(fq_mul9_fast(omb2), fq_add_fast(beta, beta));
+                let a1 = fq_add_fast(omb2, fq_mul18_fast(beta));
+                let a2 = fq_sqr_fast(alpha);
+                let c0 = fq_sub_fast(one, fq_add_fast(fq_add_fast(a2, a2), a2));
+                let c1 = fq_mul_fast(alpha, fq_sub_fast(three, a2));
+                let b0 = fq_sub_fast(fq_mul9_fast(c0), c1);
+                let b1 = fq_add_fast(c0, fq_mul9_fast(c1));
+                let diff = fq_sub_fast(fq_mul_fast(a0, b1), fq_mul_fast(a1, b0));
+                let b1_3 = fq_mul_fast(fq_sqr_fast(b1), b1);
+                let m = fq_mul_fast(fq_mul_fast(fq_sqr_fast(a1), diff), b1_3);
+                let d = fq_mul_fast(b1, m);
+                if d.is_zero() {
+                    return Err(SerializationError::InvalidData);
+                }
+                d_buf.push(d);
+                preps.push(Some(Prep {
+                    alpha,
+                    beta,
+                    a1,
+                    b1,
+                    m,
+                    k,
+                }));
+            }
+
+            batch_inversion_serial(&mut d_buf);
+
+            let mut inv_cursor = 0usize;
+            for (i, prep_opt) in preps.into_iter().enumerate() {
+                let Some(p) = prep_opt else {
+                    let mut slot = &rec_chunk[i * 64..(i + 1) * 64];
+                    out_chunk[i] = if skip_subgroup_check {
+                        let pt = G2Affine::deserialize_compressed_unchecked(&mut slot)?;
+                        if !pt.is_on_curve() {
+                            return Err(SerializationError::InvalidData);
+                        }
+                        pt
+                    } else {
+                        G2Affine::deserialize_compressed(&mut slot)?
+                    };
+                    continue;
+                };
+                let d_inv = d_buf[inv_cursor];
+                inv_cursor += 1;
+
+                let inv_b1 = fq_mul_fast(d_inv, p.m);
+                let inv_m = fq_mul_fast(d_inv, p.b1);
+                let t_tilde = fq_sixth_root_cpu(fq_mul_fast(three, inv_m))
+                    .ok_or(SerializationError::InvalidData)?;
+                let t0 = fq_mul_fast(t_tilde, p.b1);
+                let t = select_sixth_root_by_rank(t0, p.k, z1, z2);
+
+                let r2 = fq_mul_fast(p.a1, inv_b1);
+                let x0 = fq_mul_fast(r2, fq_sqr_fast(t));
+                let y0 = fq_mul_fast(x0, t);
+                let pt = G2Affine::new_unchecked(
+                    Fq2::new(x0, fq_mul_fast(p.alpha, x0)),
+                    Fq2::new(y0, fq_mul_fast(p.beta, y0)),
+                );
+                if !skip_subgroup_check && !pt.is_in_correct_subgroup_assuming_on_curve() {
+                    return Err(SerializationError::InvalidData);
+                }
+                out_chunk[i] = pt;
+            }
+            Ok(())
+        })?;
+
+    Ok(out)
+}
+
+/// Hybrid 70% Metal GPU / 30% CPU batch-decompression of 64-byte Koshelev `G2` records.
+pub fn koshelev_decompress_g2(
+    backend: &GpuBackend,
+    records: &[u8],
+    skip_subgroup_check: bool,
+) -> Result<Vec<G2Affine>, SerializationError> {
+    if !records.len().is_multiple_of(64) {
+        return Err(SerializationError::InvalidData);
+    }
+    let count = records.len() / 64;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    if let GpuBackend::Device(ctx) = backend
+        && count >= 128
+    {
+        let convert = |raw: Vec<crate::fq_mont::GpuG2Affine>| -> Result<Vec<G2Affine>, SerializationError> {
+            raw.into_par_iter()
+                .map(|p| {
+                    let pt = p.to_affine_checked().ok_or(SerializationError::InvalidData)?;
+                    if !skip_subgroup_check && !pt.is_in_correct_subgroup_assuming_on_curve() {
+                        return Err(SerializationError::InvalidData);
+                    }
+                    Ok(pt)
+                })
+                .collect()
+        };
+        if count >= 1024 {
+            let gpu_count = (count * 7) / 10;
+            let (gpu_bytes, cpu_bytes) = records.split_at(gpu_count * 64);
+            let (gpu_res, cpu_res) = rayon::join(
+                || ctx.metal.g2_koshelev_decompress_batch(gpu_bytes).map(convert),
+                || koshelev_decompress_g2_cpu(cpu_bytes, skip_subgroup_check),
+            );
+            if let Some(g_res) = gpu_res {
+                let mut combined = g_res?;
+                combined.extend(cpu_res?);
+                return Ok(combined);
+            }
+        } else if let Some(raw) = ctx.metal.g2_koshelev_decompress_batch(records) {
+            return convert(raw);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = backend;
+
+    koshelev_decompress_g2_cpu(records, skip_subgroup_check)
+}
+
+/// Direct fixed-base `G1` scalar encoding into 96-byte Koshelev triples (`3 * k` scalars -> `96 * k` bytes).
+/// Uses simultaneous GPU (single-command-buffer 5-pass encode+compress) + CPU batched-affine 16-bit comb.
+pub fn batch_enc1_koshelev_into(
+    backend: &GpuBackend,
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    if !scalars.len().is_multiple_of(3) {
+        return Err(SerializationError::InvalidData);
+    }
+    let count = scalars.len();
+    out.resize(count * 32, 0);
+    if count == 0 {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    if let GpuBackend::Device(ctx) = backend
+        && count >= 768
+    {
+        let num_records = count / 3;
+        // Split on triple boundaries: ~60% GPU, ~40% CPU in parallel for large batches.
+        if num_records >= 1024 {
+            let gpu_recs = (num_records * 3) / 5;
+            let gpu_scalars_len = gpu_recs * 3;
+            let (gpu_s, cpu_s) = scalars.split_at(gpu_scalars_len);
+            let (gpu_out, cpu_out) = out.split_at_mut(gpu_recs * 96);
+            let gpu_u256: Vec<GpuU256> = gpu_s
+                .par_iter()
+                .map(|s| GpuU256::from_fr_canonical(*s))
+                .collect();
+            if let Some(job) = ctx.metal.submit_enc1_koshelev_async(&gpu_u256) {
+                let pts = batch_enc1_affine_batched_cpu(cpu_s);
+                let enc = koshelev_compress_g1_triples(&pts)?;
+                cpu_out.copy_from_slice(&enc);
+                if job.wait_into(gpu_out) {
+                    return Ok(());
+                }
+                let pts = batch_enc1_affine_batched_cpu(gpu_s);
+                let enc = koshelev_compress_g1_triples(&pts)?;
+                gpu_out.copy_from_slice(&enc);
+                return Ok(());
+            }
+        }
+        let gpu_u256: Vec<GpuU256> = scalars
+            .par_iter()
+            .map(|s| GpuU256::from_fr_canonical(*s))
+            .collect();
+        if ctx.metal.batch_enc1_koshelev(&gpu_u256, out) {
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = backend;
+
+    let pts = batch_enc1_affine_batched_cpu(scalars);
+    let enc = koshelev_compress_g1_triples(&pts)?;
+    out.copy_from_slice(&enc);
+    Ok(())
+}
+
+/// Direct fixed-base `G2` scalar encoding into 64-byte Koshelev `G2` records (`k` scalars -> `64 * k` bytes).
+/// Uses simultaneous GPU (single-command-buffer 5-pass encode+compress) + CPU batched-affine 14-bit comb.
+pub fn batch_enc2_koshelev_into(
+    backend: &GpuBackend,
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    let count = scalars.len();
+    out.resize(count * 64, 0);
+    if count == 0 {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    if let GpuBackend::Device(ctx) = backend
+        && count >= 256
+    {
+        if count >= 1024 {
+            let gpu_count = (count * 3) / 5;
+            let (gpu_s, cpu_s) = scalars.split_at(gpu_count);
+            let (gpu_out, cpu_out) = out.split_at_mut(gpu_count * 64);
+            let gpu_u256: Vec<GpuU256> = gpu_s
+                .par_iter()
+                .map(|s| GpuU256::from_fr_canonical(*s))
+                .collect();
+            if let Some(job) = ctx.metal.submit_enc2_koshelev_async(&gpu_u256) {
+                let pts = batch_enc2_affine_batched_cpu(cpu_s);
+                let enc = koshelev_compress_g2(&pts)?;
+                cpu_out.copy_from_slice(&enc);
+                if job.wait_into(gpu_out) {
+                    return Ok(());
+                }
+                let pts = batch_enc2_affine_batched_cpu(gpu_s);
+                let enc = koshelev_compress_g2(&pts)?;
+                gpu_out.copy_from_slice(&enc);
+                return Ok(());
+            }
+        }
+        let gpu_u256: Vec<GpuU256> = scalars
+            .par_iter()
+            .map(|s| GpuU256::from_fr_canonical(*s))
+            .collect();
+        if ctx.metal.batch_enc2_koshelev(&gpu_u256, out) {
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = backend;
+
+    let pts = batch_enc2_affine_batched_cpu(scalars);
+    let enc = koshelev_compress_g2(&pts)?;
+    out.copy_from_slice(&enc);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +921,83 @@ mod tests {
         assert_eq!(kosh_dec, bench_pts);
         eprintln!(
             "[bench 15k G1 decompress] standard={std_ms:.2}ms vs Koshelev={kosh_ms:.2}ms ({:.2}x faster)",
+            std_ms / kosh_ms
+        );
+    }
+
+    #[test]
+    fn koshelev_g2_and_gpu_direct_encode_roundtrip() {
+        use crate::enc::{batch_decompress_g2, batch_enc2_affine, batch_enc2_compressed_into};
+        let gpu = GpuBackend::auto();
+        let cpu = GpuBackend::disabled();
+
+        // 1. Direct GPU+CPU batch_enc1_koshelev_into parity with CPU koshelev_compress_g1_triples
+        let n1 = 3600usize;
+        let mut s1: Vec<Fr> = (0..n1)
+            .map(|i| Fr::from((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1)))
+            .collect();
+        s1[0] = Fr::from(0u64); // fallback triple
+        s1[3] = Fr::from(42u64);
+        s1[4] = Fr::from(42u64); // fallback triple (dy21 == 0)
+        let mut g1_kosh_gpu = Vec::new();
+        batch_enc1_koshelev_into(&gpu, &s1, &mut g1_kosh_gpu).unwrap();
+        let pts1 = batch_enc1_affine(&cpu, &s1);
+        let g1_kosh_cpu = koshelev_compress_g1_triples(&pts1).unwrap();
+        assert_eq!(g1_kosh_gpu, g1_kosh_cpu, "GPU vs CPU Koshelev G1 bytes mismatch");
+        assert_eq!(koshelev_decompress_g1_triples(&gpu, &g1_kosh_gpu).unwrap(), pts1);
+
+        // 2. Koshelev G2 64-byte sixth-root compress/decompress + GPU direct batch_enc2_koshelev_into
+        let n2 = 2048usize;
+        let mut s2: Vec<Fr> = (0..n2)
+            .map(|i| Fr::from((i as u64).wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(3)))
+            .collect();
+        s2[0] = Fr::from(0u64); // identity -> fallback
+        let pts2 = batch_enc2_affine(&cpu, &s2);
+        let g2_kosh_cpu = koshelev_compress_g2(&pts2).unwrap();
+        assert_eq!(g2_kosh_cpu.len(), n2 * 64);
+        assert_eq!(g2_kosh_cpu[31] & 0x80, 0, "infinity must use fallback");
+        assert_ne!(g2_kosh_cpu[64 + 31] & 0x80, 0, "finite point should use Koshelev G2");
+
+        let mut g2_kosh_gpu = Vec::new();
+        batch_enc2_koshelev_into(&gpu, &s2, &mut g2_kosh_gpu).unwrap();
+        assert_eq!(g2_kosh_gpu, g2_kosh_cpu, "GPU vs CPU Koshelev G2 bytes mismatch");
+
+        let dec2_cpu = koshelev_decompress_g2(&cpu, &g2_kosh_cpu, false).unwrap();
+        let dec2_gpu = koshelev_decompress_g2(&gpu, &g2_kosh_gpu, false).unwrap();
+        let dec2_gpu_nosg = koshelev_decompress_g2(&gpu, &g2_kosh_gpu, true).unwrap();
+        assert_eq!(dec2_cpu, pts2, "Koshelev G2 CPU decompress mismatch");
+        assert_eq!(dec2_gpu, pts2, "Koshelev G2 GPU decompress mismatch");
+        assert_eq!(dec2_gpu_nosg, pts2, "Koshelev G2 GPU skip-subgroup mismatch");
+
+        // Reject invalid rank k = 6 in Koshelev G2
+        let mut bad2 = g2_kosh_cpu[64..64 + 128 * 64].to_vec();
+        bad2[31] = (bad2[31] & 0x3f) | 0x80; // bit 6 = 0
+        bad2[63] = (bad2[63] & 0x3f) | (3 << 6); // upper 2 bits = 3 -> k = 6 (invalid!)
+        assert!(koshelev_decompress_g2(&cpu, &bad2, true).is_err());
+        assert!(koshelev_decompress_g2(&gpu, &bad2, true).is_err());
+
+        // Quick throughput comparison: Koshelev G2 vs standard G2 decompression on 4,096 points
+        let bench_n = 4096usize;
+        let bench_s: Vec<Fr> = (1..=bench_n as u64)
+            .map(|i| Fr::from(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+            .collect();
+        let mut std_g2 = Vec::new();
+        let (mut p_scr, mut z_scr) = (Vec::new(), Vec::new());
+        batch_enc2_compressed_into(&gpu, &bench_s, &mut p_scr, &mut z_scr, &mut std_g2).unwrap();
+        let mut kosh_g2 = Vec::new();
+        batch_enc2_koshelev_into(&gpu, &bench_s, &mut kosh_g2).unwrap();
+
+        let t0 = Instant::now();
+        let std_dec = batch_decompress_g2(&gpu, &std_g2).unwrap();
+        let std_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let kosh_dec = koshelev_decompress_g2(&gpu, &kosh_g2, true).unwrap();
+        let kosh_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(std_dec, kosh_dec);
+        eprintln!(
+            "[bench 4k G2 decompress] standard={std_ms:.2}ms vs Koshelev={kosh_ms:.2}ms ({:.2}x faster)",
             std_ms / kosh_ms
         );
     }

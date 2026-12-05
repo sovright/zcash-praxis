@@ -31,7 +31,10 @@ pub use enc::{
     batch_enc2_affine, batch_enc2_compressed_into,
 };
 pub use kangaroo::find_t_kangaroo_parallel;
-pub use koshelev::{koshelev_compress_g1_triples, koshelev_decompress_g1_triples};
+pub use koshelev::{
+    batch_enc1_koshelev_into, batch_enc2_koshelev_into, koshelev_compress_g1_triples,
+    koshelev_compress_g2, koshelev_decompress_g1_triples, koshelev_decompress_g2,
+};
 pub use msm::msm_g1;
 pub use xtr_bsgs::{XtrBabyPrecomp, find_t_xtr_bsgs};
 

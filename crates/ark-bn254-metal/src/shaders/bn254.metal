@@ -237,15 +237,22 @@ inline GpuU256 fq_reduce_once(GpuU256 a) {
     return (borrow == 0l) ? d : a;
 }
 
-inline GpuU256 fq_add(GpuU256 a, GpuU256 b) {
+// Lazy unreduced addition: for a, b in [0, p), returns a + b in [0, 2p) without subtraction
+// (safe direct input to fq_mont_mul since p < 2^254 implies (2p)^2/2^256 + p < 2p).
+inline GpuU256 fq_add_unreduced(GpuU256 a, GpuU256 b) {
     GpuU256 s;
     ulong carry = 0ul;
+    #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         ulong sum = ulong(a.limbs[i]) + ulong(b.limbs[i]) + carry;
         s.limbs[i] = uint(sum);
         carry = sum >> 32;
     }
-    return fq_reduce_once(s);
+    return s;
+}
+
+inline GpuU256 fq_add(GpuU256 a, GpuU256 b) {
+    return fq_reduce_once(fq_add_unreduced(a, b));
 }
 
 inline GpuU256 fq_sub(GpuU256 a, GpuU256 b) {
@@ -504,8 +511,8 @@ inline GpuFq2 fq2_dbl(GpuFq2 a) {
 inline GpuFq2 fq2_mul(GpuFq2 a, GpuFq2 b) {
     GpuU256 v0 = fq_mont_mul(a.c0, b.c0);
     GpuU256 v1 = fq_mont_mul(a.c1, b.c1);
-    GpuU256 sa = fq_add(a.c0, a.c1);
-    GpuU256 sb = fq_add(b.c0, b.c1);
+    GpuU256 sa = fq_add_unreduced(a.c0, a.c1);
+    GpuU256 sb = fq_add_unreduced(b.c0, b.c1);
     GpuU256 s = fq_mont_mul(sa, sb);
     GpuFq2 r;
     r.c0 = fq_sub(v0, v1);
@@ -514,12 +521,11 @@ inline GpuFq2 fq2_mul(GpuFq2 a, GpuFq2 b) {
 }
 
 inline GpuFq2 fq2_sqr(GpuFq2 a) {
-    GpuU256 ab = fq_mont_mul(a.c0, a.c1);
-    GpuU256 sum = fq_add(a.c0, a.c1);
+    GpuU256 sum = fq_add_unreduced(a.c0, a.c1);
     GpuU256 diff = fq_sub(a.c0, a.c1);
     GpuFq2 r;
     r.c0 = fq_mont_mul(sum, diff);
-    r.c1 = fq_dbl(ab);
+    r.c1 = fq_mont_mul(fq_add_unreduced(a.c0, a.c0), a.c1);
     return r;
 }
 
@@ -1841,4 +1847,658 @@ kernel void batch_enc2_proj_14(
         }
     }
     out[gid] = acc;
+}
+
+// ============================================================================
+// Koshelev G2 64-Byte Sixth-Root Compression & Decompression ([Kos21])
+// + On-GPU Koshelev 3xG1 & G2 Compression from Projective
+// ============================================================================
+
+inline GpuU256 fq_mul9(GpuU256 a) {
+    return fq_add(fq_dbl(fq_dbl(fq_dbl(a))), a);
+}
+
+inline GpuU256 fq_mul18(GpuU256 a) {
+    return fq_dbl(fq_mul9(a));
+}
+
+inline uint fq_sixth_root_rank(GpuU256 t_mont) {
+    GpuU256 t1 = fq_mont_mul(t_mont, fq_load_const(FQ_ZETA6_1));
+    GpuU256 t2 = fq_mont_mul(t_mont, fq_load_const(FQ_ZETA6_2));
+    GpuU256 cands[5] = { t1, t2, fq_neg(t_mont), fq_neg(t1), fq_neg(t2) };
+    GpuU256 t_c = fq_from_mont(t_mont);
+    uint rank = 0u;
+    for (uint m = 0u; m < 5u; ++m) {
+        if (fq_lt_canon(fq_from_mont(cands[m]), t_c)) {
+            rank += 1u;
+        }
+    }
+    return rank;
+}
+
+inline GpuG2Affine decompress_single_g2_inline(device const uchar* src) {
+    uchar top = src[63];
+    bool is_inf = (top & 0x40u) != 0u;
+    bool y_neg = (top & 0x80u) != 0u;
+    GpuU256 x0_c = read_u256_le_bytes(src);
+    GpuU256 x1_c = read_u256_le_bytes(src + 32u);
+    x1_c.limbs[7] &= 0x3fffffffu;
+
+    GpuG2Affine out;
+    if (is_inf) {
+        out.x = fq2_zero();
+        out.y = fq2_zero();
+        out.infinity = (!fq_is_zero(x0_c) || !fq_is_zero(x1_c) || y_neg) ? 2u : 1u;
+        out._pad = 0u;
+        return out;
+    }
+    if (fq_geq_p(x0_c) || fq_geq_p(x1_c)) {
+        out.x = fq2_zero();
+        out.y = fq2_zero();
+        out.infinity = 2u;
+        out._pad = 0u;
+        return out;
+    }
+    GpuFq2 x_mont;
+    x_mont.c0 = fq_to_mont(x0_c);
+    x_mont.c1 = fq_to_mont(x1_c);
+    GpuFq2 b_twist;
+    b_twist.c0 = fq_load_const(FQ_TWIST_B0);
+    b_twist.c1 = fq_load_const(FQ_TWIST_B1);
+    GpuFq2 rhs = fq2_add(fq2_mul(fq2_sqr(x_mont), x_mont), b_twist);
+    GpuFq2 y_mont;
+    if (!fq2_sqrt(rhs, y_mont)) {
+        out.x = fq2_zero();
+        out.y = fq2_zero();
+        out.infinity = 2u;
+        out._pad = 0u;
+        return out;
+    }
+    GpuU256 y0_c = fq_from_mont(y_mont.c0);
+    GpuU256 y1_c = fq_from_mont(y_mont.c1);
+    bool got_neg = fq_is_zero(y1_c) ? fq_gt_half_p(y0_c) : fq_gt_half_p(y1_c);
+    if (got_neg != y_neg) {
+        y_mont = fq2_neg(y_mont);
+    }
+    out.x = x_mont;
+    out.y = y_mont;
+    out.infinity = 0u;
+    out._pad = 0u;
+    return out;
+}
+
+inline void write_g1_compressed_inline(GpuG1Affine p, device uchar* dst) {
+    if (p.infinity != 0u) {
+        for (uint b = 0u; b < 31u; ++b) dst[b] = 0u;
+        dst[31] = 0x40u;
+    } else {
+        GpuU256 x_c = fq_from_mont(p.x);
+        GpuU256 y_c = fq_from_mont(p.y);
+        write_u256_le_bytes(x_c, dst);
+        if (fq_gt_half_p(y_c)) {
+            dst[31] |= 0x80u;
+        }
+    }
+}
+
+inline void write_g2_compressed_inline(GpuG2Affine p, device uchar* dst) {
+    if (p.infinity != 0u) {
+        for (uint b = 0u; b < 63u; ++b) dst[b] = 0u;
+        dst[63] = 0x40u;
+    } else {
+        GpuU256 x0 = fq_from_mont(p.x.c0);
+        GpuU256 x1 = fq_from_mont(p.x.c1);
+        GpuU256 y0 = fq_from_mont(p.y.c0);
+        GpuU256 y1 = fq_from_mont(p.y.c1);
+        write_u256_le_bytes(x0, dst);
+        write_u256_le_bytes(x1, dst + 32u);
+        bool y_neg = fq_is_zero(y1) ? fq_gt_half_p(y0) : fq_gt_half_p(y1);
+        if (y_neg) {
+            dst[63] |= 0x80u;
+        }
+    }
+}
+
+// Pass 1 (Koshelev G2 Decompress): Compute D = B1 * M for each 64-byte Koshelev G2 record.
+kernel void g2_koshelev_prep_d(
+    device const uchar* in_records [[buffer(0)]],
+    device GpuU256* d_buf [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    device const uchar* rec = in_records + gid * 64u;
+    if ((rec[31] & 0x80u) == 0u) {
+        d_buf[gid] = fq_zero();
+        return;
+    }
+    GpuU256 alpha_c = read_u256_le_bytes(rec);
+    alpha_c.limbs[7] &= 0x3fffffffu;
+    GpuU256 beta_c = read_u256_le_bytes(rec + 32u);
+    beta_c.limbs[7] &= 0x3fffffffu;
+    if (fq_geq_p(alpha_c) || fq_geq_p(beta_c)) {
+        d_buf[gid] = fq_zero();
+        return;
+    }
+    GpuU256 one = fq_one();
+    GpuU256 three = fq_add(fq_dbl(one), one);
+    GpuU256 alpha = fq_to_mont(alpha_c);
+    GpuU256 beta = fq_to_mont(beta_c);
+
+    GpuU256 omb2 = fq_sub(one, fq_mont_sqr(beta));
+    GpuU256 A0 = fq_sub(fq_mul9(omb2), fq_dbl(beta));
+    GpuU256 A1 = fq_add(omb2, fq_mul18(beta));
+    GpuU256 a2 = fq_mont_sqr(alpha);
+    GpuU256 c0 = fq_sub(one, fq_add(fq_dbl(a2), a2));
+    GpuU256 c1 = fq_mont_mul(alpha, fq_sub(three, a2));
+    GpuU256 B0 = fq_sub(fq_mul9(c0), c1);
+    GpuU256 B1 = fq_add(c0, fq_mul9(c1));
+    GpuU256 diff = fq_sub(fq_mont_mul(A0, B1), fq_mont_mul(A1, B0));
+    GpuU256 B1_3 = fq_mont_mul(fq_mont_sqr(B1), B1);
+    GpuU256 M = fq_mont_mul(fq_mont_mul(fq_mont_sqr(A1), diff), B1_3);
+    d_buf[gid] = fq_mont_mul(B1, M);
+}
+
+// Pass 3 (Koshelev G2 Decompress): Full-occupancy 1-thread-per-point Koshelev G2 decompression.
+kernel void g2_koshelev_decompress_batch(
+    device const uchar* in_records [[buffer(0)]],
+    device const GpuU256* d_inv_buf [[buffer(1)]],
+    device GpuG2Affine* out_pts [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    device const uchar* rec = in_records + gid * 64u;
+    if ((rec[31] & 0x80u) == 0u) {
+        out_pts[gid] = decompress_single_g2_inline(rec);
+        return;
+    }
+
+    uint want_rank = uint((rec[31] >> 6u) & 1u) | (uint((rec[63] >> 6u) & 3u) << 1u);
+    GpuU256 d_inv = d_inv_buf[gid];
+    if (want_rank >= 6u || fq_is_zero(d_inv)) {
+        GpuG2Affine bad;
+        bad.x = fq2_zero();
+        bad.y = fq2_zero();
+        bad.infinity = 2u;
+        bad._pad = 0u;
+        out_pts[gid] = bad;
+        return;
+    }
+
+    GpuU256 alpha_c = read_u256_le_bytes(rec);
+    alpha_c.limbs[7] &= 0x3fffffffu;
+    GpuU256 beta_c = read_u256_le_bytes(rec + 32u);
+    beta_c.limbs[7] &= 0x3fffffffu;
+
+    GpuU256 one = fq_one();
+    GpuU256 three = fq_add(fq_dbl(one), one);
+    GpuU256 alpha = fq_to_mont(alpha_c);
+    GpuU256 beta = fq_to_mont(beta_c);
+
+    GpuU256 omb2 = fq_sub(one, fq_mont_sqr(beta));
+    GpuU256 A0 = fq_sub(fq_mul9(omb2), fq_dbl(beta));
+    GpuU256 A1 = fq_add(omb2, fq_mul18(beta));
+    GpuU256 a2 = fq_mont_sqr(alpha);
+    GpuU256 c0 = fq_sub(one, fq_add(fq_dbl(a2), a2));
+    GpuU256 c1 = fq_mont_mul(alpha, fq_sub(three, a2));
+    GpuU256 B0 = fq_sub(fq_mul9(c0), c1);
+    GpuU256 B1 = fq_add(c0, fq_mul9(c1));
+    GpuU256 diff = fq_sub(fq_mont_mul(A0, B1), fq_mont_mul(A1, B0));
+    GpuU256 B1_3 = fq_mont_mul(fq_mont_sqr(B1), B1);
+    GpuU256 M = fq_mont_mul(fq_mont_mul(fq_mont_sqr(A1), diff), B1_3);
+
+    GpuU256 inv_B1 = fq_mont_mul(d_inv, M);
+    GpuU256 inv_M = fq_mont_mul(d_inv, B1);
+
+    GpuU256 t_tilde;
+    if (!fq_sixth_root(fq_mont_mul(three, inv_M), t_tilde)) {
+        GpuG2Affine bad;
+        bad.x = fq2_zero();
+        bad.y = fq2_zero();
+        bad.infinity = 2u;
+        bad._pad = 0u;
+        out_pts[gid] = bad;
+        return;
+    }
+
+    GpuU256 t0 = fq_mont_mul(t_tilde, B1);
+    GpuU256 t1 = fq_mont_mul(t0, fq_load_const(FQ_ZETA6_1));
+    GpuU256 t2 = fq_mont_mul(t0, fq_load_const(FQ_ZETA6_2));
+    GpuU256 cands[6] = { t0, t1, t2, fq_neg(t0), fq_neg(t1), fq_neg(t2) };
+    GpuU256 cands_c[6];
+    for (uint m = 0u; m < 6u; ++m) {
+        cands_c[m] = fq_from_mont(cands[m]);
+    }
+    GpuU256 t = t0;
+    for (uint m = 0u; m < 6u; ++m) {
+        uint rank = 0u;
+        for (uint j = 0u; j < 6u; ++j) {
+            if (j != m && fq_lt_canon(cands_c[j], cands_c[m])) {
+                rank += 1u;
+            }
+        }
+        if (rank == want_rank) {
+            t = cands[m];
+            break;
+        }
+    }
+
+    GpuU256 r2 = fq_mont_mul(A1, inv_B1);
+    GpuU256 x0 = fq_mont_mul(r2, fq_mont_sqr(t));
+    GpuU256 y0 = fq_mont_mul(x0, t);
+
+    GpuG2Affine out;
+    out.x.c0 = x0;
+    out.x.c1 = fq_mont_mul(alpha, x0);
+    out.y.c0 = y0;
+    out.y.c1 = fq_mont_mul(beta, y0);
+    out.infinity = 0u;
+    out._pad = 0u;
+    out_pts[gid] = out;
+}
+
+// Normalize GpuG1Proj -> GpuG1Affine in chunks of 64 (1 fq_inv per 64 points).
+kernel void g1_proj_to_affine_chunk(
+    device const GpuG1Proj* pts [[buffer(0)]],
+    device GpuG1Affine* out_aff [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    constexpr uint CHUNK = 64u;
+    uint start = gid * CHUNK;
+    if (start >= count) return;
+    uint len = min(CHUNK, count - start);
+
+    GpuU256 prefix[CHUNK];
+    GpuU256 prod = fq_one();
+    for (uint i = 0u; i < len; ++i) {
+        prefix[i] = prod;
+        GpuU256 z = pts[start + i].z;
+        if (!fq_is_zero(z)) {
+            prod = fq_mont_mul(prod, z);
+        }
+    }
+    GpuU256 inv = fq_inv(prod);
+    for (int i = int(len) - 1; i >= 0; --i) {
+        uint idx = start + uint(i);
+        GpuG1Proj p = pts[idx];
+        GpuG1Affine a;
+        if (fq_is_zero(p.z)) {
+            a.x = fq_zero();
+            a.y = fq_zero();
+            a.infinity = 1u;
+        } else {
+            GpuU256 z_inv = fq_mont_mul(inv, prefix[i]);
+            inv = fq_mont_mul(inv, p.z);
+            GpuU256 z2 = fq_mont_sqr(z_inv);
+            a.x = fq_mont_mul(p.x, z2);
+            a.y = fq_mont_mul(p.y, fq_mont_mul(z2, z_inv));
+            a.infinity = 0u;
+        }
+        a._pad = 0u;
+        out_aff[idx] = a;
+    }
+}
+
+// Prepare [x1, y2 - y1] per G1 triple for Koshelev on-GPU compression.
+kernel void g1_koshelev_comp_prep(
+    device const GpuG1Affine* pts [[buffer(0)]],
+    device GpuU256* inv_buf [[buffer(1)]],
+    constant uint& num_records [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_records) return;
+    GpuG1Affine p1 = pts[gid * 3u];
+    GpuG1Affine p2 = pts[gid * 3u + 1u];
+    GpuG1Affine p3 = pts[gid * 3u + 2u];
+    if (p1.infinity != 0u || p2.infinity != 0u || p3.infinity != 0u) {
+        inv_buf[gid * 2u] = fq_zero();
+        inv_buf[gid * 2u + 1u] = fq_zero();
+        return;
+    }
+    GpuU256 dy21 = fq_sub(p2.y, p1.y);
+    if (fq_is_zero(p1.x) || fq_is_zero(p1.y) || fq_is_zero(dy21)) {
+        inv_buf[gid * 2u] = fq_zero();
+        inv_buf[gid * 2u + 1u] = fq_zero();
+        return;
+    }
+    inv_buf[gid * 2u] = p1.x;
+    inv_buf[gid * 2u + 1u] = dy21;
+}
+
+// Encode 96-byte Koshelev G1 triples directly on GPU (with self-framing fallback).
+kernel void g1_koshelev_comp_encode(
+    device const GpuG1Affine* pts [[buffer(0)]],
+    device const GpuU256* inv_buf [[buffer(1)]],
+    device uchar* out_records [[buffer(2)]],
+    constant uint& num_records [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_records) return;
+    device uchar* rec = out_records + gid * 96u;
+    GpuG1Affine p1 = pts[gid * 3u];
+    GpuG1Affine p2 = pts[gid * 3u + 1u];
+    GpuG1Affine p3 = pts[gid * 3u + 2u];
+    GpuU256 inv_x1 = inv_buf[gid * 2u];
+    GpuU256 inv_dy21 = inv_buf[gid * 2u + 1u];
+
+    if (fq_is_zero(inv_x1) || fq_is_zero(inv_dy21)) {
+        write_g1_compressed_inline(p1, rec);
+        write_g1_compressed_inline(p2, rec + 32u);
+        write_g1_compressed_inline(p3, rec + 64u);
+        return;
+    }
+
+    GpuU256 one = fq_one();
+    GpuU256 u2 = fq_mont_mul(p2.x, inv_x1);
+    GpuU256 u3 = fq_mont_mul(p3.x, inv_x1);
+    GpuU256 s = fq_mont_mul(fq_sub(p3.y, p1.y), inv_dy21);
+
+    GpuU256 B = fq_sub(fq_mont_mul(fq_mont_sqr(u2), u2), one);
+    GpuU256 A = fq_sub(fq_mont_mul(fq_mont_sqr(u3), u3), one);
+    GpuU256 s2 = fq_mont_sqr(s);
+    GpuU256 D = fq_sub(A, fq_mont_mul(s2, B));
+    GpuU256 Rn = fq_dbl(fq_dbl(fq_mont_mul(fq_mont_mul(s, fq_sub(one, s)), fq_sub(fq_mont_mul(s, B), A))));
+    GpuU256 M = fq_mont_mul(fq_mont_sqr(Rn), fq_sub(fq_mont_sqr(D), Rn));
+    if (fq_is_zero(D) || fq_is_zero(M)) {
+        write_g1_compressed_inline(p1, rec);
+        write_g1_compressed_inline(p2, rec + 32u);
+        write_g1_compressed_inline(p3, rec + 64u);
+        return;
+    }
+
+    uint k = fq_sixth_root_rank(fq_mont_mul(p1.y, inv_x1));
+    write_u256_le_bytes(fq_from_mont(u2), rec);
+    write_u256_le_bytes(fq_from_mont(u3), rec + 32u);
+    write_u256_le_bytes(fq_from_mont(s), rec + 64u);
+    rec[31] |= 0xc0u;
+    rec[63] |= uchar((k & 3u) << 6u);
+    rec[95] |= uchar(((k >> 2u) & 1u) << 6u);
+}
+
+// Normalize GpuG2Proj -> GpuG2Affine in chunks of 32 (1 fq2_inv per 32 points).
+kernel void g2_proj_to_affine_chunk(
+    device const GpuG2Proj* pts [[buffer(0)]],
+    device GpuG2Affine* out_aff [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    constexpr uint CHUNK = 32u;
+    uint start = gid * CHUNK;
+    if (start >= count) return;
+    uint len = min(CHUNK, count - start);
+
+    GpuFq2 prefix[CHUNK];
+    GpuFq2 prod = fq2_one();
+    for (uint i = 0u; i < len; ++i) {
+        prefix[i] = prod;
+        GpuFq2 z = pts[start + i].z;
+        if (!fq2_is_zero(z)) {
+            prod = fq2_mul(prod, z);
+        }
+    }
+    GpuFq2 inv = fq2_inv(prod);
+    for (int i = int(len) - 1; i >= 0; --i) {
+        uint idx = start + uint(i);
+        GpuG2Proj p = pts[idx];
+        GpuG2Affine a;
+        if (fq2_is_zero(p.z)) {
+            a.x = fq2_zero();
+            a.y = fq2_zero();
+            a.infinity = 1u;
+        } else {
+            GpuFq2 z_inv = fq2_mul(inv, prefix[i]);
+            inv = fq2_mul(inv, p.z);
+            GpuFq2 z2 = fq2_sqr(z_inv);
+            a.x = fq2_mul(p.x, z2);
+            a.y = fq2_mul(p.y, fq2_mul(z2, z_inv));
+            a.infinity = 0u;
+        }
+        a._pad = 0u;
+        out_aff[idx] = a;
+    }
+}
+
+// Prepare [x0, y0] per G2 point for Koshelev on-GPU compression.
+kernel void g2_koshelev_comp_prep(
+    device const GpuG2Affine* pts [[buffer(0)]],
+    device GpuU256* inv_buf [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    GpuG2Affine p = pts[gid];
+    if (p.infinity != 0u || fq_is_zero(p.x.c0) || fq_is_zero(p.y.c0)) {
+        inv_buf[gid * 2u] = fq_zero();
+        inv_buf[gid * 2u + 1u] = fq_zero();
+        return;
+    }
+    inv_buf[gid * 2u] = p.x.c0;
+    inv_buf[gid * 2u + 1u] = p.y.c0;
+}
+
+// Encode 64-byte Koshelev G2 records directly on GPU (with self-framing fallback).
+kernel void g2_koshelev_comp_encode(
+    device const GpuG2Affine* pts [[buffer(0)]],
+    device const GpuU256* inv_buf [[buffer(1)]],
+    device uchar* out_records [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    device uchar* rec = out_records + gid * 64u;
+    GpuG2Affine p = pts[gid];
+    GpuU256 inv_x0 = inv_buf[gid * 2u];
+    GpuU256 inv_y0 = inv_buf[gid * 2u + 1u];
+
+    if (fq_is_zero(inv_x0) || fq_is_zero(inv_y0)) {
+        write_g2_compressed_inline(p, rec);
+        return;
+    }
+
+    GpuU256 one = fq_one();
+    GpuU256 three = fq_add(fq_dbl(one), one);
+    GpuU256 alpha = fq_mont_mul(p.x.c1, inv_x0);
+    GpuU256 beta = fq_mont_mul(p.y.c1, inv_y0);
+
+    GpuU256 omb2 = fq_sub(one, fq_mont_sqr(beta));
+    GpuU256 A0 = fq_sub(fq_mul9(omb2), fq_dbl(beta));
+    GpuU256 A1 = fq_add(omb2, fq_mul18(beta));
+    GpuU256 a2 = fq_mont_sqr(alpha);
+    GpuU256 c0 = fq_sub(one, fq_add(fq_dbl(a2), a2));
+    GpuU256 c1 = fq_mont_mul(alpha, fq_sub(three, a2));
+    GpuU256 B0 = fq_sub(fq_mul9(c0), c1);
+    GpuU256 B1 = fq_add(c0, fq_mul9(c1));
+    GpuU256 diff = fq_sub(fq_mont_mul(A0, B1), fq_mont_mul(A1, B0));
+    GpuU256 B1_3 = fq_mont_mul(fq_mont_sqr(B1), B1);
+    GpuU256 M = fq_mont_mul(fq_mont_mul(fq_mont_sqr(A1), diff), B1_3);
+    GpuU256 D = fq_mont_mul(B1, M);
+    if (fq_is_zero(D)) {
+        write_g2_compressed_inline(p, rec);
+        return;
+    }
+
+    uint k = fq_sixth_root_rank(fq_mont_mul(p.y.c0, inv_x0));
+    write_u256_le_bytes(fq_from_mont(alpha), rec);
+    write_u256_le_bytes(fq_from_mont(beta), rec + 32u);
+    rec[31] |= uchar(0x80u | ((k & 1u) << 6u));
+    rec[63] |= uchar(((k >> 1u) & 3u) << 6u);
+}
+
+// ============================================================================
+// True Batched-Affine 16-bit Signed Booth G1 Fixed-Base on Metal GPU
+// (2 muls + 1 sqr per window + shared 32-way Montgomery batch inversion)
+// ============================================================================
+
+inline void booth16_digit(
+    GpuU256 s,
+    uint w,
+    uchar carry_in,
+    thread uint& mag_out,
+    thread bool& neg_out,
+    thread uchar& carry_out
+) {
+    uint limb_idx = w >> 1u;
+    uint u_i = ((w & 1u) == 0u) ? (s.limbs[limb_idx] & 0xffffu) : (s.limbs[limb_idx] >> 16u);
+    uint val = u_i + uint(carry_in);
+    if (val > 32768u) {
+        mag_out = 65536u - val;
+        neg_out = true;
+        carry_out = 1u;
+    } else {
+        mag_out = val;
+        neg_out = false;
+        carry_out = 0u;
+    }
+}
+
+kernel void g1_enc16_aff_init(
+    device const GpuU256* scalars [[buffer(0)]],
+    device const GpuG1Affine* table [[buffer(1)]],
+    device GpuG1Affine* acc [[buffer(2)]],
+    device uchar* carries [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    uint mag;
+    bool neg;
+    uchar carry_out;
+    booth16_digit(scalars[gid], 0u, 0u, mag, neg, carry_out);
+    carries[gid] = carry_out;
+    if (mag == 0u) {
+        GpuG1Affine inf;
+        inf.x = fq_zero();
+        inf.y = fq_zero();
+        inf.infinity = 1u;
+        inf._pad = 0u;
+        acc[gid] = inf;
+    } else {
+        GpuG1Affine pt = table[mag - 1u];
+        if (neg) {
+            pt.y = fq_neg(pt.y);
+        }
+        pt.infinity = 0u;
+        pt._pad = 0u;
+        acc[gid] = pt;
+    }
+}
+
+kernel void g1_enc16_aff_prep_dx(
+    device const GpuU256* scalars [[buffer(0)]],
+    device const GpuG1Affine* table [[buffer(1)]],
+    device const GpuG1Affine* acc [[buffer(2)]],
+    device const uchar* carries [[buffer(3)]],
+    device GpuU256* dx_buf [[buffer(4)]],
+    constant uint2& params [[buffer(5)]], // x = window, y = count
+    uint gid [[thread_position_in_grid]]
+) {
+    uint w = params.x;
+    uint count = params.y;
+    if (gid >= count) return;
+    uint mag;
+    bool neg;
+    uchar carry_out;
+    booth16_digit(scalars[gid], w, carries[gid], mag, neg, carry_out);
+    if (mag == 0u) {
+        dx_buf[gid] = fq_zero();
+        return;
+    }
+    GpuG1Affine p = acc[gid];
+    if (p.infinity != 0u) {
+        dx_buf[gid] = fq_zero();
+        return;
+    }
+    GpuG1Affine q = table[w * 32768u + (mag - 1u)];
+    if (neg) {
+        q.y = fq_neg(q.y);
+    }
+    if (fq_eq(p.x, q.x)) {
+        if (fq_eq(p.y, q.y)) {
+            dx_buf[gid] = fq_dbl(p.y);
+        } else {
+            dx_buf[gid] = fq_zero();
+        }
+    } else {
+        dx_buf[gid] = fq_sub(q.x, p.x);
+    }
+}
+
+kernel void g1_enc16_aff_add(
+    device const GpuU256* scalars [[buffer(0)]],
+    device const GpuG1Affine* table [[buffer(1)]],
+    device GpuG1Affine* acc [[buffer(2)]],
+    device uchar* carries [[buffer(3)]],
+    device const GpuU256* dx_inv_buf [[buffer(4)]],
+    constant uint2& params [[buffer(5)]], // x = window, y = count
+    uint gid [[thread_position_in_grid]]
+) {
+    uint w = params.x;
+    uint count = params.y;
+    if (gid >= count) return;
+    uint mag;
+    bool neg;
+    uchar carry_out;
+    booth16_digit(scalars[gid], w, carries[gid], mag, neg, carry_out);
+    carries[gid] = carry_out;
+    if (mag == 0u) return;
+
+    GpuG1Affine q = table[w * 32768u + (mag - 1u)];
+    if (neg) {
+        q.y = fq_neg(q.y);
+    }
+    q.infinity = 0u;
+    q._pad = 0u;
+
+    GpuG1Affine p = acc[gid];
+    if (p.infinity != 0u) {
+        acc[gid] = q;
+        return;
+    }
+
+    GpuU256 inv = dx_inv_buf[gid];
+    if (fq_eq(p.x, q.x)) {
+        if (!fq_eq(p.y, q.y) || fq_is_zero(inv)) {
+            GpuG1Affine inf;
+            inf.x = fq_zero();
+            inf.y = fq_zero();
+            inf.infinity = 1u;
+            inf._pad = 0u;
+            acc[gid] = inf;
+            return;
+        }
+        GpuU256 x2 = fq_mont_sqr(p.x);
+        GpuU256 num = fq_add(fq_dbl(x2), x2);
+        GpuU256 lam = fq_mont_mul(num, inv);
+        GpuU256 x3 = fq_sub(fq_mont_sqr(lam), fq_dbl(p.x));
+        GpuU256 y3 = fq_sub(fq_mont_mul(lam, fq_sub(p.x, x3)), p.y);
+        GpuG1Affine res;
+        res.x = x3;
+        res.y = y3;
+        res.infinity = 0u;
+        res._pad = 0u;
+        acc[gid] = res;
+        return;
+    }
+
+    GpuU256 lam = fq_mont_mul(fq_sub(q.y, p.y), inv);
+    GpuU256 x3 = fq_sub(fq_sub(fq_mont_sqr(lam), p.x), q.x);
+    GpuU256 y3 = fq_sub(fq_mont_mul(lam, fq_sub(p.x, x3)), p.y);
+    GpuG1Affine res;
+    res.x = x3;
+    res.y = y3;
+    res.infinity = 0u;
+    res._pad = 0u;
+    acc[gid] = res;
+}
+
+kernel void g1_affine_compress_batch(
+    device const GpuG1Affine* pts [[buffer(0)]],
+    device uchar* out_bytes [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    write_g1_compressed_inline(pts[gid], out_bytes + gid * 32u);
 }

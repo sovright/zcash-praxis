@@ -58,6 +58,17 @@ pub(crate) struct MetalContext {
     g1_koshelev_prep_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     fq_batch_inv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g1_koshelev_decomp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g2_koshelev_prep_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g2_koshelev_decomp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_proj_to_aff_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_koshelev_comp_prep_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_koshelev_comp_encode_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g2_proj_to_aff_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g2_koshelev_comp_prep_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g2_koshelev_comp_encode_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_enc16_aff_init_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_enc16_aff_prep_dx_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    g1_enc16_aff_add_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g1_msm_buckets_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     kangaroo_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     xtr_baby_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -160,6 +171,41 @@ fn write_buffer_slice<T: Pod>(buf: &ProtocolObject<dyn MTLBuffer>, slice: &[T]) 
     true
 }
 
+fn encode_pass_1d(
+    cmd: &ProtocolObject<dyn MTLCommandBuffer>,
+    pso: &ProtocolObject<dyn MTLComputePipelineState>,
+    count: usize,
+    buffers: &[(&ProtocolObject<dyn MTLBuffer>, usize)],
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let Some(enc) = cmd.computeCommandEncoder() else {
+        return false;
+    };
+    enc.setComputePipelineState(pso);
+    for &(buf, idx) in buffers {
+        // SAFETY: `buf` remains retained by caller across `waitUntilCompleted`, `offset == 0`,
+        // and `idx` matches the kernel's `[[buffer(idx)]]` binding.
+        unsafe { enc.setBuffer_offset_atIndex(Some(buf), 0, idx) };
+    }
+    let max_tg = pso.maxTotalThreadsPerThreadgroup().clamp(1, 256);
+    enc.dispatchThreads_threadsPerThreadgroup(
+        MTLSize {
+            width: count,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: count.clamp(1, max_tg),
+            height: 1,
+            depth: 1,
+        },
+    );
+    enc.endEncoding();
+    true
+}
+
 fn dispatch_1d(
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     pso: &ProtocolObject<dyn MTLComputePipelineState>,
@@ -228,6 +274,20 @@ impl MetalContext {
         let fq_batch_inv_pso = compile_pso(&device, &library, "fq_batch_inv_32")?;
         let g1_koshelev_decomp_pso =
             compile_pso(&device, &library, "g1_koshelev_decompress_batch")?;
+        let g2_koshelev_prep_pso = compile_pso(&device, &library, "g2_koshelev_prep_d")?;
+        let g2_koshelev_decomp_pso =
+            compile_pso(&device, &library, "g2_koshelev_decompress_batch")?;
+        let g1_proj_to_aff_pso = compile_pso(&device, &library, "g1_proj_to_affine_chunk")?;
+        let g1_koshelev_comp_prep_pso = compile_pso(&device, &library, "g1_koshelev_comp_prep")?;
+        let g1_koshelev_comp_encode_pso =
+            compile_pso(&device, &library, "g1_koshelev_comp_encode")?;
+        let g2_proj_to_aff_pso = compile_pso(&device, &library, "g2_proj_to_affine_chunk")?;
+        let g2_koshelev_comp_prep_pso = compile_pso(&device, &library, "g2_koshelev_comp_prep")?;
+        let g2_koshelev_comp_encode_pso =
+            compile_pso(&device, &library, "g2_koshelev_comp_encode")?;
+        let g1_enc16_aff_init_pso = compile_pso(&device, &library, "g1_enc16_aff_init")?;
+        let g1_enc16_aff_prep_dx_pso = compile_pso(&device, &library, "g1_enc16_aff_prep_dx")?;
+        let g1_enc16_aff_add_pso = compile_pso(&device, &library, "g1_enc16_aff_add")?;
         let g1_msm_buckets_pso = compile_pso(&device, &library, "g1_msm_buckets")?;
         let kangaroo_pso = compile_pso(&device, &library, "kangaroo_step")?;
         let xtr_baby_pso = compile_pso(&device, &library, "xtr_trace_baby_steps")?;
@@ -256,6 +316,17 @@ impl MetalContext {
             g1_koshelev_prep_pso,
             fq_batch_inv_pso,
             g1_koshelev_decomp_pso,
+            g2_koshelev_prep_pso,
+            g2_koshelev_decomp_pso,
+            g1_proj_to_aff_pso,
+            g1_koshelev_comp_prep_pso,
+            g1_koshelev_comp_encode_pso,
+            g2_proj_to_aff_pso,
+            g2_koshelev_comp_prep_pso,
+            g2_koshelev_comp_encode_pso,
+            g1_enc16_aff_init_pso,
+            g1_enc16_aff_prep_dx_pso,
+            g1_enc16_aff_add_pso,
             g1_msm_buckets_pso,
             kangaroo_pso,
             xtr_baby_pso,
@@ -1121,6 +1192,696 @@ impl MetalContext {
             return None;
         }
         read_buffer_slice::<GpuG1Affine>(&out_buf, num_pts)
+    }
+
+    /// Batch-decompress 64-byte Koshelev BN254 `G2` records on Metal GPU in a single
+    /// 3-pass command buffer (prep D -> batch invert -> 1-thread-per-point sixth root).
+    pub(crate) fn g2_koshelev_decompress_batch(&self, in_records: &[u8]) -> Option<Vec<GpuG2Affine>> {
+        if in_records.is_empty() {
+            return Some(Vec::new());
+        }
+        if !in_records.len().is_multiple_of(64) {
+            return None;
+        }
+        let count = in_records.len() / 64;
+        let in_buf = new_shared_buffer_from_slice(&self.device, in_records)?;
+        let d_bytes = count.checked_mul(std::mem::size_of::<GpuU256>())?;
+        let d_buf = new_shared_buffer_len(&self.device, d_bytes)?;
+        let out_bytes = count.checked_mul(std::mem::size_of::<GpuG2Affine>())?;
+        let out_buf = new_shared_buffer_len(&self.device, out_bytes)?;
+        let cnt_buf = new_shared_buffer_from_slice(&self.device, &[count as u32])?;
+        let cmd = self.queue.commandBuffer()?;
+
+        if !encode_pass_1d(
+            &cmd,
+            &self.g2_koshelev_prep_pso,
+            count,
+            &[
+                (in_buf.as_ref(), 0),
+                (d_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.fq_batch_inv_pso,
+            count.div_ceil(32),
+            &[(d_buf.as_ref(), 0), (cnt_buf.as_ref(), 1)],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_koshelev_decomp_pso,
+            count,
+            &[
+                (in_buf.as_ref(), 0),
+                (d_buf.as_ref(), 1),
+                (out_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) {
+            return None;
+        }
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() != MTLCommandBufferStatus::Completed || cmd.error().is_some() {
+            return None;
+        }
+        read_buffer_slice::<GpuG2Affine>(&out_buf, count)
+    }
+
+    /// Encode `3 * num_records` `G1` scalars directly into `96 * num_records` bytes of
+    /// Koshelev 3-point records in a single Metal command buffer (zero CPU round-trip).
+    pub(crate) fn batch_enc1_koshelev(&self, scalars: &[GpuU256], out_records: &mut [u8]) -> bool {
+        let count = scalars.len();
+        if count == 0 {
+            return true;
+        }
+        if !count.is_multiple_of(3) || out_records.len() != count * 32 {
+            return false;
+        }
+        let num_records = count / 3;
+        let Some(table_buf) = (if count >= 2048 {
+            self.g1_table16_buffer()
+        } else {
+            self.g1_table_buffer()
+        }) else {
+            return false;
+        };
+        let enc_pso = if count >= 2048 {
+            &self.enc1_16_pso
+        } else {
+            &self.enc1_pso
+        };
+        let Some(scalars_buf) = new_shared_buffer_from_slice(&self.device, scalars) else {
+            return false;
+        };
+        let Some(proj_buf) =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG1Proj>())
+        else {
+            return false;
+        };
+        let Some(aff_buf) =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG1Affine>())
+        else {
+            return false;
+        };
+        let inv_count = num_records * 2;
+        let Some(inv_buf) =
+            new_shared_buffer_len(&self.device, inv_count * std::mem::size_of::<GpuU256>())
+        else {
+            return false;
+        };
+        let Some(out_buf) = new_shared_buffer_len(&self.device, out_records.len()) else {
+            return false;
+        };
+        let Some(cnt_buf) = new_shared_buffer_from_slice(&self.device, &[count as u32]) else {
+            return false;
+        };
+        let Some(nr_buf) = new_shared_buffer_from_slice(&self.device, &[num_records as u32]) else {
+            return false;
+        };
+        let Some(inv_cnt_buf) = new_shared_buffer_from_slice(&self.device, &[inv_count as u32])
+        else {
+            return false;
+        };
+        let Some(cmd) = self.queue.commandBuffer() else {
+            return false;
+        };
+
+        if !encode_pass_1d(
+            &cmd,
+            enc_pso,
+            count,
+            &[
+                (scalars_buf.as_ref(), 0),
+                (table_buf, 1),
+                (proj_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g1_proj_to_aff_pso,
+            count.div_ceil(64),
+            &[
+                (proj_buf.as_ref(), 0),
+                (aff_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g1_koshelev_comp_prep_pso,
+            num_records,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (nr_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.fq_batch_inv_pso,
+            inv_count.div_ceil(32),
+            &[(inv_buf.as_ref(), 0), (inv_cnt_buf.as_ref(), 1)],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g1_koshelev_comp_encode_pso,
+            num_records,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (out_buf.as_ref(), 2),
+                (nr_buf.as_ref(), 3),
+            ],
+        ) {
+            return false;
+        }
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() != MTLCommandBufferStatus::Completed || cmd.error().is_some() {
+            return false;
+        }
+        let src_ptr = out_buf.contents().as_ptr().cast::<u8>();
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, out_records.len()) };
+        out_records.copy_from_slice(src);
+        true
+    }
+
+    /// Encode `count` `G2` scalars directly into `64 * count` bytes of Koshelev `G2`
+    /// sixth-root records in a single Metal command buffer (zero CPU round-trip).
+    pub(crate) fn batch_enc2_koshelev(&self, scalars: &[GpuU256], out_records: &mut [u8]) -> bool {
+        let count = scalars.len();
+        if count == 0 {
+            return true;
+        }
+        if out_records.len() != count * 64 {
+            return false;
+        }
+        let Some(table_buf) = (if count >= 2048 {
+            self.g2_table14_buffer()
+        } else {
+            self.g2_table_buffer()
+        }) else {
+            return false;
+        };
+        let enc_pso = if count >= 2048 {
+            &self.enc2_14_pso
+        } else {
+            &self.enc2_pso
+        };
+        let Some(scalars_buf) = new_shared_buffer_from_slice(&self.device, scalars) else {
+            return false;
+        };
+        let Some(proj_buf) =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG2Proj>())
+        else {
+            return false;
+        };
+        let Some(aff_buf) =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG2Affine>())
+        else {
+            return false;
+        };
+        let inv_count = count * 2;
+        let Some(inv_buf) =
+            new_shared_buffer_len(&self.device, inv_count * std::mem::size_of::<GpuU256>())
+        else {
+            return false;
+        };
+        let Some(out_buf) = new_shared_buffer_len(&self.device, out_records.len()) else {
+            return false;
+        };
+        let Some(cnt_buf) = new_shared_buffer_from_slice(&self.device, &[count as u32]) else {
+            return false;
+        };
+        let Some(inv_cnt_buf) = new_shared_buffer_from_slice(&self.device, &[inv_count as u32])
+        else {
+            return false;
+        };
+        let Some(cmd) = self.queue.commandBuffer() else {
+            return false;
+        };
+
+        if !encode_pass_1d(
+            &cmd,
+            enc_pso,
+            count,
+            &[
+                (scalars_buf.as_ref(), 0),
+                (table_buf, 1),
+                (proj_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_proj_to_aff_pso,
+            count.div_ceil(32),
+            &[
+                (proj_buf.as_ref(), 0),
+                (aff_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_koshelev_comp_prep_pso,
+            count,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.fq_batch_inv_pso,
+            inv_count.div_ceil(32),
+            &[(inv_buf.as_ref(), 0), (inv_cnt_buf.as_ref(), 1)],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_koshelev_comp_encode_pso,
+            count,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (out_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) {
+            return false;
+        }
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() != MTLCommandBufferStatus::Completed || cmd.error().is_some() {
+            return false;
+        }
+        let src_ptr = out_buf.contents().as_ptr().cast::<u8>();
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, out_records.len()) };
+        out_records.copy_from_slice(src);
+        true
+    }
+
+    /// True batched-affine 16-bit signed Booth `G1` fixed-base encoding on Metal GPU.
+    /// Runs 16 windows of affine additions (2 muls + 1 sqr + 32-way shared `fq_batch_inv_32`)
+    /// inside a single Metal command buffer, producing affine points directly without Z-normalization.
+    pub(crate) fn batch_enc1_affine_gpu(&self, scalars: &[GpuU256]) -> Option<Vec<GpuG1Affine>> {
+        let count = scalars.len();
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let table_buf = self.g1_table16_buffer()?;
+        let scalars_buf = new_shared_buffer_from_slice(&self.device, scalars)?;
+        let acc_buf =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG1Affine>())?;
+        let carries_buf = new_shared_buffer_len(&self.device, count)?;
+        let dx_buf = new_shared_buffer_len(&self.device, std::mem::size_of_val(scalars))?;
+        let cnt_buf = new_shared_buffer_from_slice(&self.device, &[count as u32])?;
+        let mut win_params = Vec::with_capacity(16);
+        for w in 0..16u32 {
+            win_params.push(new_shared_buffer_from_slice(
+                &self.device,
+                &[w, count as u32],
+            )?);
+        }
+        let cmd = self.queue.commandBuffer()?;
+
+        // Window 0: direct signed table load
+        if !encode_pass_1d(
+            &cmd,
+            &self.g1_enc16_aff_init_pso,
+            count,
+            &[
+                (scalars_buf.as_ref(), 0),
+                (table_buf, 1),
+                (acc_buf.as_ref(), 2),
+                (carries_buf.as_ref(), 3),
+                (cnt_buf.as_ref(), 4),
+            ],
+        ) {
+            return None;
+        }
+
+        // Windows 1..16: prep_dx -> fq_batch_inv_32 -> affine add
+        let inv_chunks = count.div_ceil(32);
+        for wp_buf in win_params.iter().skip(1) {
+            let wp = wp_buf.as_ref();
+            if !encode_pass_1d(
+                &cmd,
+                &self.g1_enc16_aff_prep_dx_pso,
+                count,
+                &[
+                    (scalars_buf.as_ref(), 0),
+                    (table_buf, 1),
+                    (acc_buf.as_ref(), 2),
+                    (carries_buf.as_ref(), 3),
+                    (dx_buf.as_ref(), 4),
+                    (wp, 5),
+                ],
+            ) || !encode_pass_1d(
+                &cmd,
+                &self.fq_batch_inv_pso,
+                inv_chunks,
+                &[(dx_buf.as_ref(), 0), (cnt_buf.as_ref(), 1)],
+            ) || !encode_pass_1d(
+                &cmd,
+                &self.g1_enc16_aff_add_pso,
+                count,
+                &[
+                    (scalars_buf.as_ref(), 0),
+                    (table_buf, 1),
+                    (acc_buf.as_ref(), 2),
+                    (carries_buf.as_ref(), 3),
+                    (dx_buf.as_ref(), 4),
+                    (wp, 5),
+                ],
+            ) {
+                return None;
+            }
+        }
+
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        if cmd.status() != MTLCommandBufferStatus::Completed || cmd.error().is_some() {
+            return None;
+        }
+        read_buffer_slice::<GpuG1Affine>(&acc_buf, count)
+    }
+
+    /// Submit an asynchronous GPU `G1` compressed-encoding command buffer (returns immediately
+    /// after `cmd.commit()` so the caller can overlap CPU work before calling `wait_into`).
+    pub(crate) fn submit_enc1_compressed_async(
+        &self,
+        scalars: &[GpuU256],
+    ) -> Option<MetalAsyncBytesJob> {
+        let count = scalars.len();
+        if count == 0 {
+            return None;
+        }
+        let table_buf = if count >= 2048 {
+            self.g1_table16_buffer()?
+        } else {
+            self.g1_table_buffer()?
+        };
+        let enc_pso = if count >= 2048 {
+            &self.enc1_16_pso
+        } else {
+            &self.enc1_pso
+        };
+        let scalars_buf = new_shared_buffer_from_slice(&self.device, scalars)?;
+        let proj_buf =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG1Proj>())?;
+        let byte_len = count * 32;
+        let out_buf = new_shared_buffer_len(&self.device, byte_len)?;
+        let cnt_buf = new_shared_buffer_from_slice(&self.device, &[count as u32])?;
+        let cmd = self.queue.commandBuffer()?;
+        if !encode_pass_1d(
+            &cmd,
+            enc_pso,
+            count,
+            &[
+                (scalars_buf.as_ref(), 0),
+                (table_buf, 1),
+                (proj_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g1_norm_comp_pso,
+            count.div_ceil(64),
+            &[
+                (proj_buf.as_ref(), 0),
+                (out_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) {
+            return None;
+        }
+        cmd.commit();
+        Some(MetalAsyncBytesJob {
+            cmd,
+            out_buf,
+            byte_len,
+            _keepalive: vec![scalars_buf, proj_buf, cnt_buf],
+        })
+    }
+
+    /// Submit an asynchronous GPU `G2` compressed-encoding command buffer (returns immediately
+    /// after `cmd.commit()` so the caller can overlap CPU work before calling `wait_into`).
+    pub(crate) fn submit_enc2_compressed_async(
+        &self,
+        scalars: &[GpuU256],
+    ) -> Option<MetalAsyncBytesJob> {
+        let count = scalars.len();
+        if count == 0 {
+            return None;
+        }
+        let table_buf = if count >= 2048 {
+            self.g2_table14_buffer()?
+        } else {
+            self.g2_table_buffer()?
+        };
+        let enc_pso = if count >= 2048 {
+            &self.enc2_14_pso
+        } else {
+            &self.enc2_pso
+        };
+        let scalars_buf = new_shared_buffer_from_slice(&self.device, scalars)?;
+        let proj_buf =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG2Proj>())?;
+        let byte_len = count * 64;
+        let out_buf = new_shared_buffer_len(&self.device, byte_len)?;
+        let cnt_buf = new_shared_buffer_from_slice(&self.device, &[count as u32])?;
+        let cmd = self.queue.commandBuffer()?;
+        if !encode_pass_1d(
+            &cmd,
+            enc_pso,
+            count,
+            &[
+                (scalars_buf.as_ref(), 0),
+                (table_buf, 1),
+                (proj_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_norm_comp_pso,
+            count.div_ceil(32),
+            &[
+                (proj_buf.as_ref(), 0),
+                (out_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) {
+            return None;
+        }
+        cmd.commit();
+        Some(MetalAsyncBytesJob {
+            cmd,
+            out_buf,
+            byte_len,
+            _keepalive: vec![scalars_buf, proj_buf, cnt_buf],
+        })
+    }
+
+    /// Submit an asynchronous GPU `G1` Koshelev 3-point encode+compress command buffer.
+    pub(crate) fn submit_enc1_koshelev_async(
+        &self,
+        scalars: &[GpuU256],
+    ) -> Option<MetalAsyncBytesJob> {
+        let count = scalars.len();
+        if count == 0 || !count.is_multiple_of(3) {
+            return None;
+        }
+        let num_records = count / 3;
+        let table_buf = if count >= 2048 {
+            self.g1_table16_buffer()?
+        } else {
+            self.g1_table_buffer()?
+        };
+        let enc_pso = if count >= 2048 {
+            &self.enc1_16_pso
+        } else {
+            &self.enc1_pso
+        };
+        let scalars_buf = new_shared_buffer_from_slice(&self.device, scalars)?;
+        let proj_buf =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG1Proj>())?;
+        let aff_buf =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG1Affine>())?;
+        let inv_count = num_records * 2;
+        let inv_buf =
+            new_shared_buffer_len(&self.device, inv_count * std::mem::size_of::<GpuU256>())?;
+        let byte_len = count * 32;
+        let out_buf = new_shared_buffer_len(&self.device, byte_len)?;
+        let cnt_buf = new_shared_buffer_from_slice(&self.device, &[count as u32])?;
+        let nr_buf = new_shared_buffer_from_slice(&self.device, &[num_records as u32])?;
+        let inv_cnt_buf = new_shared_buffer_from_slice(&self.device, &[inv_count as u32])?;
+        let cmd = self.queue.commandBuffer()?;
+
+        if !encode_pass_1d(
+            &cmd,
+            enc_pso,
+            count,
+            &[
+                (scalars_buf.as_ref(), 0),
+                (table_buf, 1),
+                (proj_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g1_proj_to_aff_pso,
+            count.div_ceil(64),
+            &[
+                (proj_buf.as_ref(), 0),
+                (aff_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g1_koshelev_comp_prep_pso,
+            num_records,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (nr_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.fq_batch_inv_pso,
+            inv_count.div_ceil(32),
+            &[(inv_buf.as_ref(), 0), (inv_cnt_buf.as_ref(), 1)],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g1_koshelev_comp_encode_pso,
+            num_records,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (out_buf.as_ref(), 2),
+                (nr_buf.as_ref(), 3),
+            ],
+        ) {
+            return None;
+        }
+        cmd.commit();
+        Some(MetalAsyncBytesJob {
+            cmd,
+            out_buf,
+            byte_len,
+            _keepalive: vec![scalars_buf, proj_buf, aff_buf, inv_buf, cnt_buf, nr_buf, inv_cnt_buf],
+        })
+    }
+
+    /// Submit an asynchronous GPU `G2` Koshelev 64-byte encode+compress command buffer.
+    pub(crate) fn submit_enc2_koshelev_async(
+        &self,
+        scalars: &[GpuU256],
+    ) -> Option<MetalAsyncBytesJob> {
+        let count = scalars.len();
+        if count == 0 {
+            return None;
+        }
+        let table_buf = if count >= 2048 {
+            self.g2_table14_buffer()?
+        } else {
+            self.g2_table_buffer()?
+        };
+        let enc_pso = if count >= 2048 {
+            &self.enc2_14_pso
+        } else {
+            &self.enc2_pso
+        };
+        let scalars_buf = new_shared_buffer_from_slice(&self.device, scalars)?;
+        let proj_buf =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG2Proj>())?;
+        let aff_buf =
+            new_shared_buffer_len(&self.device, count * std::mem::size_of::<GpuG2Affine>())?;
+        let inv_count = count * 2;
+        let inv_buf =
+            new_shared_buffer_len(&self.device, inv_count * std::mem::size_of::<GpuU256>())?;
+        let byte_len = count * 64;
+        let out_buf = new_shared_buffer_len(&self.device, byte_len)?;
+        let cnt_buf = new_shared_buffer_from_slice(&self.device, &[count as u32])?;
+        let inv_cnt_buf = new_shared_buffer_from_slice(&self.device, &[inv_count as u32])?;
+        let cmd = self.queue.commandBuffer()?;
+
+        if !encode_pass_1d(
+            &cmd,
+            enc_pso,
+            count,
+            &[
+                (scalars_buf.as_ref(), 0),
+                (table_buf, 1),
+                (proj_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_proj_to_aff_pso,
+            count.div_ceil(32),
+            &[
+                (proj_buf.as_ref(), 0),
+                (aff_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_koshelev_comp_prep_pso,
+            count,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (cnt_buf.as_ref(), 2),
+            ],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.fq_batch_inv_pso,
+            inv_count.div_ceil(32),
+            &[(inv_buf.as_ref(), 0), (inv_cnt_buf.as_ref(), 1)],
+        ) || !encode_pass_1d(
+            &cmd,
+            &self.g2_koshelev_comp_encode_pso,
+            count,
+            &[
+                (aff_buf.as_ref(), 0),
+                (inv_buf.as_ref(), 1),
+                (out_buf.as_ref(), 2),
+                (cnt_buf.as_ref(), 3),
+            ],
+        ) {
+            return None;
+        }
+        cmd.commit();
+        Some(MetalAsyncBytesJob {
+            cmd,
+            out_buf,
+            byte_len,
+            _keepalive: vec![scalars_buf, proj_buf, aff_buf, inv_buf, cnt_buf, inv_cnt_buf],
+        })
+    }
+}
+
+/// Handle to an in-flight asynchronous Metal command buffer producing `byte_len` output bytes.
+pub(crate) struct MetalAsyncBytesJob {
+    cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    out_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    byte_len: usize,
+    _keepalive: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+}
+
+impl MetalAsyncBytesJob {
+    pub(crate) fn wait_into(self, dst: &mut [u8]) -> bool {
+        if dst.len() != self.byte_len {
+            return false;
+        }
+        self.cmd.waitUntilCompleted();
+        if self.cmd.status() != MTLCommandBufferStatus::Completed || self.cmd.error().is_some() {
+            return false;
+        }
+        let src_ptr = self.out_buf.contents().as_ptr().cast::<u8>();
+        // SAFETY: `waitUntilCompleted` succeeded, `out_buf` uses `StorageModeShared`, and
+        // `out_buf.length() >= self.byte_len == dst.len()`.
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, self.byte_len) };
+        dst.copy_from_slice(src);
+        true
     }
 }
 

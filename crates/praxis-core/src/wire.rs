@@ -740,8 +740,7 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         }
         let triples_len = (self.exps.len() / 3) * 3;
         if triples_len > 0 {
-            let aff = Bn254Groups::batch_enc1_affine(&self.exps[..triples_len]);
-            crate::koshelev::compress_g1_triples_into(&aff, &mut self.out)
+            crate::koshelev::batch_enc1_koshelev_into(&self.exps[..triples_len], &mut self.out)
                 .map_err(|e| PraxisError::EncryptionError(format!("G1 Koshelev failed: {e}")))?;
             self.w
                 .write_all(&self.out)
@@ -824,16 +823,18 @@ struct G2BatchWriter<'a, W: Write> {
     proj: Vec<G2Projective>,
     z: Vec<ark_bn254::Fq2>,
     out: Vec<u8>,
+    koshelev: bool,
 }
 
 impl<'a, W: Write> G2BatchWriter<'a, W> {
-    fn new(w: &'a mut W) -> Self {
+    fn with_koshelev(w: &'a mut W, koshelev: bool) -> Self {
         Self {
             w,
             exps: Vec::new(),
             proj: Vec::new(),
             z: Vec::new(),
             out: Vec::new(),
+            koshelev,
         }
     }
 
@@ -841,13 +842,18 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
         if self.exps.is_empty() {
             return Ok(());
         }
-        Bn254Groups::batch_enc2_compressed_into(
-            &self.exps,
-            &mut self.proj,
-            &mut self.z,
-            &mut self.out,
-        )
-        .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))?;
+        if self.koshelev {
+            crate::koshelev::batch_enc2_koshelev_into(&self.exps, &mut self.out)
+                .map_err(|e| PraxisError::EncryptionError(format!("G2 Koshelev failed: {e}")))?;
+        } else {
+            Bn254Groups::batch_enc2_compressed_into(
+                &self.exps,
+                &mut self.proj,
+                &mut self.z,
+                &mut self.out,
+            )
+            .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))?;
+        }
         self.w
             .write_all(&self.out)
             .map_err(|e| PraxisError::EncryptionError(format!("G2 write failed: {e}")))?;
@@ -1544,13 +1550,48 @@ fn fold_checked_row<P: SWCurveConfig>(
     Ok(acc)
 }
 
+fn deser_g2_chunk_mode(raw: &[u8], koshelev: bool) -> Result<Vec<G2Affine>> {
+    if koshelev {
+        crate::koshelev::decompress_g2(raw, true)
+            .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G2: {e}")))
+    } else {
+        deser_g2_chunk_unchecked(raw)
+    }
+}
+
 fn fold_g2_row<R: Read>(
     r: &mut R,
     x: &[Fr],
     chunk_buf: &mut [u8],
     checker: &mut G2SubgroupChecker,
     skip_subgroup_check: bool,
+    koshelev: bool,
 ) -> Result<G2Projective> {
+    if koshelev {
+        debug_assert!(x.iter().all(|bit| bit.is_zero() || bit.is_one()));
+        let mut acc = G2Projective::zero();
+        for bits in x.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
+            let raw = &mut chunk_buf[..bits.len() * BN254_G2_COMPRESSED_BYTES];
+            r.read_exact(raw)
+                .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
+            let mut selected = Vec::with_capacity(bits.len() * BN254_G2_COMPRESSED_BYTES);
+            for (slot, bit) in raw.chunks_exact(BN254_G2_COMPRESSED_BYTES).zip(bits) {
+                if !bit.is_zero() {
+                    selected.extend_from_slice(slot);
+                }
+            }
+            if !selected.is_empty() {
+                let pts = crate::koshelev::decompress_g2(&selected, true)
+                    .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G2: {e}")))?;
+                if !skip_subgroup_check {
+                    checker.record_slice(&pts);
+                }
+                acc += pts.par_iter().sum::<G2Projective>();
+            }
+        }
+        return Ok(acc);
+    }
+
     #[cfg(feature = "gpu")]
     if x.len() >= PAR_FOLD_THRESHOLD
         && let Some(ctx) = crate::gpu::GpuContext::global()
@@ -1836,7 +1877,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let tau_e1 = coins.s.tau.pow([p.e1 as u64]);
     let tau_u_e1p = coins.s.tau.pow([(p.u * p.e1p) as u64]);
 
-    let mut g2_writer = G2BatchWriter::new(w);
+    let mut g2_writer = G2BatchWriter::with_koshelev(w, koshelev);
     for sector_scale in [Fr::one(), coins.s.alpha] {
         // R1 rows
         let mut tot_r1 = Vec::with_capacity(legs.len());
@@ -2367,6 +2408,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 &mut g2_chunk_buf,
                 &mut g2_checker,
                 skip_g2_sg,
+                koshelev,
             )?);
         }
         let mut r2_x = Vec::with_capacity(legs.len());
@@ -2377,13 +2419,14 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 &mut g2_chunk_buf,
                 &mut g2_checker,
                 skip_g2_sg,
+                koshelev,
             )?);
         }
         if use_complement {
             let tot_bytes = 2 * legs.len() * BN254_G2_COMPRESSED_BYTES;
             g2_raw_buf.resize(tot_bytes, 0);
             r.read_exact(&mut g2_raw_buf[..tot_bytes]).map_err(io_err)?;
-            let tot_pts = deser_g2_chunk_unchecked(&g2_raw_buf[..tot_bytes])?;
+            let tot_pts = deser_g2_chunk_mode(&g2_raw_buf[..tot_bytes], koshelev)?;
             if !skip_g2_sg {
                 g2_checker.record_slice(&tot_pts);
             }
@@ -2407,8 +2450,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             let key_bytes = p.mq * BN254_G2_COMPRESSED_BYTES;
             g2_raw_buf.resize(key_bytes, 0);
             r.read_exact(&mut g2_raw_buf[..key_bytes]).map_err(io_err)?;
-            let key_pts = deser_g2_chunk_unchecked(&g2_raw_buf[..key_bytes])?;
-            g2_checker.record_slice(&key_pts);
+            let key_pts = deser_g2_chunk_mode(&g2_raw_buf[..key_bytes], koshelev)?;
+            if !skip_g2_sg {
+                g2_checker.record_slice(&key_pts);
+            }
             for (j, &pt) in key_pts.iter().enumerate() {
                 if wk.is_one() {
                     qb_key[j] += &pt;
@@ -2430,8 +2475,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 if weights_buf.is_empty() {
                     return Ok(());
                 }
-                let pts = deser_g2_chunk_unchecked(raw)?;
-                checker.record_slice(&pts);
+                let pts = deser_g2_chunk_mode(raw, koshelev)?;
+                if !skip_g2_sg {
+                    checker.record_slice(&pts);
+                }
                 for (j, slot) in qb_other.iter_mut().enumerate().take(p.mq) {
                     col_pts.clear();
                     for c_idx in 0..weights_buf.len() {
@@ -2497,8 +2544,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 if weights_buf.is_empty() {
                     return Ok(());
                 }
-                let pts = deser_g2_chunk_unchecked(raw)?;
-                checker.record_slice(&pts);
+                let pts = deser_g2_chunk_mode(raw, koshelev)?;
+                if !skip_g2_sg {
+                    checker.record_slice(&pts);
+                }
                 for (j, slot) in rb_sum.iter_mut().enumerate().take(p.wr) {
                     col_pts.clear();
                     for c_idx in 0..weights_buf.len() {
@@ -2551,8 +2600,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         let sc_bytes = legs.len() * BN254_G2_COMPRESSED_BYTES;
         g2_raw_buf.resize(sc_bytes, 0);
         r.read_exact(&mut g2_raw_buf[..sc_bytes]).map_err(io_err)?;
-        let sc_aff = deser_g2_chunk_unchecked(&g2_raw_buf[..sc_bytes])?;
-        g2_checker.record_slice(&sc_aff);
+        let sc_aff = deser_g2_chunk_mode(&g2_raw_buf[..sc_bytes], koshelev)?;
+        if !skip_g2_sg {
+            g2_checker.record_slice(&sc_aff);
+        }
 
         // Fold GB and GM directly into acc_gy_g2 via bounded chunked MSM, skipping zero scalars
         let mut acc_gy_g2 = G2Projective::zero();
@@ -2577,8 +2628,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     r.read_exact(&mut g2_raw_buf[old_len..]).map_err(io_err)?;
                     g2_scalars.push(-c);
                     if g2_scalars.len() == DEC_G2_CHUNK_PTS {
-                        let pts = deser_g2_chunk_unchecked(&g2_raw_buf)?;
-                        g2_checker.record_slice(&pts);
+                        let pts = deser_g2_chunk_mode(&g2_raw_buf, koshelev)?;
+                        if !skip_g2_sg {
+                            g2_checker.record_slice(&pts);
+                        }
                         acc_gy_g2 += msm_g2(&pts, &g2_scalars);
                         g2_raw_buf.clear();
                         g2_scalars.clear();
@@ -2586,8 +2639,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 }
             }
             if !g2_scalars.is_empty() {
-                let pts = deser_g2_chunk_unchecked(&g2_raw_buf)?;
-                g2_checker.record_slice(&pts);
+                let pts = deser_g2_chunk_mode(&g2_raw_buf, koshelev)?;
+                if !skip_g2_sg {
+                    g2_checker.record_slice(&pts);
+                }
                 acc_gy_g2 += msm_g2(&pts, &g2_scalars);
                 g2_raw_buf.clear();
                 g2_scalars.clear();

@@ -6,7 +6,7 @@
 //! dispatches to Metal GPU (`ark_bn254_metal::koshelev_decompress_g1_triples`) when the
 //! `gpu` feature is enabled and a Metal device is available.
 
-use ark_bn254::{Fq, G1Affine};
+use ark_bn254::{Fq, Fq2, Fr, G1Affine, G2Affine};
 #[cfg(not(feature = "gpu"))]
 use ark_ec::AffineRepr;
 use ark_ff::{BigInt, Field, One, PrimeField, Zero};
@@ -392,6 +392,299 @@ pub fn decompress_g1_triples(records: &[u8]) -> Result<Vec<G1Affine>, Serializat
                 dst[0] = G1Affine::new_unchecked(x1, y1);
                 dst[1] = G1Affine::new_unchecked(p.u2 * x1, v2 * y1);
                 dst[2] = G1Affine::new_unchecked(p.u3 * x1, v3 * y1);
+            }
+            Ok(())
+        })?;
+
+    Ok(out)
+}
+
+/// Direct fixed-base `G1` scalar encoding into 96-byte Koshelev triples (`3 * k` scalars -> `96 * k` bytes).
+pub fn batch_enc1_koshelev_into(
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    if !scalars.len().is_multiple_of(3) {
+        return Err(SerializationError::InvalidData);
+    }
+    #[cfg(feature = "gpu")]
+    {
+        let backend = crate::gpu::GpuBackend::auto();
+        crate::gpu::batch_enc1_koshelev_into(&backend, scalars, out)
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    {
+        let aff = crate::groups::Bn254Groups::batch_enc1_affine(scalars);
+        compress_g1_triples_into(&aff, out)
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+#[inline]
+fn fq_mul9(a: Fq) -> Fq {
+    let a2 = a + a;
+    let a4 = a2 + a2;
+    let a8 = a4 + a4;
+    a8 + a
+}
+
+#[cfg(not(feature = "gpu"))]
+#[inline]
+fn fq_mul18(a: Fq) -> Fq {
+    let a9 = fq_mul9(a);
+    a9 + a9
+}
+
+#[cfg(not(feature = "gpu"))]
+fn write_fallback_g2(pt: &G2Affine, dst: &mut [u8]) -> Result<(), SerializationError> {
+    let mut slot = &mut dst[..64];
+    pt.serialize_compressed(&mut slot)
+}
+
+/// Compress `G2Affine` points into 64-byte self-framing Koshelev `[Kos21]` sixth-root records.
+pub fn compress_g2_into(pts: &[G2Affine], out: &mut Vec<u8>) -> Result<(), SerializationError> {
+    out.resize(pts.len() * 64, 0);
+    if pts.is_empty() {
+        return Ok(());
+    }
+
+    #[cfg(feature = "gpu")]
+    {
+        let compressed = crate::gpu::koshelev_compress_g2(pts)?;
+        out.copy_from_slice(&compressed);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    {
+        let z1 = zeta6_1();
+        let z2 = zeta6_2();
+        let one = Fq::one();
+        let three = Fq::from(3u64);
+        const CHUNK: usize = 512;
+        out.par_chunks_mut(CHUNK * 64)
+            .zip(pts.par_chunks(CHUNK))
+            .try_for_each(|(out_chunk, pt_chunk)| -> Result<(), SerializationError> {
+                let n = pt_chunk.len();
+                let mut inv_buf = Vec::with_capacity(n * 2);
+                let mut valid = vec![false; n];
+                for i in 0..n {
+                    if let Some((x, y)) = pt_chunk[i].xy()
+                        && !x.c0.is_zero()
+                        && !y.c0.is_zero()
+                    {
+                        valid[i] = true;
+                        inv_buf.push(x.c0);
+                        inv_buf.push(y.c0);
+                    }
+                }
+                batch_inv_serial(&mut inv_buf);
+
+                let mut inv_cursor = 0usize;
+                for i in 0..n {
+                    let rec = &mut out_chunk[i * 64..(i + 1) * 64];
+                    if !valid[i] {
+                        write_fallback_g2(&pt_chunk[i], rec)?;
+                        continue;
+                    }
+                    let inv_x0 = inv_buf[inv_cursor];
+                    let inv_y0 = inv_buf[inv_cursor + 1];
+                    inv_cursor += 2;
+
+                    let (x, y) = pt_chunk[i].xy().unwrap();
+                    let alpha = x.c1 * inv_x0;
+                    let beta = y.c1 * inv_y0;
+
+                    let omb2 = one - beta.square();
+                    let a0 = fq_mul9(omb2) - (beta + beta);
+                    let a1 = omb2 + fq_mul18(beta);
+                    let a2 = alpha.square();
+                    let c0 = one - (a2 + a2 + a2);
+                    let c1 = alpha * (three - a2);
+                    let b0 = fq_mul9(c0) - c1;
+                    let b1 = c0 + fq_mul9(c1);
+                    let diff = a0 * b1 - a1 * b0;
+                    let b1_3 = b1.square() * b1;
+                    let m = (a1.square() * diff) * b1_3;
+                    let d = b1 * m;
+                    if d.is_zero() {
+                        write_fallback_g2(&pt_chunk[i], rec)?;
+                        continue;
+                    }
+
+                    let k = sixth_root_rank(y.c0 * inv_x0, z1, z2);
+                    write_fq_le(alpha, &mut rec[0..32]);
+                    write_fq_le(beta, &mut rec[32..64]);
+                    rec[31] |= 0x80 | ((k & 1) << 6);
+                    rec[63] |= ((k >> 1) & 3) << 6;
+                }
+                Ok(())
+            })
+    }
+}
+
+/// Direct fixed-base `G2` scalar encoding into 64-byte Koshelev `G2` records (`k` scalars -> `64 * k` bytes).
+pub fn batch_enc2_koshelev_into(
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    #[cfg(feature = "gpu")]
+    {
+        let backend = crate::gpu::GpuBackend::auto();
+        crate::gpu::batch_enc2_koshelev_into(&backend, scalars, out)
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    {
+        let aff = crate::groups::Bn254Groups::batch_enc2_affine(scalars);
+        compress_g2_into(&aff, out)
+    }
+}
+
+/// Decompress `64 * k` bytes of Koshelev `G2` records (1 sixth root in `Fq` per point,
+/// subgroup check deferred to caller's batched `G2SubgroupChecker` when `skip_subgroup_check` is true).
+pub fn decompress_g2(
+    records: &[u8],
+    skip_subgroup_check: bool,
+) -> Result<Vec<G2Affine>, SerializationError> {
+    if !records.len().is_multiple_of(64) {
+        return Err(SerializationError::InvalidData);
+    }
+    let count = records.len() / 64;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    #[cfg(feature = "gpu")]
+    if let Some(ctx) = crate::gpu::GpuContext::global() {
+        let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+        return crate::gpu::koshelev_decompress_g2(&backend, records, skip_subgroup_check);
+    }
+
+    let z1 = zeta6_1();
+    let z2 = zeta6_2();
+    let one = Fq::one();
+    let three = Fq::from(3u64);
+
+    let mut out = vec![G2Affine::identity(); count];
+    const CHUNK: usize = 256;
+
+    out.par_chunks_mut(CHUNK)
+        .zip(records.par_chunks(CHUNK * 64))
+        .try_for_each(|(out_chunk, rec_chunk)| -> Result<(), SerializationError> {
+            let n = rec_chunk.len() / 64;
+            struct Prep {
+                alpha: Fq,
+                beta: Fq,
+                a1: Fq,
+                b1: Fq,
+                m: Fq,
+                k: u8,
+            }
+            let mut preps: Vec<Option<Prep>> = Vec::with_capacity(n);
+            let mut d_buf = Vec::with_capacity(n);
+
+            for i in 0..n {
+                let rec = &rec_chunk[i * 64..(i + 1) * 64];
+                if (rec[31] & 0x80) == 0 {
+                    preps.push(None);
+                    continue;
+                }
+                let k = ((rec[31] >> 6) & 1) | (((rec[63] >> 6) & 3) << 1);
+                if k >= 6 {
+                    return Err(SerializationError::InvalidData);
+                }
+                let alpha =
+                    read_fq_le_masked(&rec[0..32]).ok_or(SerializationError::InvalidData)?;
+                let beta =
+                    read_fq_le_masked(&rec[32..64]).ok_or(SerializationError::InvalidData)?;
+
+                let omb2 = one - beta.square();
+                let a2 = alpha.square();
+                let b2 = beta + beta;
+                let omb2_9 = {
+                    let t2 = omb2 + omb2;
+                    let t4 = t2 + t2;
+                    t4 + t4 + omb2
+                };
+                let b_18 = {
+                    let t2 = b2 + b2;
+                    let t4 = t2 + t2;
+                    t4 + t4 + b2
+                };
+                let a0 = omb2_9 - b2;
+                let a1 = omb2 + b_18;
+                let c0 = one - (a2 + a2 + a2);
+                let c1 = alpha * (three - a2);
+                let c0_9 = {
+                    let t2 = c0 + c0;
+                    let t4 = t2 + t2;
+                    t4 + t4 + c0
+                };
+                let c1_9 = {
+                    let t2 = c1 + c1;
+                    let t4 = t2 + t2;
+                    t4 + t4 + c1
+                };
+                let b0 = c0_9 - c1;
+                let b1 = c0 + c1_9;
+                let diff = a0 * b1 - a1 * b0;
+                let b1_3 = b1.square() * b1;
+                let m = (a1.square() * diff) * b1_3;
+                let d = b1 * m;
+                if d.is_zero() {
+                    return Err(SerializationError::InvalidData);
+                }
+                d_buf.push(d);
+                preps.push(Some(Prep {
+                    alpha,
+                    beta,
+                    a1,
+                    b1,
+                    m,
+                    k,
+                }));
+            }
+
+            batch_inv_serial(&mut d_buf);
+
+            let mut inv_cursor = 0usize;
+            for (i, prep_opt) in preps.into_iter().enumerate() {
+                let Some(p) = prep_opt else {
+                    let mut slot = &rec_chunk[i * 64..(i + 1) * 64];
+                    out_chunk[i] = if skip_subgroup_check {
+                        let pt = G2Affine::deserialize_compressed_unchecked(&mut slot)?;
+                        if !pt.is_on_curve() {
+                            return Err(SerializationError::InvalidData);
+                        }
+                        pt
+                    } else {
+                        G2Affine::deserialize_compressed(&mut slot)?
+                    };
+                    continue;
+                };
+                let d_inv = d_buf[inv_cursor];
+                inv_cursor += 1;
+
+                let inv_b1 = d_inv * p.m;
+                let inv_m = d_inv * p.b1;
+                let t_tilde =
+                    fq_sixth_root_cpu(three * inv_m).ok_or(SerializationError::InvalidData)?;
+                let t0 = t_tilde * p.b1;
+                let t = select_sixth_root_by_rank(t0, p.k, z1, z2);
+
+                let r2 = p.a1 * inv_b1;
+                let x0 = r2 * t.square();
+                let y0 = x0 * t;
+                let pt = G2Affine::new_unchecked(
+                    Fq2::new(x0, p.alpha * x0),
+                    Fq2::new(y0, p.beta * y0),
+                );
+                if !skip_subgroup_check && !pt.is_in_correct_subgroup_assuming_on_curve() {
+                    return Err(SerializationError::InvalidData);
+                }
+                out_chunk[i] = pt;
             }
             Ok(())
         })?;

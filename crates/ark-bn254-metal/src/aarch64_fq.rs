@@ -268,19 +268,56 @@ fn reduce_once_aarch64(t: [u64; 4]) -> [u64; 4] {
     [r0, r1, r2, r3]
 }
 
+/// Unreduced 256-bit addition on `aarch64`: for `a, b in [0, p)`, returns `a + b in [0, 2p)`
+/// in 4 instructions without conditional subtraction (valid direct input to `cios_step` because
+/// `2p < 2^255` and `(2p)^2 / 2^256 + p < 2p`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn fq_add_unreduced_limbs(al: [u64; 4], bl: [u64; 4]) -> [u64; 4] {
+    let (r0, r1, r2, r3): (u64, u64, u64, u64);
+    // SAFETY: Pure register-to-register aarch64 arithmetic with no memory access.
+    unsafe {
+        core::arch::asm!(
+            "adds {s0}, {a0}, {b0}",
+            "adcs {s1}, {a1}, {b1}",
+            "adcs {s2}, {a2}, {b2}",
+            "adc  {s3}, {a3}, {b3}",
+            a0 = in(reg) al[0],
+            a1 = in(reg) al[1],
+            a2 = in(reg) al[2],
+            a3 = in(reg) al[3],
+            b0 = in(reg) bl[0],
+            b1 = in(reg) bl[1],
+            b2 = in(reg) bl[2],
+            b3 = in(reg) bl[3],
+            s0 = out(reg) r0,
+            s1 = out(reg) r1,
+            s2 = out(reg) r2,
+            s3 = out(reg) r3,
+            options(pure, nomem, nostack),
+        );
+    }
+    [r0, r1, r2, r3]
+}
+
+/// Hand-tuned `aarch64` CIOS Montgomery multiplication accepting lazy `[0, 2p)` inputs.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn fq_mul_lazy_limbs(al: [u64; 4], bl: [u64; 4]) -> Fq {
+    let mut t = [0u64; 4];
+    cios_step(&mut t, &al, bl[0]);
+    cios_step(&mut t, &al, bl[1]);
+    cios_step(&mut t, &al, bl[2]);
+    cios_step(&mut t, &al, bl[3]);
+    from_limbs(reduce_once_aarch64(t))
+}
+
 /// Hand-tuned `aarch64` CIOS Montgomery multiplication in BN254 `Fq`.
 #[inline(always)]
 pub fn fq_mul_fast(a: Fq, b: Fq) -> Fq {
     #[cfg(target_arch = "aarch64")]
     {
-        let al = a.0.0;
-        let bl = b.0.0;
-        let mut t = [0u64; 4];
-        cios_step(&mut t, &al, bl[0]);
-        cios_step(&mut t, &al, bl[1]);
-        cios_step(&mut t, &al, bl[2]);
-        cios_step(&mut t, &al, bl[3]);
-        from_limbs(reduce_once_aarch64(t))
+        fq_mul_lazy_limbs(a.0.0, b.0.0)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -306,24 +343,40 @@ pub fn fq2_sub_fast(a: Fq2, b: Fq2) -> Fq2 {
     Fq2::new(fq_sub_fast(a.c0, b.c0), fq_sub_fast(a.c1, b.c1))
 }
 
-/// Fast Karatsuba `Fq2` multiplication (`u^2 = -1`: 3 `Fq` muls + 5 `Fq` adds/subs).
+/// Fast Karatsuba `Fq2` multiplication (`u^2 = -1`: 3 `Fq` muls + lazy `[0, 2p)` sums).
 #[inline(always)]
 pub fn fq2_mul_fast(a: Fq2, b: Fq2) -> Fq2 {
     let v0 = fq_mul_fast(a.c0, b.c0);
     let v1 = fq_mul_fast(a.c1, b.c1);
     let c0 = fq_sub_fast(v0, v1);
+    #[cfg(target_arch = "aarch64")]
+    let s = fq_mul_lazy_limbs(
+        fq_add_unreduced_limbs(a.c0.0.0, a.c1.0.0),
+        fq_add_unreduced_limbs(b.c0.0.0, b.c1.0.0),
+    );
+    #[cfg(not(target_arch = "aarch64"))]
     let s = fq_mul_fast(fq_add_fast(a.c0, a.c1), fq_add_fast(b.c0, b.c1));
     let c1 = fq_sub_fast(fq_sub_fast(s, v0), v1);
     Fq2::new(c0, c1)
 }
 
-/// Fast complex `Fq2` squaring (`u^2 = -1`: 2 `Fq` muls + 3 `Fq` adds/subs).
+/// Fast complex `Fq2` squaring (`u^2 = -1`: 2 `Fq` muls + lazy `[0, 2p)` sums).
 #[inline(always)]
 pub fn fq2_sqr_fast(a: Fq2) -> Fq2 {
-    let c0 = fq_mul_fast(fq_add_fast(a.c0, a.c1), fq_sub_fast(a.c0, a.c1));
-    let ab = fq_mul_fast(a.c0, a.c1);
-    let c1 = fq_add_fast(ab, ab);
-    Fq2::new(c0, c1)
+    #[cfg(target_arch = "aarch64")]
+    {
+        let diff = fq_sub_fast(a.c0, a.c1);
+        let c0 = fq_mul_lazy_limbs(fq_add_unreduced_limbs(a.c0.0.0, a.c1.0.0), diff.0.0);
+        let c1 = fq_mul_lazy_limbs(fq_add_unreduced_limbs(a.c0.0.0, a.c0.0.0), a.c1.0.0);
+        Fq2::new(c0, c1)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let c0 = fq_mul_fast(fq_add_fast(a.c0, a.c1), fq_sub_fast(a.c0, a.c1));
+        let ab = fq_mul_fast(a.c0, a.c1);
+        let c1 = fq_add_fast(ab, ab);
+        Fq2::new(c0, c1)
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +421,17 @@ mod tests {
             assert_eq!(fq_sub_fast(cur_a, cur_b), cur_a - cur_b);
             assert_eq!(fq_mul_fast(cur_a, cur_b), cur_a * cur_b);
             assert_eq!(fq_sqr_fast(cur_a), cur_a.square());
+
+            let q_a = Fq2::new(cur_a, cur_b);
+            let q_b = Fq2::new(cur_b, cur_a + p_minus_1);
+            assert_eq!(fq2_add_fast(q_a, q_b), q_a + q_b);
+            assert_eq!(fq2_sub_fast(q_a, q_b), q_a - q_b);
+            assert_eq!(fq2_mul_fast(q_a, q_b), q_a * q_b);
+            assert_eq!(fq2_sqr_fast(q_a), q_a.square());
         }
+        // Boundary Fq2 test: (p-1) + (p-1)u squared & multiplied
+        let max_q = Fq2::new(p_minus_1, p_minus_1);
+        assert_eq!(fq2_mul_fast(max_q, max_q), max_q * max_q);
+        assert_eq!(fq2_sqr_fast(max_q), max_q.square());
     }
 }
