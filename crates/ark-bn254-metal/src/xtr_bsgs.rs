@@ -173,20 +173,27 @@ fn make_seed_fq(start: Fq12, step: Fq12) -> [Fq; 12] {
 }
 
 /// Cache-friendly 256-bucket radix-partitioned open-addressed hash table mapping
-/// `fp: u64 -> j: u32`. Each bucket is built in parallel and fits in L2 cache.
+/// `fp: u64 -> j: u32` in **8 bytes per slot** (`(fp_tag_32 << 32) | j`), fitting
+/// each probe in a single cache line and cutting table RAM by >2× vs separate arrays.
 struct XtrBabyTable {
     buckets: Vec<XtrBucket>,
 }
 
 struct XtrBucket {
-    fps: Vec<u64>,
-    vals: Vec<u32>,
+    /// Packed `((fp >> 24) as u32) << 32 | (j as u64)`, with `u64::MAX` as empty sentinel.
+    slots: Vec<u64>,
     mask: usize,
 }
 
 impl XtrBabyTable {
-    const EMPTY: u32 = u32::MAX;
+    const EMPTY: u64 = u64::MAX;
     const NUM_BUCKETS: usize = 256;
+
+    #[inline(always)]
+    fn pack(fp: u64, j: u32) -> u64 {
+        let tag = ((fp >> 24) as u32) as u64;
+        (tag << 32) | (j as u64)
+    }
 
     fn from_fps(baby_fps: &[u64]) -> Self {
         if baby_fps.len() < 16_384 {
@@ -194,18 +201,16 @@ impl XtrBabyTable {
                 .next_power_of_two()
                 .max(64);
             let mask = cap - 1;
-            let mut fps = vec![0u64; cap];
-            let mut vals = vec![Self::EMPTY; cap];
+            let mut slots = vec![Self::EMPTY; cap];
             for (j, &fp) in baby_fps.iter().enumerate() {
-                let mut slot = (fp as usize) & mask;
-                while vals[slot] != Self::EMPTY {
-                    slot = (slot + 1) & mask;
+                let mut idx = (fp as usize) & mask;
+                while slots[idx] != Self::EMPTY {
+                    idx = (idx + 1) & mask;
                 }
-                fps[slot] = fp;
-                vals[slot] = j as u32;
+                slots[idx] = Self::pack(fp, j as u32);
             }
             return Self {
-                buckets: vec![XtrBucket { fps, vals, mask }],
+                buckets: vec![XtrBucket { slots, mask }],
             };
         }
 
@@ -232,21 +237,21 @@ impl XtrBabyTable {
             .into_par_iter()
             .map(|b| {
                 let count: usize = per_chunk.iter().map(|c| c[b].len()).sum();
-                let cap = (count.saturating_mul(2)).next_power_of_two().max(64);
+                let cap = ((count.saturating_mul(4)) / 3 + 1)
+                    .next_power_of_two()
+                    .max(64);
                 let mask = cap - 1;
-                let mut fps = vec![0u64; cap];
-                let mut vals = vec![Self::EMPTY; cap];
+                let mut slots = vec![Self::EMPTY; cap];
                 for chunk in &per_chunk {
                     for &(fp, j) in &chunk[b] {
-                        let mut slot = (fp as usize) & mask;
-                        while vals[slot] != Self::EMPTY {
-                            slot = (slot + 1) & mask;
+                        let mut idx = (fp as usize) & mask;
+                        while slots[idx] != Self::EMPTY {
+                            idx = (idx + 1) & mask;
                         }
-                        fps[slot] = fp;
-                        vals[slot] = j;
+                        slots[idx] = Self::pack(fp, j);
                     }
                 }
-                XtrBucket { fps, vals, mask }
+                XtrBucket { slots, mask }
             })
             .collect();
 
@@ -260,16 +265,17 @@ impl XtrBabyTable {
         } else {
             &self.buckets[(fp >> 56) as usize]
         };
-        let mut slot = (fp as usize) & bucket.mask;
+        let want_tag = ((fp >> 24) as u32) as u64;
+        let mut idx = (fp as usize) & bucket.mask;
         loop {
-            let v = bucket.vals[slot];
-            if v == Self::EMPTY {
+            let entry = bucket.slots[idx];
+            if entry == Self::EMPTY {
                 return false;
             }
-            if bucket.fps[slot] == fp && f(v) {
+            if (entry >> 32) == want_tag && f(entry as u32) {
                 return true;
             }
-            slot = (slot + 1) & bucket.mask;
+            idx = (idx + 1) & bucket.mask;
         }
     }
 }
@@ -278,8 +284,8 @@ fn max_baby_bits() -> u32 {
     std::env::var("PRAXIS_BSGS_MAX_BABY_BITS")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(|b| b.clamp(12, 27))
-        .unwrap_or(24) // default: 16,777,216 entries (~256 MiB radix table + 128 MiB GPU bitmap)
+        .map(|b| b.clamp(12, 28))
+        .unwrap_or(25) // default: 33,554,432 entries (~512 MiB packed 8B/slot table + 128 MiB GPU bitmap)
 }
 
 /// Verify candidate `t` in `[-max_abs, max_abs]` against `base^t == target` in full `Fq12`.
@@ -538,7 +544,7 @@ fn find_t_xtr_bsgs_gpu(
         .collect();
 
     let total_steps_per_lane = max_k.div_ceil(half_lanes as u128);
-    let steps_per_dispatch = (total_steps_per_lane as u32).clamp(12, 2048);
+    let steps_per_dispatch = (total_steps_per_lane as u32).clamp(12, 4096);
     // Size hit buffer generously to avoid overflow (~0.4% bitmap FP rate).
     let candidates_per_dispatch = n_giant_lanes * (steps_per_dispatch as usize);
     let max_hits = (candidates_per_dispatch / 16).clamp(65_536, 4_194_304);

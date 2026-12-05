@@ -663,9 +663,19 @@ impl G2FixedTable14 {
                 for (&k, &inv_dx) in active.iter().zip(dx.iter()) {
                     let p = out[k];
                     let q = rhs[k];
-                    let lam = (q.y - p.y) * inv_dx;
-                    let x3 = lam.square() - p.x - q.x;
-                    let y3 = lam * (p.x - x3) - p.y;
+                    let dy = crate::aarch64_fq::fq2_sub_fast(q.y, p.y);
+                    let lam = crate::aarch64_fq::fq2_mul_fast(dy, inv_dx);
+                    let x3 = crate::aarch64_fq::fq2_sub_fast(
+                        crate::aarch64_fq::fq2_sub_fast(crate::aarch64_fq::fq2_sqr_fast(lam), p.x),
+                        q.x,
+                    );
+                    let y3 = crate::aarch64_fq::fq2_sub_fast(
+                        crate::aarch64_fq::fq2_mul_fast(
+                            lam,
+                            crate::aarch64_fq::fq2_sub_fast(p.x, x3),
+                        ),
+                        p.y,
+                    );
                     out[k] = G2Affine::new_unchecked(x3, y3);
                 }
             }
@@ -676,6 +686,11 @@ impl G2FixedTable14 {
 fn g2_table_14() -> &'static G2FixedTable14 {
     static TABLE: OnceLock<G2FixedTable14> = OnceLock::new();
     TABLE.get_or_init(G2FixedTable14::build)
+}
+
+/// Expose the 14-bit `G2` fixed-base table for shared CPU/GPU use.
+pub fn g2_fixed_table_14_points() -> &'static [G2Affine] {
+    &g2_table_14().table
 }
 
 /// CPU 14-bit batched-affine `G2` batch encoder (no final normalization needed).

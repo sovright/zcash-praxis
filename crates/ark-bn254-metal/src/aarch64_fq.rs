@@ -8,7 +8,7 @@
 
 use std::marker::PhantomData;
 
-use ark_bn254::Fq;
+use ark_bn254::{Fq, Fq2};
 use ark_ff::{BigInt, Fp};
 
 #[cfg(target_arch = "aarch64")]
@@ -292,6 +292,38 @@ pub fn fq_mul_fast(a: Fq, b: Fq) -> Fq {
 #[inline(always)]
 pub fn fq_sqr_fast(a: Fq) -> Fq {
     fq_mul_fast(a, a)
+}
+
+/// Fast `Fq2` addition using `aarch64` `Fq` asm primitives.
+#[inline(always)]
+pub fn fq2_add_fast(a: Fq2, b: Fq2) -> Fq2 {
+    Fq2::new(fq_add_fast(a.c0, b.c0), fq_add_fast(a.c1, b.c1))
+}
+
+/// Fast `Fq2` subtraction using `aarch64` `Fq` asm primitives.
+#[inline(always)]
+pub fn fq2_sub_fast(a: Fq2, b: Fq2) -> Fq2 {
+    Fq2::new(fq_sub_fast(a.c0, b.c0), fq_sub_fast(a.c1, b.c1))
+}
+
+/// Fast Karatsuba `Fq2` multiplication (`u^2 = -1`: 3 `Fq` muls + 5 `Fq` adds/subs).
+#[inline(always)]
+pub fn fq2_mul_fast(a: Fq2, b: Fq2) -> Fq2 {
+    let v0 = fq_mul_fast(a.c0, b.c0);
+    let v1 = fq_mul_fast(a.c1, b.c1);
+    let c0 = fq_sub_fast(v0, v1);
+    let s = fq_mul_fast(fq_add_fast(a.c0, a.c1), fq_add_fast(b.c0, b.c1));
+    let c1 = fq_sub_fast(fq_sub_fast(s, v0), v1);
+    Fq2::new(c0, c1)
+}
+
+/// Fast complex `Fq2` squaring (`u^2 = -1`: 2 `Fq` muls + 3 `Fq` adds/subs).
+#[inline(always)]
+pub fn fq2_sqr_fast(a: Fq2) -> Fq2 {
+    let c0 = fq_mul_fast(fq_add_fast(a.c0, a.c1), fq_sub_fast(a.c0, a.c1));
+    let ab = fq_mul_fast(a.c0, a.c1);
+    let c1 = fq_add_fast(ab, ab);
+    Fq2::new(c0, c1)
 }
 
 #[cfg(test)]

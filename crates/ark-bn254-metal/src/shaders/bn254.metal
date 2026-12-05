@@ -285,14 +285,16 @@ inline GpuU256 fq_dbl(GpuU256 a) {
     return fq_add(a, a);
 }
 
-// Native 8x32-bit CIOS Montgomery multiplication.
+// Native 8x32-bit CIOS Montgomery multiplication (unrolled for Apple GPU IMAD pipeline).
 // Because p < 2^254, for a, b < 2p we have (t + a*b[i] + m*p) / 2^32 < 2p < 2^255,
 // so no 9th carry limb is needed and a single conditional subtraction yields [0, p).
 inline GpuU256 fq_mont_mul(GpuU256 a, GpuU256 b) {
     uint t[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         ulong bi = ulong(b.limbs[i]);
         ulong carry = 0ul;
+        #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {
             ulong acc = ulong(t[j]) + ulong(a.limbs[j]) * bi + carry;
             t[j] = uint(acc);
@@ -301,6 +303,7 @@ inline GpuU256 fq_mont_mul(GpuU256 a, GpuU256 b) {
         uint m = t[0] * FQ_INV32;
         ulong ml = ulong(m);
         ulong carry2 = (ulong(t[0]) + ml * ulong(FQ_P[0])) >> 32;
+        #pragma unroll
         for (uint j = 1u; j < 8u; ++j) {
             ulong acc = ulong(t[j]) + ml * ulong(FQ_P[j]) + carry2;
             t[j - 1] = uint(acc);
@@ -309,14 +312,73 @@ inline GpuU256 fq_mont_mul(GpuU256 a, GpuU256 b) {
         t[7] = uint(carry + carry2);
     }
     GpuU256 out;
+    #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         out.limbs[i] = t[i];
     }
     return fq_reduce_once(out);
 }
 
+// Dedicated 8x32-bit Montgomery squaring (28 off-diagonal + 8 diagonal = 36 muls vs 64).
 inline GpuU256 fq_mont_sqr(GpuU256 a) {
-    return fq_mont_mul(a, a);
+    uint r[16] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    // 1. Off-diagonal terms a[i] * a[j] for i < j
+    #pragma unroll
+    for (uint i = 0u; i < 7u; ++i) {
+        ulong ai = ulong(a.limbs[i]);
+        ulong carry = 0ul;
+        #pragma unroll
+        for (uint j = i + 1u; j < 8u; ++j) {
+            ulong acc = ulong(r[i + j]) + ai * ulong(a.limbs[j]) + carry;
+            r[i + j] = uint(acc);
+            carry = acc >> 32;
+        }
+        r[i + 8u] = uint(carry);
+    }
+    // 2. Double off-diagonal terms and add diagonal squares a[i]^2
+    ulong c_dbl = 0ul;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        ulong v = (ulong(r[i]) << 1u) | c_dbl;
+        r[i] = uint(v);
+        c_dbl = v >> 32;
+    }
+    ulong c_diag = 0ul;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        ulong sq = ulong(a.limbs[i]) * ulong(a.limbs[i]);
+        ulong lo = ulong(r[2u * i]) + uint(sq) + c_diag;
+        r[2u * i] = uint(lo);
+        ulong hi = ulong(r[2u * i + 1u]) + (sq >> 32) + (lo >> 32);
+        r[2u * i + 1u] = uint(hi);
+        c_diag = hi >> 32;
+    }
+    // 3. Montgomery reduction of the 16-limb product (r < p^2 < 2^508)
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        uint m = r[i] * FQ_INV32;
+        ulong ml = ulong(m);
+        ulong carry = (ulong(r[i]) + ml * ulong(FQ_P[0])) >> 32;
+        #pragma unroll
+        for (uint j = 1u; j < 8u; ++j) {
+            ulong acc = ulong(r[i + j]) + ml * ulong(FQ_P[j]) + carry;
+            r[i + j] = uint(acc);
+            carry = acc >> 32;
+        }
+        uint k = i + 8u;
+        while (carry != 0ul && k < 16u) {
+            ulong acc = ulong(r[k]) + carry;
+            r[k] = uint(acc);
+            carry = acc >> 32;
+            ++k;
+        }
+    }
+    GpuU256 out;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        out.limbs[i] = r[i + 8u];
+    }
+    return fq_reduce_once(out);
 }
 
 // Convert from Montgomery form to canonical [0, p) by multiplying by 1.
@@ -1735,4 +1797,48 @@ kernel void g2_decompress_batch(
     out.infinity = 0u;
     out._pad = 0u;
     out_pts[gid] = out;
+}
+
+// ============================================================================
+// On-GPU 14-bit Signed Booth G2 Fixed-Base Encoder (19 windows vs 26)
+// ============================================================================
+
+kernel void batch_enc2_proj_14(
+    device const GpuU256* scalars [[buffer(0)]],
+    device const GpuG2Affine* table [[buffer(1)]],
+    device GpuG2Proj* out [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    GpuU256 s = scalars[gid];
+    GpuG2Proj acc = g2_proj_zero();
+    uint carry = 0u;
+    for (uint i = 0u; i < 19u; ++i) {
+        uint bit = i * 14u;
+        uint limb_idx = bit / 32u;
+        uint bit_in_limb = bit % 32u;
+        uint lo = s.limbs[limb_idx] >> bit_in_limb;
+        uint hi = (bit_in_limb + 14u > 32u && limb_idx < 7u)
+            ? (s.limbs[limb_idx + 1u] << (32u - bit_in_limb))
+            : 0u;
+        uint u_i = (lo | hi) & 16383u;
+        uint val = u_i + carry;
+        if (val > 8192u) {
+            uint mag = 16384u - val;
+            carry = 1u;
+            if (mag != 0u) {
+                GpuG2Affine pt = table[i * 8192u + (mag - 1u)];
+                pt.y = fq2_neg(pt.y);
+                acc = g2_madd(acc, pt);
+            }
+        } else {
+            carry = 0u;
+            if (val != 0u) {
+                GpuG2Affine pt = table[i * 8192u + (val - 1u)];
+                acc = g2_madd(acc, pt);
+            }
+        }
+    }
+    out[gid] = acc;
 }

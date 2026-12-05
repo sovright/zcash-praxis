@@ -17,7 +17,10 @@ use super::fq_mont::{
     GpuKangarooParams, GpuKangarooWalker, GpuU256, GpuXtrCoeffs, GpuXtrHit, GpuXtrParams,
     GpuXtrSeed,
 };
-use crate::booth::{g1_fixed_table_16_points, g1_fixed_table_points, g2_fixed_table_points};
+use crate::booth::{
+    g1_fixed_table_16_points, g1_fixed_table_points, g2_fixed_table_14_points,
+    g2_fixed_table_points,
+};
 
 const SHADER_SOURCE: &str = include_str!("shaders/bn254.metal");
 
@@ -47,6 +50,7 @@ pub(crate) struct MetalContext {
     enc1_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     enc1_16_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     enc2_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    enc2_14_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g1_norm_comp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g2_norm_comp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     g1_decomp_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -61,6 +65,7 @@ pub(crate) struct MetalContext {
     g1_table_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
     g1_table16_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
     g2_table_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
+    g2_table14_buf: OnceLock<Option<SharedReadOnlyBuffer>>,
 }
 
 impl std::fmt::Debug for MetalContext {
@@ -214,6 +219,7 @@ impl MetalContext {
         let enc1_pso = compile_pso(&device, &library, "batch_enc1_proj")?;
         let enc1_16_pso = compile_pso(&device, &library, "batch_enc1_proj_16")?;
         let enc2_pso = compile_pso(&device, &library, "batch_enc2_proj")?;
+        let enc2_14_pso = compile_pso(&device, &library, "batch_enc2_proj_14")?;
         let g1_norm_comp_pso = compile_pso(&device, &library, "g1_proj_normalize_compress_batch")?;
         let g2_norm_comp_pso = compile_pso(&device, &library, "g2_proj_normalize_compress_batch")?;
         let g1_decomp_pso = compile_pso(&device, &library, "g1_decompress_batch")?;
@@ -242,6 +248,7 @@ impl MetalContext {
             enc1_pso,
             enc1_16_pso,
             enc2_pso,
+            enc2_14_pso,
             g1_norm_comp_pso,
             g2_norm_comp_pso,
             g1_decomp_pso,
@@ -256,6 +263,7 @@ impl MetalContext {
             g1_table_buf: OnceLock::new(),
             g1_table16_buf: OnceLock::new(),
             g2_table_buf: OnceLock::new(),
+            g2_table14_buf: OnceLock::new(),
         })
     }
 
@@ -295,6 +303,20 @@ impl MetalContext {
         self.g2_table_buf
             .get_or_init(|| {
                 let pts: Vec<GpuG2Affine> = g2_fixed_table_points()
+                    .iter()
+                    .copied()
+                    .map(GpuG2Affine::from_affine)
+                    .collect();
+                new_shared_buffer_from_slice(&self.device, &pts).map(SharedReadOnlyBuffer)
+            })
+            .as_ref()
+            .map(|b| b.0.as_ref())
+    }
+
+    fn g2_table14_buffer(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
+        self.g2_table14_buf
+            .get_or_init(|| {
+                let pts: Vec<GpuG2Affine> = g2_fixed_table_14_points()
                     .iter()
                     .copied()
                     .map(GpuG2Affine::from_affine)
@@ -794,8 +816,17 @@ impl MetalContext {
         if out_bytes.len() != count * 64 {
             return false;
         }
-        let Some(table_buf) = self.g2_table_buffer() else {
+        let Some(table_buf) = (if count >= 2048 {
+            self.g2_table14_buffer()
+        } else {
+            self.g2_table_buffer()
+        }) else {
             return false;
+        };
+        let enc_pso = if count >= 2048 {
+            &self.enc2_14_pso
+        } else {
+            &self.enc2_pso
         };
         let Some(scalars_buf) = new_shared_buffer_from_slice(&self.device, scalars) else {
             return false;
@@ -817,19 +848,19 @@ impl MetalContext {
             return false;
         };
 
-        // Pass 1: 10-bit Booth projective scalar multiplication.
+        // Pass 1: Signed Booth projective scalar multiplication (14-bit for large batches, 10-bit small).
         {
             let Some(enc) = cmd.computeCommandEncoder() else {
                 return false;
             };
-            enc.setComputePipelineState(&self.enc2_pso);
+            enc.setComputePipelineState(enc_pso);
             unsafe {
                 enc.setBuffer_offset_atIndex(Some(scalars_buf.as_ref()), 0, 0);
                 enc.setBuffer_offset_atIndex(Some(table_buf), 0, 1);
                 enc.setBuffer_offset_atIndex(Some(proj_buf.as_ref()), 0, 2);
                 enc.setBuffer_offset_atIndex(Some(count_buf.as_ref()), 0, 3);
             }
-            let max_tg = self.enc2_pso.maxTotalThreadsPerThreadgroup().clamp(1, 256);
+            let max_tg = enc_pso.maxTotalThreadsPerThreadgroup().clamp(1, 256);
             enc.dispatchThreads_threadsPerThreadgroup(
                 MTLSize {
                     width: count,
