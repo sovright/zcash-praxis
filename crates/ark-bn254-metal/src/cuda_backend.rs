@@ -99,7 +99,7 @@ pub(crate) struct CudaBackend {
     fr_mul_add_per_fn: CudaFunction,
     fr_div_fn: CudaFunction,
     fr_any_fn: CudaFunction,
-    interp_fns: [CudaFunction; 6],
+    interp_fns: [CudaFunction; 8],
     ntt_tw: std::sync::Mutex<Vec<TwiddleTable>>,
     pub(crate) device_name: String,
 }
@@ -464,6 +464,8 @@ impl CudaBackend {
                 module.load_function("interp_inv").ok()?,
                 module.load_function("interp_merge").ok()?,
                 module.load_function("interp_out").ok()?,
+                module.load_function("s0_leaf").ok()?,
+                module.load_function("s0_merge").ok()?,
             ],
             ntt_tw: std::sync::Mutex::new(Vec::new()),
             device_name,
@@ -1774,7 +1776,7 @@ impl CudaBackend {
             // SAFETY: `interp_expand` writes all of `d_a` before each level reads it.
             let mut d_a = unsafe { s.alloc::<u64>(total * 8) }.ok()?;
             let (total32, u32_, k32) = (dim(total)?, dim(u)?, dim(k)?);
-            let [leaf, expand, fwd, inv, merge, out] = &self.interp_fns;
+            let [leaf, expand, fwd, inv, merge, out, _, _] = &self.interp_fns;
             let mut l = s.launch_builder(leaf);
             l.arg(&d_v)
                 .arg(&plan.mat)
@@ -1853,6 +1855,130 @@ impl CudaBackend {
         })?;
         vals.copy_from_slice(&out);
         Some(())
+    }
+
+    /// Computes both interpolants `sum_i w[i] * prod_{j != i} (X - xs[j])` for `wa` and `wb`
+    /// in a single batched subproduct-tree pass on the device. Every leaf holds at most 15
+    /// points in 16 slots so no polynomial wraps modulo `n` at any merge level `n = 32..=k`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interp_pair(
+        &self,
+        xs: &[u64],
+        wa: &[u64],
+        wb: &[u64],
+        k: usize,
+        tw: &[u64],
+        twi: &[u64],
+        consts: &[u64],
+    ) -> Option<(Vec<u64>, Vec<u64>)> {
+        let n_pts = xs.len() / 4;
+        if !xs.len().is_multiple_of(4)
+            || n_pts == 0
+            || wa.len() != xs.len()
+            || wb.len() != xs.len()
+            || !k.is_power_of_two()
+            || !(2 * INTERP_LEAF..=1 << 24).contains(&k)
+        {
+            return None;
+        }
+        let leaves = k / INTERP_LEAF;
+        let log_leaves = leaves.trailing_zeros();
+        let levels = log_leaves as usize;
+        if n_pts > leaves * (INTERP_LEAF - 1)
+            || tw.len() != k * 2
+            || twi.len() != k * 2
+            || consts.len() != (levels + 1) * 4
+        {
+            return None;
+        }
+        let total = 3usize.checked_mul(k)?;
+        let (n_pts32, leaves32, k32, total32) = (dim(n_pts)?, dim(leaves)?, dim(k)?, dim(total)?);
+        self.on_device(|| {
+            let s = &self.stream;
+            let d_xs = self.upload(xs)?;
+            let d_wa = self.upload(wa)?;
+            let d_wb = self.upload(wb)?;
+            let d_tw = self.upload(tw)?;
+            let d_twi = self.upload(twi)?;
+            let d_consts = self.upload(consts)?;
+            // SAFETY: `s0_leaf` writes all `3 * k` slots of `d_b`.
+            let mut d_b = unsafe { s.alloc::<u64>(total * 4) }.ok()?;
+            // SAFETY: `interp_expand` writes all `6 * k` slots of `d_a` before each level.
+            let mut d_a = unsafe { s.alloc::<u64>(total * 8) }.ok()?;
+            let [_, expand, fwd, inv, _, _, s0_leaf, s0_merge] = &self.interp_fns;
+            let mut l = s.launch_builder(s0_leaf);
+            l.arg(&d_xs)
+                .arg(&d_wa)
+                .arg(&d_wb)
+                .arg(&mut d_b)
+                .arg(&d_consts)
+                .arg(&n_pts32)
+                .arg(&leaves32)
+                .arg(&log_leaves)
+                .arg(&k32);
+            // SAFETY: matches `s0_leaf` in cuda/ntt.cu; buffer lengths checked above.
+            unsafe { l.launch(Self::fr_cfg(leaves32)) }.ok()?;
+            drop(l);
+            let mut n = 2 * INTERP_LEAF as u32;
+            for lvl in 0..levels {
+                let h = n / 2;
+                let stride = k32 / n;
+                let mut l = s.launch_builder(expand);
+                l.arg(&d_b)
+                    .arg(&mut d_a)
+                    .arg(&d_tw)
+                    .arg(&total32)
+                    .arg(&h)
+                    .arg(&stride);
+                // SAFETY: matches `interp_expand`; `d_a` holds `2 * total` elements.
+                unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
+                drop(l);
+                let mut half = h / 2;
+                while half >= 1 {
+                    let stride = k32 / (2 * half);
+                    let mut l = s.launch_builder(fwd);
+                    l.arg(&mut d_a)
+                        .arg(&d_tw)
+                        .arg(&total32)
+                        .arg(&half)
+                        .arg(&stride);
+                    // SAFETY: matches `interp_fwd`; `d_a` holds `2 * total` elements.
+                    unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
+                    half /= 2;
+                }
+                let inv_idx = (lvl + 1) as u32;
+                let with_t = u32::from(lvl + 1 < levels);
+                let mut l = s.launch_builder(s0_merge);
+                l.arg(&d_a)
+                    .arg(&mut d_b)
+                    .arg(&d_consts)
+                    .arg(&inv_idx)
+                    .arg(&k32)
+                    .arg(&n)
+                    .arg(&with_t);
+                // SAFETY: matches `s0_merge`; `d_a` holds `6 * k` and `d_b` holds `3 * k`.
+                unsafe { l.launch(Self::fr_cfg(k32)) }.ok()?;
+                drop(l);
+                let pairs = total32 / 2;
+                let mut half = 1u32;
+                while half < n {
+                    let stride = k32 / (2 * half);
+                    let mut l = s.launch_builder(inv);
+                    l.arg(&mut d_b)
+                        .arg(&d_twi)
+                        .arg(&pairs)
+                        .arg(&half)
+                        .arg(&stride);
+                    // SAFETY: matches `interp_inv`; `d_b` holds `total` elements.
+                    unsafe { l.launch(Self::fr_cfg(pairs)) }.ok()?;
+                    half *= 2;
+                }
+                n *= 2;
+            }
+            let a_out = self.download(&d_b.slice(k * 4..(k + n_pts) * 4))?;
+            let b_out = self.download(&d_b.slice(2 * k * 4..(2 * k + n_pts) * 4))?;
+            Some((a_out, b_out))
+        })
     }
 }
 
@@ -2194,6 +2320,74 @@ mod tests {
         for (i, got) in a.as_chunks::<4>().0.iter().enumerate() {
             let want: Fr = (0..n).map(|j| vals[j] * omega.pow([(i * j) as u64])).sum();
             assert_eq!(Fr::new_unchecked(BigInt(*got)), want, "element {i}");
+        }
+    }
+
+    #[test]
+    fn interp_pair_matches_evaluation() {
+        use ark_ff::{FftField, Field};
+        let Some(dev) = device() else { return };
+        for n_pts in [1usize, 2, 15, 16, 17, 65, 500] {
+            let xs: Vec<Fr> = (0..n_pts as u64).map(|i| fr(i * 17 + 3)).collect();
+            let wa: Vec<Fr> = (0..n_pts as u64)
+                .map(|i| if i % 3 == 0 { Fr::ZERO } else { fr(i * 7 + 5) })
+                .collect();
+            let wb: Vec<Fr> = (0..n_pts as u64)
+                .map(|i| {
+                    if i < (n_pts / 2) as u64 {
+                        Fr::ZERO
+                    } else {
+                        fr(i * 11 + 2)
+                    }
+                })
+                .collect();
+            let leaves = n_pts.div_ceil(15).next_power_of_two().max(2);
+            let k = leaves * INTERP_LEAF;
+            let levels = leaves.trailing_zeros() as usize;
+            let omega = Fr::get_root_of_unity(k as u64).expect("root");
+            let omega_inv = omega.inverse().expect("inv");
+            let tw: Vec<u64> = (0..k as u64 / 2).flat_map(|j| omega.pow([j]).0.0).collect();
+            let twi: Vec<u64> = (0..k as u64 / 2)
+                .flat_map(|j| omega_inv.pow([j]).0.0)
+                .collect();
+            let mut consts = vec![Fr::ONE];
+            for lvl in 0..levels {
+                let n = (2 * INTERP_LEAF) << lvl;
+                consts.push(Fr::from(n as u64).inverse().expect("inv_n"));
+            }
+            let flat = |v: &[Fr]| -> Vec<u64> { v.iter().flat_map(|x| x.0.0).collect() };
+            let (ra, rb) = dev
+                .interp_pair(
+                    &flat(&xs),
+                    &flat(&wa),
+                    &flat(&wb),
+                    k,
+                    &tw,
+                    &twi,
+                    &flat(&consts),
+                )
+                .expect("interp_pair");
+            let to_fr = |raw: &[u64]| -> Vec<Fr> {
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| Fr::new_unchecked(BigInt(*c)))
+                    .collect()
+            };
+            let (pa, pb) = (to_fr(&ra), to_fr(&rb));
+            let eval = |coeffs: &[Fr], x: Fr| -> Fr {
+                coeffs.iter().rev().fold(Fr::ZERO, |acc, &c| acc * x + c)
+            };
+            for (idx, &x) in xs.iter().enumerate() {
+                let others: Fr = xs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != idx)
+                    .map(|(_, &xj)| x - xj)
+                    .product();
+                assert_eq!(eval(&pa, x), wa[idx] * others, "a n={n_pts} idx={idx}");
+                assert_eq!(eval(&pb, x), wb[idx] * others, "b n={n_pts} idx={idx}");
+            }
         }
     }
 

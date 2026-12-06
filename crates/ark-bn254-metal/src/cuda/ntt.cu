@@ -250,3 +250,84 @@ extern "C" __global__ void interp_out(const U256 *b, U256 *vals, u32 total, u32 
     if (t >= total) return;
     vals[t] = b[(t % u) * K + t / u];
 }
+
+// ---- Batched two-interpolant subproduct-tree pass (`cuda_interp_pair`) ----
+// `b` holds three `K`-slot slices: slice 0 is the vanishing polynomial T, slices 1 and 2 are
+// the interpolants A and B. Every leaf covers at most 15 points in its 16 slots, so at every
+// merge level `n = 32..K` every polynomial has degree < n with no cyclic wrap-around.
+
+extern "C" __global__ void s0_leaf(
+    const U256 *xs, const U256 *wa, const U256 *wb, U256 *b,
+    const U256 *consts, u32 n_pts, u32 leaves, u32 log_leaves, u32 K)
+{
+    u32 l = blockIdx.x * blockDim.x + threadIdx.x;
+    if (l >= leaves) return;
+    u32 st = (u32)(((u64)l * n_pts) >> log_leaves);
+    u32 ed = (u32)(((u64)(l + 1) * n_pts) >> log_leaves);
+    u32 cnt = ed - st;
+
+    U256 zero;
+    zero.l[0] = zero.l[1] = zero.l[2] = zero.l[3] = 0;
+    U256 T[16], A[16], B[16];
+#pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        T[d] = zero;
+        A[d] = zero;
+        B[d] = zero;
+    }
+    T[0] = consts[0];
+    for (u32 i = 0; i < cnt; ++i) {
+        U256 xi = xs[st + i];
+        T[i + 1] = T[i];
+        for (int d = (int)i; d >= 1; --d) {
+            T[d] = fr_sub(T[d - 1], fr_mul(T[d], xi));
+        }
+        T[0] = fr_sub(zero, fr_mul(T[0], xi));
+    }
+    for (u32 i = 0; i < cnt; ++i) {
+        U256 wai = wa[st + i];
+        U256 wbi = wb[st + i];
+        if ((wai.l[0] | wai.l[1] | wai.l[2] | wai.l[3] |
+             wbi.l[0] | wbi.l[1] | wbi.l[2] | wbi.l[3]) == 0) continue;
+        U256 xi = xs[st + i];
+        U256 q = T[cnt];
+        for (int d = (int)cnt - 1; d >= 0; --d) {
+            A[d] = fr_add(A[d], fr_mul(wai, q));
+            B[d] = fr_add(B[d], fr_mul(wbi, q));
+            if (d > 0) q = fr_add(T[d], fr_mul(xi, q));
+        }
+    }
+    u64 K64 = (u64)K;
+    u64 off = (u64)l << 4;
+#pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        b[off + d] = T[d];
+        b[K64 + off + d] = A[d];
+        b[2 * K64 + off + d] = B[d];
+    }
+}
+
+extern "C" __global__ void s0_merge(
+    const U256 *a, U256 *b, const U256 *consts, u32 inv_idx, u32 K, u32 n, u32 with_t)
+{
+    u32 g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= K) return;
+    u32 i = g & (n - 1);
+    u64 base = (u64)(g - i) << 1;
+    u64 K64 = (u64)K;
+    u64 s2 = 2 * K64;
+    U256 inv_n = consts[inv_idx];
+    U256 tl = a[base + i];
+    U256 tr = a[base + n + i];
+    U256 tl_s = fr_mul(tl, inv_n);
+    U256 tr_s = fr_mul(tr, inv_n);
+    if (with_t) {
+        b[g] = fr_mul(tl_s, tr);
+    }
+    U256 al = a[s2 + base + i];
+    U256 ar = a[s2 + base + n + i];
+    b[K64 + g] = fr_add(fr_mul(al, tr_s), fr_mul(ar, tl_s));
+    U256 bl = a[2 * s2 + base + i];
+    U256 br = a[2 * s2 + base + n + i];
+    b[2 * K64 + g] = fr_add(fr_mul(bl, tr_s), fr_mul(br, tl_s));
+}

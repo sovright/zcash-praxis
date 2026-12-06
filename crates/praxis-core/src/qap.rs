@@ -1077,6 +1077,27 @@ fn interpolate_pair<F: FftField>(
     if xs.is_empty() {
         return (DensePolynomial::zero(), DensePolynomial::zero());
     }
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if std::any::TypeId::of::<F>() == std::any::TypeId::of::<Fr>()
+        && xs.len() >= 1024
+        && let Some(ctx) = crate::gpu::GpuContext::global()
+    {
+        // SAFETY: `F` is `Fr` (checked via `TypeId` above).
+        let xs_fr = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<Fr>(), xs.len()) };
+        let wa_fr = unsafe { std::slice::from_raw_parts(wa.as_ptr().cast::<Fr>(), wa.len()) };
+        let wb_fr = unsafe { std::slice::from_raw_parts(wb.as_ptr().cast::<Fr>(), wb.len()) };
+        if let Some((a, b)) = crate::gpu::cuda_interp_pair(ctx, xs_fr, wa_fr, wb_fr) {
+            let cast = |v: Vec<Fr>| -> Vec<F> {
+                let mut v = std::mem::ManuallyDrop::new(v);
+                // SAFETY: `F` is `Fr` (checked via `TypeId` above).
+                unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<F>(), v.len(), v.capacity()) }
+            };
+            return (
+                DensePolynomial::from_coefficients_vec(cast(a)),
+                DensePolynomial::from_coefficients_vec(cast(b)),
+            );
+        }
+    }
     let [_, a, b] = interpolate_pair_node(xs, wa, wb, false);
     (
         DensePolynomial::from_coefficients_vec(a),

@@ -779,6 +779,67 @@ pub fn cuda_interp(
     ctx.cuda.interp(&plan.0, raw, u)
 }
 
+/// Computes both weighted Lagrange interpolants `sum_i w[i] * prod_{j != i} (X - xs[j])` for
+/// `wa` and `wb` in one batched device pass. Returns `None` if the device cannot run it.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub fn cuda_interp_pair(
+    ctx: &GpuContext,
+    xs: &[ark_bn254::Fr],
+    wa: &[ark_bn254::Fr],
+    wb: &[ark_bn254::Fr],
+) -> Option<(Vec<ark_bn254::Fr>, Vec<ark_bn254::Fr>)> {
+    use ark_bn254::Fr;
+    use ark_ff::{BigInt, FftField, Field};
+    use rayon::prelude::*;
+    let n_pts = xs.len();
+    if n_pts == 0 || wa.len() != n_pts || wb.len() != n_pts {
+        return None;
+    }
+    let leaves = n_pts.div_ceil(15).next_power_of_two().max(2);
+    let k = leaves.checked_mul(16)?;
+    let levels = leaves.trailing_zeros() as usize;
+    let omega = Fr::get_root_of_unity(k as u64)?;
+    let omega_inv = omega.inverse()?;
+    let powers = |w: Fr| -> Vec<u64> {
+        const CHUNK: usize = 1 << 12;
+        let mut tw = vec![0u64; 2 * k];
+        tw.par_chunks_mut(4 * CHUNK)
+            .enumerate()
+            .for_each(|(c, out)| {
+                let mut cur = w.pow([(c * CHUNK) as u64]);
+                for o in out.as_chunks_mut::<4>().0 {
+                    o.copy_from_slice(&cur.0.0);
+                    cur *= w;
+                }
+            });
+        tw
+    };
+    let (tw, twi) = rayon::join(|| powers(omega), || powers(omega_inv));
+    let mut consts = Vec::with_capacity(levels + 1);
+    consts.push(Fr::ONE);
+    for lvl in 0..levels {
+        let n = 32usize << lvl;
+        consts.push(Fr::from(n as u64).inverse()?);
+    }
+    let (ra, rb) = ctx.cuda.interp_pair(
+        fr_words(xs),
+        fr_words(wa),
+        fr_words(wb),
+        k,
+        &tw,
+        &twi,
+        fr_words(&consts),
+    )?;
+    let to_fr = |raw: Vec<u64>| -> Vec<Fr> {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| Fr::new_unchecked(BigInt(*c)))
+            .collect()
+    };
+    Some((to_fr(ra), to_fr(rb)))
+}
+
 /// CUDA in-place NTT over the BN254 scalar field: `a[i] <- sum_j a[j] * omega^(i*j)` in natural
 /// order. `a.len()` must be a power of two and `omega` a root of unity of that order. Returns
 /// `None`, leaving `a` untouched, if the device cannot run it.
