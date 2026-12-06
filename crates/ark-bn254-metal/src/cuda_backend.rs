@@ -55,6 +55,54 @@ impl Drop for InterpDev {
     }
 }
 
+/// A buffer of `len` `Fr` elements (each 4 `u64` Montgomery limbs) held on the device.
+#[derive(Debug)]
+pub(crate) struct DeviceFrBuf {
+    buf: CudaSlice<u64>,
+    len: usize,
+}
+
+impl Drop for DeviceFrBuf {
+    fn drop(&mut self) {
+        free_on_this_thread(&self.buf);
+    }
+}
+
+/// Device tables for batched size-`u` row IFFT + `u^-1 * delta_inv[t]^j` coset scaling.
+#[derive(Debug)]
+pub(crate) struct CosetScaleDev {
+    u: usize,
+    n_pts: usize,
+    log_u: u32,
+    lo_shift: u32,
+    lo_mask: u32,
+    hi_len: u32,
+    mu_inv_tw: CudaSlice<u64>,
+    lo: CudaSlice<u64>,
+    hi: CudaSlice<u64>,
+}
+
+impl Drop for CosetScaleDev {
+    fn drop(&mut self) {
+        free_on_this_thread(&self.mu_inv_tw);
+    }
+}
+
+/// Source of polynomial coefficients for [`CudaBackend::fr_quotient`].
+pub(crate) enum FrPolySrc<'a> {
+    Host(&'a [u64]),
+    Dev(&'a DeviceFrBuf),
+}
+
+impl FrPolySrc<'_> {
+    fn elem_len(&self) -> Option<usize> {
+        match self {
+            Self::Host(s) => s.len().is_multiple_of(4).then_some(s.len() / 4),
+            Self::Dev(d) => Some(d.len),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CudaBackend {
     stream: Arc<CudaStream>,
@@ -94,6 +142,9 @@ pub(crate) struct CudaBackend {
     ntt_stage_fn: CudaFunction,
     ntt_bitrev_fn: CudaFunction,
     fr_scale_fn: CudaFunction,
+    fr_fill_powers_fn: CudaFunction,
+    fr_pad_copy_fn: CudaFunction,
+    coset_bitrev_scale_fn: CudaFunction,
     fr_mul_sub_fn: CudaFunction,
     fr_sub_mul_fn: CudaFunction,
     fr_mul_add_per_fn: CudaFunction,
@@ -452,6 +503,9 @@ impl CudaBackend {
             ntt_stage_fn: module.load_function("fr_ntt_stage").ok()?,
             ntt_bitrev_fn: module.load_function("fr_bitrev").ok()?,
             fr_scale_fn: module.load_function("fr_scale").ok()?,
+            fr_fill_powers_fn: module.load_function("fr_fill_powers").ok()?,
+            fr_pad_copy_fn: module.load_function("fr_pad_copy").ok()?,
+            coset_bitrev_scale_fn: module.load_function("coset_bitrev_scale").ok()?,
             fr_mul_sub_fn: module.load_function("fr_mul_sub").ok()?,
             fr_sub_mul_fn: module.load_function("fr_sub_mul").ok()?,
             fr_mul_add_per_fn: module.load_function("fr_mul_add_per").ok()?,
@@ -1550,20 +1604,21 @@ impl CudaBackend {
     pub(crate) fn fr_quotient(
         &self,
         n: usize,
-        polys: [&[u64]; 7],
+        polys: [FrPolySrc<'_>; 7],
         pd: &[u64],
-        tws: [&[u64]; 2],
+        tw_tables: [(&[u64], &[u64]); 2],
         scales: [(&[u64], &[u64]); 4],
         one: &[u64; 4],
     ) -> Option<(Vec<u64>, bool, bool)> {
         let period = pd.len() / 4;
+        let half = n / 2;
         if n < 2 * FR_SCALE_LO
             || !n.is_power_of_two()
             || n > 1 << 26
-            || tws.iter().any(|t| t.len() != 2 * n)
-            || polys
+            || tw_tables
                 .iter()
-                .any(|p| p.len() > 4 * n || !p.len().is_multiple_of(4))
+                .any(|(hi, lo)| hi.len() != 4 * (half / FR_SCALE_LO) || lo.len() != 4 * FR_SCALE_LO)
+            || polys.iter().any(|p| p.elem_len().is_none_or(|len| len > n))
             || pd.len() != 4 * period
             || period == 0
             || !period.is_power_of_two()
@@ -1574,7 +1629,7 @@ impl CudaBackend {
         {
             return None;
         }
-        self.on_device(|| self.fr_quotient_checked(n, polys, pd, tws, scales, one))
+        self.on_device(|| self.fr_quotient_checked(n, polys, pd, tw_tables, scales, one))
     }
 
     /// [`Self::fr_quotient`] once the shapes are checked.
@@ -1582,28 +1637,55 @@ impl CudaBackend {
     fn fr_quotient_checked(
         &self,
         n: usize,
-        polys: [&[u64]; 7],
+        polys: [FrPolySrc<'_>; 7],
         pd: &[u64],
-        [tw, twi]: [&[u64]; 2],
+        [tw_t, twi_t]: [(&[u64], &[u64]); 2],
         [to1, from1, to2, plain_inv]: [(&[u64], &[u64]); 4],
         one: &[u64; 4],
     ) -> Option<(Vec<u64>, bool, bool)> {
         let s = &self.stream;
         let n32 = dim(n)?;
+        let half32 = dim(n / 2)?;
+        // Copy and zero-extend a device buffer of `in_len` Frs into a fresh `n`-element buffer.
+        let pad_dev = |inp: &CudaSlice<u64>, in_len: usize| -> Option<CudaSlice<u64>> {
+            let in32 = dim(in_len)?;
+            // SAFETY: `fr_pad_copy` writes all `n` elements.
+            let mut out = unsafe { s.alloc::<u64>(4 * n) }.ok()?;
+            let mut l = s.launch_builder(&self.fr_pad_copy_fn);
+            l.arg(inp).arg(&mut out).arg(&in32).arg(&n32);
+            // SAFETY: matches `fr_pad_copy` in cuda/ntt.cu; `inp` has `in_len <= n` elements.
+            unsafe { l.launch(Self::fr_cfg(n32)) }.ok()?;
+            Some(out)
+        };
         // A polynomial's coefficients, zero-extended to `n`.
-        let padded = |v: &[u64]| -> Option<CudaSlice<u64>> {
-            if v.len() == 4 * n {
-                return self.upload(v);
+        let padded = |src: &FrPolySrc<'_>| -> Option<CudaSlice<u64>> {
+            match *src {
+                FrPolySrc::Dev(d) => pad_dev(&d.buf, d.len),
+                FrPolySrc::Host(v) => {
+                    if v.len() == 4 * n {
+                        return self.upload(v);
+                    }
+                    let mut d = s.alloc_zeros::<u64>(4 * n).ok()?;
+                    if !v.is_empty() {
+                        s.memcpy_htod(v, &mut d).ok()?;
+                        s.synchronize().ok()?;
+                    }
+                    Some(d)
+                }
             }
-            let mut d = s.alloc_zeros::<u64>(4 * n).ok()?;
-            if !v.is_empty() {
-                s.memcpy_htod(v, &mut d).ok()?;
-                s.synchronize().ok()?;
-            }
-            Some(d)
         };
         let tables = |(hi, lo): (&[u64], &[u64])| Some((self.upload(hi)?, self.upload(lo)?));
-        let (d_tw, d_twi) = (self.upload(tw)?, self.upload(twi)?);
+        let fill_tw = |(hi, lo): (&[u64], &[u64])| -> Option<CudaSlice<u64>> {
+            let (d_hi, d_lo) = tables((hi, lo))?;
+            // SAFETY: `fr_fill_powers` writes all `n / 2` elements.
+            let mut out = unsafe { s.alloc::<u64>(2 * n) }.ok()?;
+            let mut l = s.launch_builder(&self.fr_fill_powers_fn);
+            l.arg(&mut out).arg(&d_hi).arg(&d_lo).arg(&half32);
+            // SAFETY: matches `fr_fill_powers` in cuda/ntt.cu; tables cover `n / 2` elements.
+            unsafe { l.launch(Self::fr_cfg(half32)) }.ok()?;
+            Some(out)
+        };
+        let (d_tw, d_twi) = (fill_tw(tw_t)?, fill_tw(twi_t)?);
         let (t_to1, t_from1, t_to2) = (tables(to1)?, tables(from1)?, tables(to2)?);
         let t_plain_inv = tables(plain_inv)?;
         let d_one = self.upload(one)?;
@@ -1628,11 +1710,11 @@ impl CudaBackend {
         let d_pd = self.upload(pd)?;
         let mask = dim(pd.len() / 4)? - 1;
         let [p1a, p1b, p0a, p0b, z0, r, z] = polys;
-        let d_z0 = padded(z0)?;
+        let d_z0 = padded(&z0)?;
         // ax = z0 * p1a + g * p0a and bx likewise, by cyclic products of size `n`.
         let (d_ax, d_bx) = {
-            let e_z0 = self.queue_ntt(&mut padded(z0)?, &d_tw, n32)?;
-            let product = |p1: &[u64], p0: &[u64]| -> Option<CudaSlice<u64>> {
+            let e_z0 = self.queue_ntt(&mut pad_dev(&d_z0, n)?, &d_tw, n32)?;
+            let product = |p1: &FrPolySrc<'_>, p0: &FrPolySrc<'_>| -> Option<CudaSlice<u64>> {
                 let mut e = self.queue_ntt(&mut padded(p1)?, &d_tw, n32)?;
                 let e_p0 = self.queue_ntt(&mut padded(p0)?, &d_tw, n32)?;
                 let mut l = s.launch_builder(&self.fr_mul_add_per_fn);
@@ -1649,9 +1731,9 @@ impl CudaBackend {
                 let raw = self.queue_ntt(&mut e, &d_twi, n32)?;
                 scaled(&raw, &t_plain_inv)
             };
-            (product(p1a, p0a)?, product(p1b, p0b)?)
+            (product(&p1a, &p0a)?, product(&p1b, &p0b)?)
         };
-        let (d_r, d_z) = (padded(r)?, padded(z)?);
+        let (d_r, d_z) = (padded(&r)?, padded(&z)?);
 
         // out = a * b - c * d
         let mul_sub = |a: &CudaSlice<u64>,
@@ -1762,6 +1844,97 @@ impl CudaBackend {
 
     /// `vals[t*u + s]` holds the weight of point `t` in slice `s`; on success it holds
     /// coefficient `t` of slice `s`'s interpolant. `vals` is only written on success.
+    /// Runs the interpolation tree on `d_v` (`plan.n_pts * u` Frs) in place on `self.stream`.
+    fn interp_in_place_on_device(
+        &self,
+        plan: &InterpDev,
+        d_v: &mut CudaSlice<u64>,
+        u: usize,
+    ) -> Option<()> {
+        let s = &self.stream;
+        let k = plan.k;
+        let total = u.checked_mul(k)?;
+        // SAFETY: `interp_leaf` writes all of `d_b`.
+        let mut d_b = unsafe { s.alloc::<u64>(total * 4) }.ok()?;
+        // SAFETY: `interp_expand` writes all of `d_a` before each level reads it.
+        let mut d_a = unsafe { s.alloc::<u64>(total * 8) }.ok()?;
+        let (total32, u32_, k32) = (dim(total)?, dim(u)?, dim(k)?);
+        let [leaf, expand, fwd, inv, merge, out, _, _] = &self.interp_fns;
+        let mut l = s.launch_builder(leaf);
+        l.arg(&*d_v)
+            .arg(&plan.mat)
+            .arg(&plan.lstart)
+            .arg(&mut d_b)
+            .arg(&total32)
+            .arg(&u32_)
+            .arg(&k32);
+        // SAFETY: matches `interp_leaf` in cuda/ntt.cu; buffer sizes checked by caller and
+        // the leaf ranges when the plan was made.
+        unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
+        drop(l);
+        let mut n = 2 * INTERP_LEAF as u32;
+        for (hl, hr) in plan.hl.iter().zip(&plan.hr) {
+            let h = n / 2;
+            let stride = k32 / n;
+            let mut l = s.launch_builder(expand);
+            l.arg(&d_b)
+                .arg(&mut d_a)
+                .arg(&plan.tw)
+                .arg(&total32)
+                .arg(&h)
+                .arg(&stride);
+            // SAFETY: matches `interp_expand`; `d_a` holds `2 * total` elements.
+            unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
+            drop(l);
+            let mut half = h / 2;
+            while half >= 1 {
+                let stride = k32 / (2 * half);
+                let mut l = s.launch_builder(fwd);
+                l.arg(&mut d_a)
+                    .arg(&plan.tw)
+                    .arg(&total32)
+                    .arg(&half)
+                    .arg(&stride);
+                // SAFETY: matches `interp_fwd`; `d_a` holds `2 * total` elements
+                // (`total` pairs).
+                unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
+                half /= 2;
+            }
+            let mut l = s.launch_builder(merge);
+            l.arg(&d_a)
+                .arg(hl)
+                .arg(hr)
+                .arg(&mut d_b)
+                .arg(&total32)
+                .arg(&n)
+                .arg(&k32);
+            // SAFETY: matches `interp_merge`; `hl`/`hr` hold `k` elements each.
+            unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
+            drop(l);
+            let pairs = total32 / 2;
+            let mut half = 1u32;
+            while half < n {
+                let stride = k32 / (2 * half);
+                let mut l = s.launch_builder(inv);
+                l.arg(&mut d_b)
+                    .arg(&plan.twi)
+                    .arg(&pairs)
+                    .arg(&half)
+                    .arg(&stride);
+                // SAFETY: matches `interp_inv`; `d_b` holds `total` elements.
+                unsafe { l.launch(Self::fr_cfg(pairs)) }.ok()?;
+                half *= 2;
+            }
+            n *= 2;
+        }
+        let n_out = dim(plan.n_pts * u)?;
+        let mut l = s.launch_builder(out);
+        l.arg(&d_b).arg(d_v).arg(&n_out).arg(&u32_).arg(&k32);
+        // SAFETY: matches `interp_out`; `d_v` holds `n_pts * u` elements and `n_pts <= k`.
+        unsafe { l.launch(Self::fr_cfg(n_out)) }.ok()?;
+        Some(())
+    }
+
     pub(crate) fn interp(&self, plan: &InterpDev, vals: &mut [u64], u: usize) -> Option<()> {
         let k = plan.k;
         let total = u.checked_mul(k)?;
@@ -1769,92 +1942,115 @@ impl CudaBackend {
             return None;
         }
         let out = self.on_device(|| {
-            let s = &self.stream;
             let mut d_v = self.upload(vals)?;
-            // SAFETY: `interp_leaf` writes all of `d_b`.
-            let mut d_b = unsafe { s.alloc::<u64>(total * 4) }.ok()?;
-            // SAFETY: `interp_expand` writes all of `d_a` before each level reads it.
-            let mut d_a = unsafe { s.alloc::<u64>(total * 8) }.ok()?;
-            let (total32, u32_, k32) = (dim(total)?, dim(u)?, dim(k)?);
-            let [leaf, expand, fwd, inv, merge, out, _, _] = &self.interp_fns;
-            let mut l = s.launch_builder(leaf);
-            l.arg(&d_v)
-                .arg(&plan.mat)
-                .arg(&plan.lstart)
-                .arg(&mut d_b)
-                .arg(&total32)
-                .arg(&u32_)
-                .arg(&k32);
-            // SAFETY: matches `interp_leaf` in cuda/ntt.cu; buffer sizes checked above and
-            // the leaf ranges when the plan was made.
-            unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
-            drop(l);
-            let mut n = 2 * INTERP_LEAF as u32;
-            for (hl, hr) in plan.hl.iter().zip(&plan.hr) {
-                let h = n / 2;
-                let stride = k32 / n;
-                let mut l = s.launch_builder(expand);
-                l.arg(&d_b)
-                    .arg(&mut d_a)
-                    .arg(&plan.tw)
-                    .arg(&total32)
-                    .arg(&h)
-                    .arg(&stride);
-                // SAFETY: matches `interp_expand`; `d_a` holds `2 * total` elements.
-                unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
-                drop(l);
-                let mut half = h / 2;
-                while half >= 1 {
-                    let stride = k32 / (2 * half);
-                    let mut l = s.launch_builder(fwd);
-                    l.arg(&mut d_a)
-                        .arg(&plan.tw)
-                        .arg(&total32)
-                        .arg(&half)
-                        .arg(&stride);
-                    // SAFETY: matches `interp_fwd`; `d_a` holds `2 * total` elements
-                    // (`total` pairs).
-                    unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
-                    half /= 2;
-                }
-                let mut l = s.launch_builder(merge);
-                l.arg(&d_a)
-                    .arg(hl)
-                    .arg(hr)
-                    .arg(&mut d_b)
-                    .arg(&total32)
-                    .arg(&n)
-                    .arg(&k32);
-                // SAFETY: matches `interp_merge`; `hl`/`hr` hold `k` elements each.
-                unsafe { l.launch(Self::fr_cfg(total32)) }.ok()?;
-                drop(l);
-                let pairs = total32 / 2;
-                let mut half = 1u32;
-                while half < n {
-                    let stride = k32 / (2 * half);
-                    let mut l = s.launch_builder(inv);
-                    l.arg(&mut d_b)
-                        .arg(&plan.twi)
-                        .arg(&pairs)
-                        .arg(&half)
-                        .arg(&stride);
-                    // SAFETY: matches `interp_inv`; `d_b` holds `total` elements.
-                    unsafe { l.launch(Self::fr_cfg(pairs)) }.ok()?;
-                    half *= 2;
-                }
-                n *= 2;
-            }
-            let n_out = dim(plan.n_pts * u)?;
-            let mut l = s.launch_builder(out);
-            l.arg(&d_b).arg(&mut d_v).arg(&n_out).arg(&u32_).arg(&k32);
-            // SAFETY: matches `interp_out`; `d_v` holds `n_pts * u` elements and
-            // `n_pts <= k`.
-            unsafe { l.launch(Self::fr_cfg(n_out)) }.ok()?;
-            drop(l);
+            self.interp_in_place_on_device(plan, &mut d_v, u)?;
             self.download(&d_v)
         })?;
         vals.copy_from_slice(&out);
         Some(())
+    }
+
+    /// Uploads reusable tables for batched size-`u` gate-coset IFFT + `delta_inv^j` scaling.
+    pub(crate) fn coset_scale_plan(
+        &self,
+        u: usize,
+        n_pts: usize,
+        mu_inv_tw: &[u64],
+        lo: &[u64],
+        hi: &[u64],
+    ) -> Option<CosetScaleDev> {
+        if !u.is_power_of_two() || u < 2 || n_pts == 0 || mu_inv_tw.len() != u * 2 {
+            return None;
+        }
+        let log_u = u.trailing_zeros();
+        let lo_shift = log_u / 2;
+        let lo_len = 1usize << lo_shift;
+        let hi_len = u >> lo_shift;
+        if lo.len() != n_pts.checked_mul(lo_len)?.checked_mul(4)?
+            || hi.len() != n_pts.checked_mul(hi_len)?.checked_mul(4)?
+        {
+            return None;
+        }
+        let hi_len32 = dim(hi_len)?;
+        self.on_device(|| {
+            Some(CosetScaleDev {
+                u,
+                n_pts,
+                log_u,
+                lo_shift,
+                lo_mask: (lo_len - 1) as u32,
+                hi_len: hi_len32,
+                mu_inv_tw: self.upload(mu_inv_tw)?,
+                lo: self.upload(lo)?,
+                hi: self.upload(hi)?,
+            })
+        })
+    }
+
+    /// Runs the per-row size-`u` inverse DFT + `u^-1 * delta_inv^j` scaling and the batched
+    /// interpolation on the device, keeping the resulting `n_pts * u` polynomial coefficients
+    /// resident on the device and optionally downloading them to the host.
+    pub(crate) fn interp_coset_dev(
+        &self,
+        plan: &InterpDev,
+        coset: &CosetScaleDev,
+        vals: &[u64],
+        download_host: bool,
+    ) -> Option<(DeviceFrBuf, Option<Vec<u64>>)> {
+        let u = coset.u;
+        let n_pts = plan.n_pts;
+        let elem_len = n_pts.checked_mul(u)?;
+        let total = u.checked_mul(plan.k)?;
+        if n_pts != coset.n_pts || vals.len() != elem_len.checked_mul(4)? || total >= 1 << 30 {
+            return None;
+        }
+        let (elem32, u32_, pairs32) = (dim(elem_len)?, dim(u)?, dim(elem_len / 2)?);
+        self.on_device(|| {
+            let s = &self.stream;
+            let mut d_v = self.upload(vals)?;
+            let fwd = &self.interp_fns[2];
+            let mut half = u32_ / 2;
+            while half >= 1 {
+                let stride = u32_ / (2 * half);
+                let mut l = s.launch_builder(fwd);
+                l.arg(&mut d_v)
+                    .arg(&coset.mu_inv_tw)
+                    .arg(&pairs32)
+                    .arg(&half)
+                    .arg(&stride);
+                // SAFETY: matches `interp_fwd` on `n_pts` contiguous blocks of size `u`.
+                unsafe { l.launch(Self::fr_cfg(pairs32)) }.ok()?;
+                half /= 2;
+            }
+            {
+                let mut l = s.launch_builder(&self.coset_bitrev_scale_fn);
+                l.arg(&mut d_v)
+                    .arg(&coset.lo)
+                    .arg(&coset.hi)
+                    .arg(&elem32)
+                    .arg(&u32_)
+                    .arg(&coset.log_u)
+                    .arg(&coset.lo_shift)
+                    .arg(&coset.lo_mask)
+                    .arg(&coset.hi_len);
+                // SAFETY: matches `coset_bitrev_scale` in cuda/ntt.cu; sizes checked above.
+                unsafe { l.launch(Self::fr_cfg(elem32)) }.ok()?;
+            }
+            self.interp_in_place_on_device(plan, &mut d_v, u)?;
+            let host = if download_host {
+                Some(self.download(&d_v)?)
+            } else {
+                s.synchronize().ok()?;
+                None
+            };
+            Some((
+                DeviceFrBuf {
+                    buf: d_v,
+                    len: elem_len,
+                },
+                host,
+            ))
+        })
     }
 
     /// Computes both interpolants `sum_i w[i] * prod_{j != i} (X - xs[j])` for `wa` and `wb`

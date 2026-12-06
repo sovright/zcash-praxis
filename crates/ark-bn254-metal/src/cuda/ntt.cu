@@ -122,6 +122,49 @@ extern "C" __global__ void fr_scale(const U256 *in, U256 *out, const U256 *hi, c
     out[i] = fr_mul(in[i], fr_mul(hi[i >> 11], lo[i & 2047]));
 }
 
+// out[i] = hi[i >> 11] * lo[i & 2047]: materialize `c * g^i` twiddle table on the device.
+extern "C" __global__ void fr_fill_powers(U256 *out, const U256 *hi, const U256 *lo, u32 n) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = fr_mul(hi[i >> 11], lo[i & 2047]);
+}
+
+// out[i] = i < in_len ? in[i] : 0
+extern "C" __global__ void fr_pad_copy(const U256 *in, U256 *out, u32 in_len, u32 out_len) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= out_len) return;
+    if (i < in_len) {
+        out[i] = in[i];
+    } else {
+        U256 z = {};
+        out[i] = z;
+    }
+}
+
+// Bit-reverse each size-`u` row in-place and scale element `j` of row `t` by
+// `lo[t * (1 << lo_shift) + (j & lo_mask)] * hi[t * hi_len + (j >> lo_shift)]`.
+extern "C" __global__ void coset_bitrev_scale(U256 *vals, const U256 *lo, const U256 *hi,
+                                              u32 total, u32 u, u32 log_u, u32 lo_shift,
+                                              u32 lo_mask, u32 hi_len) {
+    u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    u32 row = idx >> log_u;
+    u32 j = idx & (u - 1);
+    u32 br = __brev(j) >> (32 - log_u);
+    if (j > br) return;
+    u32 base = row << log_u;
+    U256 a = vals[base + j];
+    U256 b = vals[base + br];
+    U256 sb = fr_mul(lo[(row << lo_shift) + (br & lo_mask)], hi[row * hi_len + (br >> lo_shift)]);
+    if (j == br) {
+        vals[base + j] = fr_mul(a, sb);
+        return;
+    }
+    U256 sj = fr_mul(lo[(row << lo_shift) + (j & lo_mask)], hi[row * hi_len + (j >> lo_shift)]);
+    vals[base + j] = fr_mul(b, sj);
+    vals[base + br] = fr_mul(a, sb);
+}
+
 // out[i] = a[i] * b[i] - c[i] * d[i]
 extern "C" __global__ void fr_mul_sub(const U256 *a, const U256 *b, const U256 *c, const U256 *d,
                                       U256 *out, u32 n) {

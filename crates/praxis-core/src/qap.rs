@@ -739,50 +739,131 @@ impl<F: PrimeField + FftField> SparseQap<F> {
 
         let coset_plan = GateTransformPlan::new(u, self.points.mu)?;
         let gate_dev = gate_interp_dev(&delta_u, &coset_weights, u);
+        let coset_dev = gate_coset_dev(u, self.points.mu, &delta_inv);
 
-        let r = interpolate_on_gate_cosets(
-            r_vals,
-            gates_max,
-            u,
-            &coset_plan,
-            &delta_inv,
-            &coset_tree,
-            &coset_weights,
-            gate_dev.as_ref(),
-        );
-        if r.coeffs.len() > n_gate_pts {
-            return Err(PraxisError::DecryptionError(
-                "AllowedRem violated: deg(R) >= U * gates_max".into(),
-            ));
-        }
-        for (k, &c) in r.coeffs.iter().enumerate() {
-            if k % u == 0 && !c.is_zero() {
-                return Err(PraxisError::DecryptionError(format!(
-                    "AllowedRem violated at k={k}"
-                )));
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        let mut dev_polys: Option<[crate::gpu::DeviceFrBuf; 3]> = None;
+
+        let (r, p1a, p1b) = {
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            let dev_res = if let (Some(gdev), Some(cdev)) = (gate_dev.as_ref(), coset_dev.as_ref())
+            {
+                interp_gate_cosets_resident(gdev, cdev, &r_vals, &p1a_vals, &p1b_vals)
+            } else {
+                None
+            };
+            #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+            let dev_res: Option<(DensePolynomial<F>, ())> = None;
+
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            if let Some((r_poly, d_r, d_p1a, d_p1b)) = dev_res {
+                if r_poly.coeffs.len() > n_gate_pts {
+                    return Err(PraxisError::DecryptionError(
+                        "AllowedRem violated: deg(R) >= U * gates_max".into(),
+                    ));
+                }
+                for (k, &c) in r_poly.coeffs.iter().enumerate() {
+                    if k % u == 0 && !c.is_zero() {
+                        return Err(PraxisError::DecryptionError(format!(
+                            "AllowedRem violated at k={k}"
+                        )));
+                    }
+                }
+                dev_polys = Some([d_p1a, d_p1b, d_r]);
+                (r_poly, DensePolynomial::zero(), DensePolynomial::zero())
+            } else {
+                let r = interpolate_on_gate_cosets(
+                    r_vals,
+                    gates_max,
+                    u,
+                    &coset_plan,
+                    &delta_inv,
+                    &coset_tree,
+                    &coset_weights,
+                    gate_dev.as_ref(),
+                );
+                if r.coeffs.len() > n_gate_pts {
+                    return Err(PraxisError::DecryptionError(
+                        "AllowedRem violated: deg(R) >= U * gates_max".into(),
+                    ));
+                }
+                for (k, &c) in r.coeffs.iter().enumerate() {
+                    if k % u == 0 && !c.is_zero() {
+                        return Err(PraxisError::DecryptionError(format!(
+                            "AllowedRem violated at k={k}"
+                        )));
+                    }
+                }
+                let p1a = interpolate_on_gate_cosets(
+                    p1a_vals,
+                    gates_max,
+                    u,
+                    &coset_plan,
+                    &delta_inv,
+                    &coset_tree,
+                    &coset_weights,
+                    gate_dev.as_ref(),
+                );
+                let p1b = interpolate_on_gate_cosets(
+                    p1b_vals,
+                    gates_max,
+                    u,
+                    &coset_plan,
+                    &delta_inv,
+                    &coset_tree,
+                    &coset_weights,
+                    gate_dev.as_ref(),
+                );
+                (r, p1a, p1b)
             }
-        }
-
-        let p1a = interpolate_on_gate_cosets(
-            p1a_vals,
-            gates_max,
-            u,
-            &coset_plan,
-            &delta_inv,
-            &coset_tree,
-            &coset_weights,
-            gate_dev.as_ref(),
-        );
-        let p1b = interpolate_on_gate_cosets(
-            p1b_vals,
-            gates_max,
-            u,
-            &coset_plan,
-            &delta_inv,
-            &coset_tree,
-            &coset_weights,
-            gate_dev.as_ref(),
-        );
+            #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+            {
+                let _ = (dev_res, coset_dev);
+                let r = interpolate_on_gate_cosets(
+                    r_vals,
+                    gates_max,
+                    u,
+                    &coset_plan,
+                    &delta_inv,
+                    &coset_tree,
+                    &coset_weights,
+                    gate_dev.as_ref(),
+                );
+                if r.coeffs.len() > n_gate_pts {
+                    return Err(PraxisError::DecryptionError(
+                        "AllowedRem violated: deg(R) >= U * gates_max".into(),
+                    ));
+                }
+                for (k, &c) in r.coeffs.iter().enumerate() {
+                    if k % u == 0 && !c.is_zero() {
+                        return Err(PraxisError::DecryptionError(format!(
+                            "AllowedRem violated at k={k}"
+                        )));
+                    }
+                }
+                let p1a = interpolate_on_gate_cosets(
+                    p1a_vals,
+                    gates_max,
+                    u,
+                    &coset_plan,
+                    &delta_inv,
+                    &coset_tree,
+                    &coset_weights,
+                    gate_dev.as_ref(),
+                );
+                let p1b = interpolate_on_gate_cosets(
+                    p1b_vals,
+                    gates_max,
+                    u,
+                    &coset_plan,
+                    &delta_inv,
+                    &coset_tree,
+                    &coset_weights,
+                    gate_dev.as_ref(),
+                );
+                (r, p1a, p1b)
+            }
+        };
         drop(coset_plan);
         drop(delta_inv);
         drop(coset_weights);
@@ -861,22 +942,53 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         // With a device, steps 4 and 5 run there without the polynomials coming back.
         let s_dev = crate::prof::span("dec.quot.s5_quotient");
         let dev = match (&domain_m, &cosets) {
-            (Some(domain_m), Some((offset1, _, offset2, _))) => quotient_dev(
-                domain_m,
-                [
-                    &p1a.coeffs,
-                    &p1b.coeffs,
-                    &p0a.coeffs,
-                    &p0b.coeffs,
-                    &self.z0.coeffs,
-                    &r.coeffs,
-                    &self.z.coeffs,
-                ],
-                (&p_delta, u),
-                (*offset1, *offset2),
-            ),
+            (Some(domain_m), Some((offset1, _, offset2, _))) => {
+                #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+                let res = if let Some([d_p1a, d_p1b, d_r]) = dev_polys.as_ref() {
+                    quotient_dev_resident(
+                        domain_m,
+                        [d_p1a, d_p1b, d_r],
+                        [&p0a.coeffs, &p0b.coeffs, &self.z0.coeffs, &self.z.coeffs],
+                        (&p_delta, u),
+                        (*offset1, *offset2),
+                    )
+                } else {
+                    quotient_dev(
+                        domain_m,
+                        [
+                            &p1a.coeffs,
+                            &p1b.coeffs,
+                            &p0a.coeffs,
+                            &p0b.coeffs,
+                            &self.z0.coeffs,
+                            &r.coeffs,
+                            &self.z.coeffs,
+                        ],
+                        (&p_delta, u),
+                        (*offset1, *offset2),
+                    )
+                };
+                #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+                let res = quotient_dev(
+                    domain_m,
+                    [
+                        &p1a.coeffs,
+                        &p1b.coeffs,
+                        &p0a.coeffs,
+                        &p0b.coeffs,
+                        &self.z0.coeffs,
+                        &r.coeffs,
+                        &self.z.coeffs,
+                    ],
+                    (&p_delta, u),
+                    (*offset1, *offset2),
+                );
+                res
+            }
             _ => None,
         };
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        drop(dev_polys);
         drop(s_dev);
         let ho = if let Some((mut ho, z_zero, nonzero)) = dev {
             if z_zero {
@@ -2154,6 +2266,79 @@ fn gate_interp_dev<F: FftField>(_xs: &[F], _weights: &[F], _u: usize) -> Option<
     None
 }
 
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+type GateCosetDev = crate::gpu::CosetScalePlan;
+#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+type GateCosetDev = ();
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn gate_coset_dev<F: FftField>(u: usize, mu: F, delta_inv: &[F]) -> Option<GateCosetDev> {
+    use std::any::TypeId;
+    if TypeId::of::<F>() != TypeId::of::<Fr>()
+        || !u.is_power_of_two()
+        || u < 64
+        || delta_inv.len() < 256
+    {
+        return None;
+    }
+    let ctx = crate::gpu::GpuContext::global()?;
+    // SAFETY: `F` is `Fr` (checked by `TypeId` above).
+    unsafe {
+        let mu = *(&mu as *const F).cast::<Fr>();
+        let delta_inv =
+            std::slice::from_raw_parts(delta_inv.as_ptr().cast::<Fr>(), delta_inv.len());
+        crate::gpu::cuda_coset_scale_plan(ctx, u, mu, delta_inv)
+    }
+}
+
+#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+fn gate_coset_dev<F: FftField>(_u: usize, _mu: F, _delta_inv: &[F]) -> Option<GateCosetDev> {
+    None
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[allow(clippy::type_complexity)]
+fn interp_gate_cosets_resident<F: FftField>(
+    plan: &GateInterpDev,
+    coset: &GateCosetDev,
+    r_vals: &[F],
+    p1a_vals: &[F],
+    p1b_vals: &[F],
+) -> Option<(
+    DensePolynomial<F>,
+    crate::gpu::DeviceFrBuf,
+    crate::gpu::DeviceFrBuf,
+    crate::gpu::DeviceFrBuf,
+)> {
+    use std::any::TypeId;
+    if TypeId::of::<F>() != TypeId::of::<Fr>() {
+        return None;
+    }
+    let ctx = crate::gpu::GpuContext::global()?;
+    // SAFETY: `F` is `Fr` (checked by `TypeId` above).
+    unsafe {
+        let cast = |v: &[F]| std::slice::from_raw_parts(v.as_ptr().cast::<Fr>(), v.len());
+        let (d_r, r_host) =
+            crate::gpu::cuda_interp_coset_dev(ctx, plan, coset, cast(r_vals), true)?;
+        let (d_p1a, _) =
+            crate::gpu::cuda_interp_coset_dev(ctx, plan, coset, cast(p1a_vals), false)?;
+        let (d_p1b, _) =
+            crate::gpu::cuda_interp_coset_dev(ctx, plan, coset, cast(p1b_vals), false)?;
+        let mut r_vec = std::mem::ManuallyDrop::new(r_host?);
+        let r_vec = Vec::from_raw_parts(
+            r_vec.as_mut_ptr().cast::<F>(),
+            r_vec.len(),
+            r_vec.capacity(),
+        );
+        Some((
+            DensePolynomial::from_coefficients_vec(r_vec),
+            d_r,
+            d_p1a,
+            d_p1b,
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn interpolate_on_gate_cosets<F: FftField>(
     mut vals: Vec<F>,
@@ -2165,7 +2350,22 @@ fn interpolate_on_gate_cosets<F: FftField>(
     coset_weights: &[F],
     dev: Option<&GateInterpDev>,
 ) -> DensePolynomial<F> {
+    let u_inv = F::from(u as u64).inverse();
     vals.par_chunks_mut(u).enumerate().for_each(|(t, chunk)| {
+        if chunk.iter().all(|c| c.is_zero()) {
+            return;
+        }
+        if let Some(u_inv) = u_inv
+            && chunk[1..].iter().all(|c| c.is_zero())
+        {
+            let mut v = chunk[0] * u_inv;
+            let d_inv = delta_inv[t];
+            for c in chunk.iter_mut() {
+                *c = v;
+                v *= d_inv;
+            }
+            return;
+        }
         coset_plan.inverse_in_place(chunk);
         let d_inv = delta_inv[t];
         let mut dp = F::one();
@@ -2615,6 +2815,47 @@ fn gpu_mul_domain<F: FftField>(len: usize) -> Option<GeneralEvaluationDomain<F>>
 /// `bx = z0 * p1b + P_delta(X^U) * p0b`, from the cosets `offsets.0` and `offsets.1` of
 /// `domain` (see `cuda_fr_quotient`). `None` when the field, domain or device does not
 /// qualify.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn quotient_dev_resident<F: FftField>(
+    domain: &GeneralEvaluationDomain<F>,
+    dev_polys: [&crate::gpu::DeviceFrBuf; 3],
+    host_polys: [&[F]; 4],
+    (p_delta, u): (&DensePolynomial<F>, usize),
+    offsets: (F, F),
+) -> Option<(Vec<F>, bool, bool)> {
+    use std::any::TypeId;
+    if TypeId::of::<F>() != TypeId::of::<Fr>()
+        || !matches!(domain, GeneralEvaluationDomain::Radix2(_))
+        || domain.size() < CUDA_NTT_MIN
+        || !domain.size().is_multiple_of(u)
+    {
+        return None;
+    }
+    let wu = domain.group_gen().pow([u as u64]);
+    let pd: Vec<F> = (0..domain.size() / u)
+        .into_par_iter()
+        .map(|k| horner_eval_serial(&p_delta.coeffs, wu.pow([k as u64])))
+        .collect();
+    let ctx = crate::gpu::GpuContext::global()?;
+    // SAFETY: `F` is `Fr` (checked by `TypeId` above).
+    unsafe {
+        let cast = |p: &[F]| std::slice::from_raw_parts(p.as_ptr().cast::<Fr>(), p.len());
+        let fr = |x: &F| *(x as *const F).cast::<Fr>();
+        let (ho, z_zero, nonzero) = crate::gpu::cuda_fr_quotient_dev(
+            ctx,
+            domain.size(),
+            dev_polys,
+            host_polys.map(cast),
+            cast(&pd),
+            fr(&domain.group_gen()),
+            (fr(&offsets.0), fr(&offsets.1)),
+        )?;
+        let mut ho = std::mem::ManuallyDrop::new(ho);
+        let ho = Vec::from_raw_parts(ho.as_mut_ptr().cast::<F>(), ho.len(), ho.capacity());
+        Some((ho, z_zero, nonzero))
+    }
+}
+
 #[cfg_attr(
     not(all(feature = "cuda", not(target_os = "macos"))),
     allow(unused_variables)

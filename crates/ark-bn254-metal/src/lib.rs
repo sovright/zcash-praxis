@@ -736,6 +736,15 @@ pub fn cuda_trace_hits(ctx: &GpuContext, sess: &TraceSession, out: &mut Vec<u64>
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 pub struct InterpPlan(cuda_backend::InterpDev);
 
+/// Device tables for batched row IFFT + `delta_inv^j` scaling in [`cuda_interp_coset_dev`].
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub struct CosetScalePlan(cuda_backend::CosetScaleDev);
+
+/// Device-resident buffer of `Fr` coefficients returned by [`cuda_interp_coset_dev`] and
+/// consumed by [`cuda_fr_quotient_dev`].
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub struct DeviceFrBuf(cuda_backend::DeviceFrBuf);
+
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 fn fr_words(a: &[ark_bn254::Fr]) -> &[u64] {
     const _: () = assert!(size_of::<ark_bn254::Fr>() == 32 && align_of::<ark_bn254::Fr>() == 8);
@@ -777,6 +786,81 @@ pub fn cuda_interp(
     let raw =
         unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr().cast::<u64>(), vals.len() * 4) };
     ctx.cuda.interp(&plan.0, raw, u)
+}
+
+/// Uploads reusable tables for batched size-`u` inverse DFT + `u^-1 * delta_inv^j` scaling.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub fn cuda_coset_scale_plan(
+    ctx: &GpuContext,
+    u: usize,
+    mu: ark_bn254::Fr,
+    delta_inv: &[ark_bn254::Fr],
+) -> Option<CosetScalePlan> {
+    use ark_bn254::Fr;
+    use ark_ff::{Field, One};
+    use rayon::prelude::*;
+    if !u.is_power_of_two() || u < 2 || delta_inv.is_empty() {
+        return None;
+    }
+    let mu_inv = mu.inverse()?;
+    let u_inv = Fr::from(u as u64).inverse()?;
+    let mut mu_inv_tw = Vec::with_capacity(u * 2);
+    let mut cur = Fr::one();
+    for _ in 0..u / 2 {
+        mu_inv_tw.extend_from_slice(&cur.0.0);
+        cur *= mu_inv;
+    }
+    let log_u = u.trailing_zeros();
+    let lo_shift = log_u / 2;
+    let lo_len = 1usize << lo_shift;
+    let hi_len = u >> lo_shift;
+    let n_pts = delta_inv.len();
+    let mut lo = vec![0u64; n_pts * lo_len * 4];
+    let mut hi = vec![0u64; n_pts * hi_len * 4];
+    lo.par_chunks_mut(lo_len * 4)
+        .zip(hi.par_chunks_mut(hi_len * 4))
+        .zip(delta_inv.par_iter())
+        .for_each(|((lo_row, hi_row), &d_inv)| {
+            let mut cur = u_inv;
+            for dst in lo_row.as_chunks_mut::<4>().0 {
+                dst.copy_from_slice(&cur.0.0);
+                cur *= d_inv;
+            }
+            let step = d_inv.pow([lo_len as u64]);
+            let mut cur_hi = Fr::one();
+            for dst in hi_row.as_chunks_mut::<4>().0 {
+                dst.copy_from_slice(&cur_hi.0.0);
+                cur_hi *= step;
+            }
+        });
+    ctx.cuda
+        .coset_scale_plan(u, n_pts, &mu_inv_tw, &lo, &hi)
+        .map(CosetScalePlan)
+}
+
+/// Runs the per-row size-`u` inverse DFT + `u^-1 * delta_inv^j` scaling and batched
+/// interpolation on the device, keeping the resulting polynomial coefficients on the device
+/// and optionally downloading them to the host.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub fn cuda_interp_coset_dev(
+    ctx: &GpuContext,
+    plan: &InterpPlan,
+    coset: &CosetScalePlan,
+    vals: &[ark_bn254::Fr],
+    download_host: bool,
+) -> Option<(DeviceFrBuf, Option<Vec<ark_bn254::Fr>>)> {
+    use ark_bn254::Fr;
+    use ark_ff::BigInt;
+    use rayon::prelude::*;
+    let (dev, host) =
+        ctx.cuda
+            .interp_coset_dev(&plan.0, &coset.0, fr_words(vals), download_host)?;
+    let host = host.map(|raw| {
+        raw.par_chunks_exact(4)
+            .map(|c| Fr::new_unchecked(BigInt([c[0], c[1], c[2], c[3]])))
+            .collect()
+    });
+    Some((DeviceFrBuf(dev), host))
 }
 
 /// Computes both weighted Lagrange interpolants `sum_i w[i] * prod_{j != i} (X - xs[j])` for
@@ -881,10 +965,10 @@ pub fn cuda_fr_ntt(ctx: &GpuContext, a: &mut [ark_bn254::Fr], omega: ark_bn254::
 /// declines.
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 #[allow(clippy::type_complexity)]
-pub fn cuda_fr_quotient(
+fn cuda_fr_quotient_inner(
     ctx: &GpuContext,
     n: usize,
-    polys: [&[ark_bn254::Fr]; 7],
+    polys: [cuda_backend::FrPolySrc<'_>; 7],
     pd: &[ark_bn254::Fr],
     omega: ark_bn254::Fr,
     (offset1, offset2): (ark_bn254::Fr, ark_bn254::Fr),
@@ -893,51 +977,40 @@ pub fn cuda_fr_quotient(
     use ark_ff::{BigInt, Field, One};
     use rayon::prelude::*;
     const LO: usize = cuda_backend::FR_SCALE_LO;
-    if n < 2 * LO || !n.is_power_of_two() || polys.iter().any(|p| p.len() > n) {
+    if n < 2 * LO || !n.is_power_of_two() {
         return None;
     }
     let (omega_inv, off1_inv) = (omega.inverse()?, offset1.inverse()?);
     let n_inv = Fr::from(n as u64).inverse()?;
     // `c * g^i` for `i < len`, as limbs.
     let powers = |c: Fr, g: Fr, len: usize| -> Vec<u64> {
-        const CHUNK: usize = 1 << 12;
         let mut out = vec![0u64; 4 * len];
-        out.par_chunks_mut(4 * CHUNK)
-            .enumerate()
-            .for_each(|(k, o)| {
-                let mut w = c * g.pow([(k * CHUNK) as u64]);
-                for o in o.as_chunks_mut::<4>().0 {
-                    o.copy_from_slice(&w.0.0);
-                    w *= g;
-                }
-            });
+        let mut w = c;
+        for o in out.as_chunks_mut::<4>().0 {
+            o.copy_from_slice(&w.0.0);
+            w *= g;
+        }
         out
     };
-    let scale = |c: Fr, g: Fr| {
+    let scale = |c: Fr, g: Fr, total: usize| {
         (
-            powers(c, g.pow([LO as u64]), n / LO),
+            powers(c, g.pow([LO as u64]), total / LO),
             powers(Fr::one(), g, LO),
         )
     };
-    let (tw, twi) = rayon::join(
-        || powers(Fr::one(), omega, n / 2),
-        || powers(Fr::one(), omega_inv, n / 2),
-    );
+    let tw = scale(Fr::one(), omega, n / 2);
+    let twi = scale(Fr::one(), omega_inv, n / 2);
     let (to1, from1, to2, plain_inv) = (
-        scale(Fr::one(), offset1),
-        scale(n_inv, off1_inv),
-        scale(Fr::one(), offset2),
-        scale(n_inv, Fr::one()),
+        scale(Fr::one(), offset1, n),
+        scale(n_inv, off1_inv, n),
+        scale(Fr::one(), offset2, n),
+        scale(n_inv, Fr::one(), n),
     );
-    // SAFETY: `Fr` is a transparent wrapper chain over `[u64; 4]` (plus a zero-sized marker).
-    const _: () = assert!(size_of::<Fr>() == 32 && align_of::<Fr>() == 8);
-    let raw =
-        |p: &[Fr]| unsafe { std::slice::from_raw_parts(p.as_ptr().cast::<u64>(), p.len() * 4) };
     let (ho, z_zero, nonzero) = ctx.cuda.fr_quotient(
         n,
-        polys.map(raw),
-        raw(pd),
-        [&tw, &twi],
+        polys,
+        fr_words(pd),
+        [(&tw.0, &tw.1), (&twi.0, &twi.1)],
         [
             (&to1.0, &to1.1),
             (&from1.0, &from1.1),
@@ -951,4 +1024,55 @@ pub fn cuda_fr_quotient(
         .map(|c| Fr::new_unchecked(BigInt([c[0], c[1], c[2], c[3]])))
         .collect();
     Some((ho, z_zero, nonzero))
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[allow(clippy::type_complexity)]
+pub fn cuda_fr_quotient(
+    ctx: &GpuContext,
+    n: usize,
+    polys: [&[ark_bn254::Fr]; 7],
+    pd: &[ark_bn254::Fr],
+    omega: ark_bn254::Fr,
+    offsets: (ark_bn254::Fr, ark_bn254::Fr),
+) -> Option<(Vec<ark_bn254::Fr>, bool, bool)> {
+    cuda_fr_quotient_inner(
+        ctx,
+        n,
+        polys.map(|p| cuda_backend::FrPolySrc::Host(fr_words(p))),
+        pd,
+        omega,
+        offsets,
+    )
+}
+
+/// [`cuda_fr_quotient`] taking `[p1a, p1b, r]` directly from device-resident buffers
+/// produced by [`cuda_interp_coset_dev`] and `[p0a, p0b, z0, z]` from the host.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[allow(clippy::type_complexity)]
+pub fn cuda_fr_quotient_dev(
+    ctx: &GpuContext,
+    n: usize,
+    [d_p1a, d_p1b, d_r]: [&DeviceFrBuf; 3],
+    [p0a, p0b, z0, z]: [&[ark_bn254::Fr]; 4],
+    pd: &[ark_bn254::Fr],
+    omega: ark_bn254::Fr,
+    offsets: (ark_bn254::Fr, ark_bn254::Fr),
+) -> Option<(Vec<ark_bn254::Fr>, bool, bool)> {
+    cuda_fr_quotient_inner(
+        ctx,
+        n,
+        [
+            cuda_backend::FrPolySrc::Dev(&d_p1a.0),
+            cuda_backend::FrPolySrc::Dev(&d_p1b.0),
+            cuda_backend::FrPolySrc::Host(fr_words(p0a)),
+            cuda_backend::FrPolySrc::Host(fr_words(p0b)),
+            cuda_backend::FrPolySrc::Host(fr_words(z0)),
+            cuda_backend::FrPolySrc::Dev(&d_r.0),
+            cuda_backend::FrPolySrc::Host(fr_words(z)),
+        ],
+        pd,
+        omega,
+        offsets,
+    )
 }
