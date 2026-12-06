@@ -16,7 +16,7 @@
 //! concentrated around zero. Every candidate is verified with a full exponentiation, so a
 //! returned `t` is always exact.
 
-use ark_bn254::{Fq, Fq6, Fq12};
+use ark_bn254::{Fq, Fq2, Fq6, Fq12};
 use ark_ff::{AdditiveGroup, Field, One, Zero};
 use rayon::prelude::*;
 use std::sync::Mutex;
@@ -230,21 +230,119 @@ fn chain_keys(window: &mut [Fq], k: &[Fq; 6], out: &mut [u64]) {
     }
 }
 
-/// A window per walker: `phi(start * step^q)` for `q` in `0..WINDOW`.
-fn windows(starts: &[Fq12], step: impl Fn(usize) -> Fq12 + Sync) -> Vec<Fq> {
-    starts
-        .par_iter()
+/// The 12 `Fq` coordinates of an `Fq12` element in tower order.
+#[inline(always)]
+fn fq12_coords(a: &Fq12) -> [Fq; 12] {
+    [
+        a.c0.c0.c0, a.c0.c0.c1, a.c0.c1.c0, a.c0.c1.c1, a.c0.c2.c0, a.c0.c2.c1, a.c1.c0.c0,
+        a.c1.c0.c1, a.c1.c1.c0, a.c1.c1.c1, a.c1.c2.c0, a.c1.c2.c1,
+    ]
+}
+
+/// Linear weights `w` such that `phi(a * b) == Fq::sum_of_products(&fq12_coords(a), &w)`
+/// for all `a` in BN254 `Fq12`. Costs 12 `Fq` multiplies with one reduction per window entry
+/// instead of a full `Fq12` multiplication (54 `Fq` multiplies).
+fn phi_mul_weights(b: &Fq12) -> [Fq; 12] {
+    // BN254 Fq6 non-residue is xi = 9 + u over Fq2 = Fq[u] / (u^2 + 1).
+    let nr = |y: Fq2| {
+        let y0_9 = y.c0.double().double().double() + y.c0;
+        let y1_9 = y.c1.double().double().double() + y.c1;
+        Fq2::new(y0_9 - y.c1, y.c0 + y1_9)
+    };
+    let t0 = b.c0.c0;
+    let t1 = nr(b.c0.c2);
+    let t2 = nr(b.c0.c1);
+    let t3 = nr(b.c1.c2);
+    let t4 = nr(b.c1.c1);
+    let t5 = nr(b.c1.c0);
+    [
+        t0.c0, -t0.c1, t1.c0, -t1.c1, t2.c0, -t2.c1, t3.c0, -t3.c1, t4.c0, -t4.c1, t5.c0, -t5.c1,
+    ]
+}
+
+/// Precomputed `phi_mul_weights(step^q)` for `q = 1..WINDOW`.
+fn step_window_weights(step: &Fq12) -> [[Fq; 12]; WINDOW - 1] {
+    let mut cur = *step;
+    std::array::from_fn(|q| {
+        let w = phi_mul_weights(&cur);
+        if q + 2 < WINDOW {
+            cur *= step;
+        }
+        w
+    })
+}
+
+/// Fills one walker's `WINDOW` values `phi(start * step^q)` for `q = 0..WINDOW`.
+#[inline]
+fn fill_window(out: &mut [Fq], start: &Fq12, weights: &[[Fq; 12]; WINDOW - 1]) {
+    let coords = fq12_coords(start);
+    out[0] = phi(start);
+    for q in 1..WINDOW {
+        out[q] = Fq::sum_of_products(&coords, &weights[q - 1]);
+    }
+}
+
+/// Baby-pass windows: walker `i` starts at `base^(i * lane)` and steps by `base`.
+fn baby_windows(base: &Fq12, walkers: usize, lane: usize) -> Vec<Fq> {
+    const CHUNK: usize = 64;
+    let weights = step_window_weights(base);
+    let stride = base.pow([lane as u64]);
+    let mut out = vec![Fq::ZERO; walkers * WINDOW];
+    out.par_chunks_mut(CHUNK * WINDOW)
         .enumerate()
-        .flat_map_iter(|(w, start)| {
-            let st = step(w);
-            let mut cur = *start;
-            (0..WINDOW).map(move |_| {
-                let v = phi(&cur);
-                cur *= st;
-                v
-            })
-        })
-        .collect()
+        .for_each(|(c, buf)| {
+            let lo = c * CHUNK;
+            let cnt = buf.len() / WINDOW;
+            let mut cur = base.pow([(lo * lane) as u64]);
+            for (k, slot) in buf.as_chunks_mut::<WINDOW>().0.iter_mut().enumerate() {
+                fill_window(slot, &cur, &weights);
+                if k + 1 < cnt {
+                    cur *= stride;
+                }
+            }
+        });
+    out
+}
+
+/// Giant-pass windows: even walker `2i` starts at `target * giant^i` (stepping by `lane_step`),
+/// odd walker `2i + 1` starts at `target * giant^(-i - 1)` (stepping by `lane_step_inv`).
+fn giant_windows(
+    target: &Fq12,
+    giant: &Fq12,
+    lane_step: &Fq12,
+    lane_step_inv: &Fq12,
+    walkers: usize,
+) -> Vec<Fq> {
+    const CHUNK: usize = 64;
+    debug_assert!(walkers.is_multiple_of(2));
+    let w_even = step_window_weights(lane_step);
+    let w_odd = step_window_weights(lane_step_inv);
+    let mut giant_inv = *giant;
+    giant_inv.conjugate_in_place();
+    let mut out = vec![Fq::ZERO; walkers * WINDOW];
+    out.par_chunks_mut(2 * CHUNK * WINDOW)
+        .enumerate()
+        .for_each(|(c, buf)| {
+            let lo = c * CHUNK;
+            let pairs = buf.len() / (2 * WINDOW);
+            let mut cur_e = *target * giant.pow([lo as u64]);
+            let mut cur_o = *target * giant_inv.pow([(lo + 1) as u64]);
+            for (k, pair_buf) in buf
+                .as_chunks_mut::<{ 2 * WINDOW }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let (e_slot, o_slot) = pair_buf.split_at_mut(WINDOW);
+                fill_window(e_slot, &cur_e, &w_even);
+                fill_window(o_slot, &cur_o, &w_odd);
+                if k + 1 < pairs {
+                    cur_e *= giant;
+                    cur_o *= giant_inv;
+                }
+            }
+        });
+    out
 }
 
 /// Runs the two passes of a search for walkers that each follow one sequence: the baby pass
@@ -408,13 +506,9 @@ fn search(
     let s_baby = crate::prof::span("dec.dlog.table.baby");
     let n_baby_batches = m / batch;
     let lane = n_baby_batches * steps;
-    let starts: Vec<Fq12> = (0..walkers)
-        .into_par_iter()
-        .map(|i| pow_u(base, i * lane))
-        .collect();
     eng.baby(
         log2,
-        windows(&starts, |_| *base),
+        baby_windows(base, walkers, lane),
         &recurrence_coeffs(base),
         n_baby_batches,
     )?;
@@ -432,21 +526,10 @@ fn search(
     let lane_step = pow_u(&giant, half);
     let mut lane_step_inv = lane_step;
     lane_step_inv.conjugate_in_place();
-    let starts: Vec<Fq12> = (0..walkers)
-        .into_par_iter()
-        .map(|w| {
-            let i = (w / 2) as i128;
-            *target * pow_i128(&giant, if w % 2 == 0 { i } else { -i - 1 })
-        })
-        .collect();
-    let lane_steps = |w: usize| {
-        if w.is_multiple_of(2) {
-            lane_step
-        } else {
-            lane_step_inv
-        }
-    };
-    eng.giant(windows(&starts, lane_steps), &recurrence_coeffs(&lane_step))?;
+    eng.giant(
+        giant_windows(target, &giant, &lane_step, &lane_step_inv, walkers),
+        &recurrence_coeffs(&lane_step),
+    )?;
     let k_max = max_abs / big_m + 2;
     let n_batches = usize::try_from(k_max / (half * steps) as u128)
         .ok()?
@@ -500,7 +583,9 @@ mod tests {
         let mut inv = g;
         inv.conjugate_in_place();
         assert_eq!(coeffs, recurrence_coeffs(&inv));
-        let mut window = windows(&[h], |_| g);
+        let weights = step_window_weights(&g);
+        let mut window = vec![Fq::ZERO; WINDOW];
+        fill_window(&mut window, &h, &weights);
         let mut keys = vec![0u64; 3 * WINDOW];
         chain_keys(&mut window, &coeffs, &mut keys);
         let mut x = h;
@@ -508,7 +593,9 @@ mod tests {
             assert_eq!(k, key(&phi(&x)), "value {n}");
             x *= g;
         }
-        assert_eq!(window, windows(&[x], |_| g));
+        let mut want_window = vec![Fq::ZERO; WINDOW];
+        fill_window(&mut want_window, &x, &weights);
+        assert_eq!(window, want_window);
     }
 
     #[test]
