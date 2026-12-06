@@ -1,5 +1,5 @@
 use ark_bn254::Fr;
-use ark_ff::{Field, PrimeField};
+use ark_ff::{BigInteger, Field, PrimeField};
 use rayon::prelude::*;
 
 use crate::kummer::KPoly;
@@ -144,21 +144,52 @@ impl Blake3FormOracle {
 struct WideRadix<F: PrimeField> {
     k: usize,
     radix: F,
+    /// `2^(64 n)` for the `n` limbs of `F::BigInt`, when the modulus is within 3 bits of that
+    /// width: an input of `2n` limbs is then `lo + hi * 2^(64 n)`, and each half drops below
+    /// the modulus after at most 8 subtractions.
+    halves: Option<F>,
 }
 
 impl<F: PrimeField> WideRadix<F> {
+    const LIMBS: usize = <F::BigInt as BigInteger>::NUM_LIMBS;
+
     fn new() -> Self {
         let k = ((F::MODULUS_BIT_SIZE as usize - 1) / 8).max(1);
         let mut one = vec![0u8; k + 1];
         one[k] = 1;
+        let halves = (F::MODULUS_BIT_SIZE as usize + 3 >= 64 * Self::LIMBS).then(|| {
+            let mut one = vec![0u8; 8 * Self::LIMBS + 1];
+            one[8 * Self::LIMBS] = 1;
+            F::from_le_bytes_mod_order(&one)
+        });
         Self {
             k,
             radix: F::from_le_bytes_mod_order(&one),
+            halves,
         }
+    }
+
+    /// The element of a little-endian integer of `8 n` bytes, with `halves` set.
+    #[inline]
+    fn reduce_half(bytes: &[u8]) -> F {
+        let mut v = F::BigInt::default();
+        for (limb, b) in v.as_mut().iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *limb = u64::from_le_bytes(*b);
+        }
+        while v >= F::MODULUS {
+            v.sub_with_borrow(&F::MODULUS);
+        }
+        F::from_bigint(v).expect("below the modulus")
     }
 
     #[inline]
     fn reduce_le(&self, bytes: &[u8]) -> F {
+        if let Some(halves) = self.halves
+            && bytes.len() == 16 * Self::LIMBS
+        {
+            let (lo, hi) = bytes.split_at(8 * Self::LIMBS);
+            return Self::reduce_half(lo) + Self::reduce_half(hi) * halves;
+        }
         // Most significant (possibly short) digit first, then the full digits downwards.
         let top = bytes.len() % self.k;
         let (head, body) = bytes.split_at(bytes.len() - top);
@@ -681,7 +712,19 @@ mod tests {
                 radix.reduce_le(&[0xff; 64]),
                 F::from_le_bytes_mod_order(&[0xff; 64])
             );
+            // Halves at and just below the modulus, and all ones.
+            let p = F::MODULUS.to_bytes_le();
+            let mut below = F::MODULUS;
+            below.sub_with_borrow(&F::BigInt::from(1u64));
+            let ones = vec![0xff; p.len()];
+            for lo in [&p, &below.to_bytes_le(), &ones] {
+                for hi in [&p, &below.to_bytes_le(), &ones] {
+                    let bytes = [lo.as_slice(), hi.as_slice()].concat();
+                    assert_eq!(radix.reduce_le(&bytes), F::from_le_bytes_mod_order(&bytes));
+                }
+            }
         }
+        assert!(WideRadix::<Fr>::new().halves.is_some());
         check::<Fr>();
         check::<ark_bw6_761::Fr>();
     }
