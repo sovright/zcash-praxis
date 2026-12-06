@@ -1,5 +1,5 @@
 use ark_bn254::Fr;
-use ark_ff::{BigInteger, Field, PrimeField};
+use ark_ff::{AdditiveGroup, BigInt, BigInteger, Field, PrimeField, Zero};
 use rayon::prelude::*;
 
 use crate::kummer::KPoly;
@@ -99,19 +99,21 @@ impl Blake3FormOracle {
         <Self as FormOracle<F>>::sample_forms(self, params, seed)
     }
 
-    fn sample_rq_into<F: PrimeField>(
-        seed: &Seed,
-        row: usize,
-        col: Option<usize>,
-        d: usize,
-        poly_out: &mut [F],
-        xof_buf: &mut Vec<u8>,
-    ) {
-        debug_assert_eq!(poly_out.len(), d);
+    fn row_hasher(seed: &Seed, row: usize) -> blake3::Hasher {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"zcash-praxis/H_seed/v1");
         hasher.update(seed);
         hasher.update(&(row as u64).to_le_bytes());
+        hasher
+    }
+
+    fn fill_xof_from_row(
+        row_h: &blake3::Hasher,
+        col: Option<usize>,
+        d: usize,
+        xof_buf: &mut Vec<u8>,
+    ) {
+        let mut hasher = row_h.clone();
         match col {
             None => {
                 hasher.update(&[0u8]);
@@ -124,17 +126,21 @@ impl Blake3FormOracle {
         xof_buf.resize(d * 64, 0);
         let mut reader = hasher.finalize_xof();
         reader.fill(xof_buf);
-        let radix = WideRadix::<F>::new();
-        for (dst, chunk) in poly_out.iter_mut().zip(xof_buf.chunks_exact(64)) {
-            *dst = radix.reduce_le(chunk);
-        }
     }
 
-    fn sample_rq<F: PrimeField>(seed: &Seed, row: usize, col: Option<usize>, d: usize) -> Rq<F> {
-        let mut out = vec![F::zero(); d];
-        let mut xof_buf = Vec::with_capacity(d * 64);
-        Self::sample_rq_into(seed, row, col, d, &mut out, &mut xof_buf);
-        out
+    fn sample_rq_with_radix<F: PrimeField>(
+        row_h: &blake3::Hasher,
+        col: Option<usize>,
+        d: usize,
+        poly_out: &mut [F],
+        xof_buf: &mut Vec<u8>,
+        radix: &WideRadix<F>,
+    ) {
+        debug_assert_eq!(poly_out.len(), d);
+        Self::fill_xof_from_row(row_h, col, d, xof_buf);
+        for (dst, chunk) in poly_out.iter_mut().zip(xof_buf.as_chunks::<64>().0) {
+            *dst = radix.reduce_le(chunk);
+        }
     }
 }
 
@@ -199,6 +205,55 @@ impl<F: PrimeField> WideRadix<F> {
         }
         acc
     }
+}
+
+#[inline(always)]
+fn reduce_fr_half_raw(bytes: &[u8]) -> BigInt<4> {
+    let chunks = bytes.as_chunks::<8>().0;
+    let mut v = BigInt([
+        u64::from_le_bytes(chunks[0]),
+        u64::from_le_bytes(chunks[1]),
+        u64::from_le_bytes(chunks[2]),
+        u64::from_le_bytes(chunks[3]),
+    ]);
+    while v >= Fr::MODULUS {
+        v.sub_with_borrow(&Fr::MODULUS);
+    }
+    v
+}
+
+/// Decodes a 64-byte little-endian sample `lo + hi * 2^256` scaled by `R^-1` in Montgomery
+/// form (`R = 2^256 mod r`), using one Montgomery multiplication instead of three. Because
+/// Montgomery form stores `val * R mod r`, the raw limbs `.0.0` of the returned `Fr` equal
+/// the standard integer `(lo + hi * 2^256) mod r`.
+#[inline(always)]
+fn decode_fr_inv_r(chunk: &[u8], r_const: Fr) -> Fr {
+    let (lo, hi) = chunk.split_at(32);
+    let u = Fr::new_unchecked(reduce_fr_half_raw(lo));
+    let v = Fr::new_unchecked(reduce_fr_half_raw(hi));
+    u + v * r_const
+}
+
+#[inline(always)]
+fn add_u256_to_u320(dst: &mut [u64; 5], src: &[u64; 4]) {
+    let (s0, c) = dst[0].overflowing_add(src[0]);
+    let (s1, c) = dst[1].carrying_add(src[1], c);
+    let (s2, c) = dst[2].carrying_add(src[2], c);
+    let (s3, c) = dst[3].carrying_add(src[3], c);
+    dst[0] = s0;
+    dst[1] = s1;
+    dst[2] = s2;
+    dst[3] = s3;
+    dst[4] += c as u64;
+}
+
+#[inline]
+fn reduce_u320_to_fr(acc: [u64; 5], r_const: Fr) -> Fr {
+    let mut lo = BigInt([acc[0], acc[1], acc[2], acc[3]]);
+    while lo >= Fr::MODULUS {
+        lo.sub_with_borrow(&Fr::MODULUS);
+    }
+    Fr::from_bigint(lo).expect("below modulus") + Fr::from(acc[4]) * r_const
 }
 
 enum ColSlot<F: Field> {
@@ -267,6 +322,10 @@ fn eval_lam_cols<F: PrimeField>(
         let mut acc = vec![vec![F::zero(); d]; num_pts];
         let mut poly = vec![F::zero(); d];
         let mut xof_buf = Vec::with_capacity(d * 64);
+        let radix = WideRadix::<F>::new();
+        let row_hashers: Vec<blake3::Hasher> = (0..active_rows)
+            .map(|row| Blake3FormOracle::row_hasher(seed, row))
+            .collect();
 
         for local_j in 0..col_count {
             let offset_in_slice = local_j * d;
@@ -280,7 +339,14 @@ fn eval_lam_cols<F: PrimeField>(
                 a.fill(F::zero());
             }
             for (row, rw) in row_weights.iter().enumerate().take(active_rows) {
-                Blake3FormOracle::sample_rq_into(seed, row, Some(j), d, &mut poly, &mut xof_buf);
+                Blake3FormOracle::sample_rq_with_radix(
+                    &row_hashers[row],
+                    Some(j),
+                    d,
+                    &mut poly,
+                    &mut xof_buf,
+                    &radix,
+                );
                 for p_idx in 0..num_pts {
                     let w = rw[p_idx];
                     if w.is_zero() {
@@ -356,17 +422,28 @@ fn eval_lam_cols<F: PrimeField>(
 impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
     fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix<F> {
         let d = params.ring_d;
+        let radix = WideRadix::<F>::new();
         let (const_col, mat): (Vec<Rq<F>>, Vec<Vec<Rq<F>>>) = (0..params.rows)
             .into_par_iter()
             .map(|row| {
-                let c_rq = Self::sample_rq(seed, row, None, d);
+                let row_h = Self::row_hasher(seed, row);
+                let mut c_rq = vec![F::zero(); d];
+                let mut c_buf = Vec::with_capacity(d * 64);
+                Self::sample_rq_with_radix(&row_h, None, d, &mut c_rq, &mut c_buf, &radix);
                 let row_cols: Vec<Rq<F>> = (0..params.cols)
                     .into_par_iter()
                     .map_init(
                         || Vec::with_capacity(d * 64),
                         |xof_buf, col| {
                             let mut out = vec![F::zero(); d];
-                            Self::sample_rq_into(seed, row, Some(col), d, &mut out, xof_buf);
+                            Self::sample_rq_with_radix(
+                                &row_h,
+                                Some(col),
+                                d,
+                                &mut out,
+                                xof_buf,
+                                &radix,
+                            );
                             out
                         },
                     )
@@ -431,28 +508,118 @@ impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
         }
 
         if active_rows >= 16 {
+            if std::any::TypeId::of::<F>() == std::any::TypeId::of::<Fr>() {
+                let mut one256 = [0u8; 33];
+                one256[32] = 1;
+                let r_const = Fr::from_le_bytes_mod_order(&one256);
+                // SAFETY: `F` is `Fr` (checked via `TypeId` above).
+                let x0_fr = unsafe { *(&x0 as *const F as *const Fr) };
+                // SAFETY: `F` is `Fr` (checked via `TypeId` above).
+                let z_fr = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        z[d..(active_rows + 1) * d].as_mut_ptr().cast::<Fr>(),
+                        active_rows * d,
+                    )
+                };
+                // SAFETY: `ColSlot<F>` has identical layout to `ColSlot<Fr>` when `F` is `Fr`.
+                let col_slots_fr: &[ColSlot<Fr>] = unsafe {
+                    std::slice::from_raw_parts(
+                        col_slots.as_ptr().cast::<ColSlot<Fr>>(),
+                        col_slots.len(),
+                    )
+                };
+                z_fr.par_chunks_exact_mut(d).enumerate().for_each_init(
+                    || {
+                        (
+                            vec![Fr::ZERO; d],
+                            Vec::with_capacity(d * 64),
+                            vec![[0u64; 5]; d],
+                            vec![[0u64; 5]; d],
+                        )
+                    },
+                    |(poly, xof_buf, pos, neg), (row, out_row)| {
+                        let row_h = Self::row_hasher(seed, row);
+                        pos.fill([0u64; 5]);
+                        neg.fill([0u64; 5]);
+                        if !x0_fr.is_zero() {
+                            Self::fill_xof_from_row(&row_h, None, d, xof_buf);
+                            if x0_fr == Fr::ONE {
+                                for (dst, chunk) in
+                                    out_row.iter_mut().zip(xof_buf.as_chunks::<64>().0)
+                                {
+                                    *dst = decode_fr_inv_r(chunk, r_const);
+                                }
+                            } else {
+                                for (dst, chunk) in
+                                    out_row.iter_mut().zip(xof_buf.as_chunks::<64>().0)
+                                {
+                                    *dst = x0_fr * decode_fr_inv_r(chunk, r_const);
+                                }
+                            }
+                        }
+                        for &j in &active_cols_indices {
+                            Self::fill_xof_from_row(&row_h, Some(j), d, xof_buf);
+                            for (dst, chunk) in poly.iter_mut().zip(xof_buf.as_chunks::<64>().0) {
+                                *dst = decode_fr_inv_r(chunk, r_const);
+                            }
+                            match &col_slots_fr[j] {
+                                ColSlot::Zero => {}
+                                ColSlot::Boolean(ones) => {
+                                    for &s in ones {
+                                        let split = d - s;
+                                        for (dst, src) in
+                                            pos[s..d].iter_mut().zip(poly[..split].iter())
+                                        {
+                                            add_u256_to_u320(dst, &src.0.0);
+                                        }
+                                        for (dst, src) in
+                                            neg[..s].iter_mut().zip(poly[split..d].iter())
+                                        {
+                                            add_u256_to_u320(dst, &src.0.0);
+                                        }
+                                    }
+                                }
+                                slot @ ColSlot::General(_) => {
+                                    accumulate_slot(out_row, poly, slot, d);
+                                }
+                            }
+                        }
+                        for k in 0..d {
+                            out_row[k] = out_row[k] * r_const + reduce_u320_to_fr(pos[k], r_const)
+                                - reduce_u320_to_fr(neg[k], r_const);
+                        }
+                    },
+                );
+                return z;
+            }
+            let radix = WideRadix::<F>::new();
             z[d..(active_rows + 1) * d]
                 .par_chunks_exact_mut(d)
                 .enumerate()
                 .for_each_init(
                     || (vec![F::zero(); d], Vec::with_capacity(d * 64)),
                     |(poly, xof_buf), (row, out_row)| {
+                        let row_h = Self::row_hasher(seed, row);
                         if x0.is_one() {
-                            Self::sample_rq_into(seed, row, None, d, out_row, xof_buf);
+                            Self::sample_rq_with_radix(&row_h, None, d, out_row, xof_buf, &radix);
                         } else if !x0.is_zero() {
-                            Self::sample_rq_into(seed, row, None, d, poly, xof_buf);
+                            Self::sample_rq_with_radix(&row_h, None, d, poly, xof_buf, &radix);
                             for (dst, &src) in out_row.iter_mut().zip(poly.iter()) {
                                 *dst = x0 * src;
                             }
                         }
 
                         for &j in &active_cols_indices {
-                            Self::sample_rq_into(seed, row, Some(j), d, poly, xof_buf);
+                            Self::sample_rq_with_radix(&row_h, Some(j), d, poly, xof_buf, &radix);
                             accumulate_slot(out_row, poly, &col_slots[j], d);
                         }
                     },
                 );
         } else {
+            let radix = WideRadix::<F>::new();
+            let row_hashers: Vec<blake3::Hasher> = (0..active_rows)
+                .map(|row| Self::row_hasher(seed, row))
+                .collect();
             if !active_cols_indices.is_empty() {
                 let acc = active_cols_indices
                     .par_iter()
@@ -466,14 +633,14 @@ impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
                         },
                         |(mut local_z, mut poly, mut xof_buf), &j| {
                             let slot = &col_slots[j];
-                            for row in 0..active_rows {
-                                Self::sample_rq_into(
-                                    seed,
-                                    row,
+                            for (row, row_h) in row_hashers.iter().enumerate() {
+                                Self::sample_rq_with_radix(
+                                    row_h,
                                     Some(j),
                                     d,
                                     &mut poly,
                                     &mut xof_buf,
+                                    &radix,
                                 );
                                 let out_row = &mut local_z[row * d..(row + 1) * d];
                                 accumulate_slot(out_row, &poly, slot, d);
@@ -497,8 +664,8 @@ impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
             if !x0.is_zero() {
                 let mut poly = vec![F::zero(); d];
                 let mut xof_buf = Vec::with_capacity(d * 64);
-                for row in 0..active_rows {
-                    Self::sample_rq_into(seed, row, None, d, &mut poly, &mut xof_buf);
+                for (row, row_h) in row_hashers.iter().enumerate() {
+                    Self::sample_rq_with_radix(row_h, None, d, &mut poly, &mut xof_buf, &radix);
                     let out_row = &mut z[(row + 1) * d..(row + 2) * d];
                     if x0.is_one() {
                         for (dst, &src) in out_row.iter_mut().zip(poly.iter()) {
@@ -561,11 +728,13 @@ impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
         }
 
         // Constant column c = 0
+        let radix = WideRadix::<F>::new();
         let mut const_acc = vec![vec![F::zero(); d]; num_pts];
         let mut poly = vec![F::zero(); d];
         let mut xof_buf = Vec::with_capacity(d * 64);
         for (row, rw) in row_weights.iter().enumerate().take(active_rows) {
-            Self::sample_rq_into(seed, row, None, d, &mut poly, &mut xof_buf);
+            let row_h = Self::row_hasher(seed, row);
+            Self::sample_rq_with_radix(&row_h, None, d, &mut poly, &mut xof_buf, &radix);
             for p_idx in 0..num_pts {
                 let w = rw[p_idx];
                 if w.is_zero() {
