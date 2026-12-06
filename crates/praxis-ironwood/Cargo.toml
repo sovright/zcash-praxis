@@ -19,6 +19,7 @@ solana-rpc = [
     "dep:solana-transaction",
 ]
 cuda = ["gpu", "praxis-core/cuda"]
+hip = ["cuda", "praxis-core/hip"]
 
 [dependencies]
 praxis-core = { path = "../praxis-core" }

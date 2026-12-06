@@ -17,6 +17,46 @@ struct Dp { Fq12 pt; u64 tag, dist_lo, dist_hi; u32 is_tame, walker_id; };
 #define P3 0x30644e72e131a029ull
 #define FQ_INV 0x87d20782e4866389ull
 
+#if defined(__HIP__)
+// HIP (AMD): clang's add/subtract-with-carry builtins instead of PTX carry chains.
+__device__ __forceinline__ U256 fq_reduce_once(U256 a) {
+    U256 d;
+    u64 borrow = 0;
+    d.l[0] = __builtin_subcll(a.l[0], P0, borrow, &borrow);
+    d.l[1] = __builtin_subcll(a.l[1], P1, borrow, &borrow);
+    d.l[2] = __builtin_subcll(a.l[2], P2, borrow, &borrow);
+    d.l[3] = __builtin_subcll(a.l[3], P3, borrow, &borrow);
+    return borrow ? a : d;
+}
+
+__device__ __forceinline__ U256 fq_add(U256 a, U256 b) {
+    U256 s;
+    u64 carry = 0;
+    s.l[0] = __builtin_addcll(a.l[0], b.l[0], carry, &carry);
+    s.l[1] = __builtin_addcll(a.l[1], b.l[1], carry, &carry);
+    s.l[2] = __builtin_addcll(a.l[2], b.l[2], carry, &carry);
+    s.l[3] = __builtin_addcll(a.l[3], b.l[3], carry, &carry);
+    // p < 2^254 so a + b < 2^255 never overflows 256 bits.
+    return fq_reduce_once(s);
+}
+
+__device__ __forceinline__ U256 fq_sub(U256 a, U256 b) {
+    U256 d;
+    u64 borrow = 0;
+    d.l[0] = __builtin_subcll(a.l[0], b.l[0], borrow, &borrow);
+    d.l[1] = __builtin_subcll(a.l[1], b.l[1], borrow, &borrow);
+    d.l[2] = __builtin_subcll(a.l[2], b.l[2], borrow, &borrow);
+    d.l[3] = __builtin_subcll(a.l[3], b.l[3], borrow, &borrow);
+    if (borrow) {
+        u64 carry = 0;
+        d.l[0] = __builtin_addcll(d.l[0], P0, carry, &carry);
+        d.l[1] = __builtin_addcll(d.l[1], P1, carry, &carry);
+        d.l[2] = __builtin_addcll(d.l[2], P2, carry, &carry);
+        d.l[3] = __builtin_addcll(d.l[3], P3, carry, &carry);
+    }
+    return d;
+}
+#else
 __device__ __forceinline__ U256 fq_reduce_once(U256 a) {
     U256 d;
     u64 t0, t1, t2, t3, borrow;
@@ -68,9 +108,71 @@ __device__ __forceinline__ U256 fq_sub(U256 a, U256 b) {
     return d;
 }
 
+#endif
 
 __device__ __forceinline__ U256 fq_dbl(U256 a) { return fq_add(a, a); }
 
+#if defined(__HIP__)
+// HIP (AMD): Montgomery multiplication over 9 x 29-bit limbs with lazy carries. A product of
+// two limbs is below 2^58, so a 64-bit column takes every product that lands in it (at most
+// 18) with one multiply-add each and no carry flag: on this ISA a carry goes through a mask
+// register and stalls the pipeline. The limbs make the Montgomery radix 2^261, so `a` is
+// taken shifted left by 5 bits and the result is `a * b / 2^256` as with 64-bit limbs.
+__device__ __noinline__ U256 fq_mul(U256 a, U256 b) {
+    const u32 M = 0x1fffffffu;
+    const u32 P[9] = {0x187cfd47u, 0x10460b6u, 0x1c72a34fu, 0x2d522d0u, 0x1585d978u,
+                      0x2db40c0u, 0xa6e141u, 0xe5c2634u, 0x30644eu};
+    const u32 N0 = 0x4866389u; // -p^-1 mod 2^29
+    u32 x[9], y[9];
+    x[0] = (u32)(a.l[0] << 5) & M;
+    x[1] = (u32)(a.l[0] >> 24) & M;
+    x[2] = (u32)((a.l[0] >> 53) | (a.l[1] << 11)) & M;
+    x[3] = (u32)(a.l[1] >> 18) & M;
+    x[4] = (u32)((a.l[1] >> 47) | (a.l[2] << 17)) & M;
+    x[5] = (u32)(a.l[2] >> 12) & M;
+    x[6] = (u32)((a.l[2] >> 41) | (a.l[3] << 23)) & M;
+    x[7] = (u32)(a.l[3] >> 6) & M;
+    x[8] = (u32)(a.l[3] >> 35);
+    y[0] = (u32)b.l[0] & M;
+    y[1] = (u32)(b.l[0] >> 29) & M;
+    y[2] = (u32)((b.l[0] >> 58) | (b.l[1] << 6)) & M;
+    y[3] = (u32)(b.l[1] >> 23) & M;
+    y[4] = (u32)((b.l[1] >> 52) | (b.l[2] << 12)) & M;
+    y[5] = (u32)(b.l[2] >> 17) & M;
+    y[6] = (u32)((b.l[2] >> 46) | (b.l[3] << 18)) & M;
+    y[7] = (u32)(b.l[3] >> 11) & M;
+    y[8] = (u32)(b.l[3] >> 40);
+    u64 t[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        u64 xi = x[i];
+#pragma unroll
+        for (int j = 0; j < 9; ++j) t[j] += xi * y[j];
+        u64 m = ((u32)t[0] * N0) & M;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) t[j] += m * P[j];
+        // The low limb is now zero: drop it and carry its upper bits into the next column.
+        u64 carry = t[0] >> 29;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) t[j] = t[j + 1];
+        t[8] = 0;
+        t[0] += carry;
+    }
+    u64 r[9], carry = 0;
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        u64 v = t[j] + carry;
+        r[j] = v & M;
+        carry = v >> 29;
+    }
+    U256 out;
+    out.l[0] = r[0] | (r[1] << 29) | (r[2] << 58);
+    out.l[1] = (r[2] >> 6) | (r[3] << 23) | (r[4] << 52);
+    out.l[2] = (r[4] >> 12) | (r[5] << 17) | (r[6] << 46);
+    out.l[3] = (r[6] >> 18) | (r[7] << 11) | (r[8] << 40);
+    return fq_reduce_once(out);
+}
+#else
 // Montgomery CIOS over 8 x 32-bit limbs: every product is one native 32x32->64
 // multiply. 64-bit limbs cost ~7 such multiplies per product on GPUs without a
 // 64-bit integer multiplier (e.g. T4).
@@ -109,7 +211,63 @@ __device__ __noinline__ U256 fq_mul(U256 a, U256 b) {
     for (int i = 0; i < 4; ++i) out.l[i] = (u64)t[2 * i] | ((u64)t[2 * i + 1] << 32);
     return fq_reduce_once(out);
 }
+#endif
 
+#if defined(__HIP__)
+// HIP (AMD): Montgomery squaring over the same limbs as `fq_mul`. The square is summed first,
+// each of the 36 cross products once and then doubled, plus the 9 squares; the reduction
+// follows. A column stays below 2^63. `a` is taken shifted left by 2 bits, which makes the
+// result `a^2 / 2^257`, doubled at the end.
+__device__ __noinline__ U256 fq_sqr(U256 a) {
+    const u32 M = 0x1fffffffu;
+    const u32 P[9] = {0x187cfd47u, 0x10460b6u, 0x1c72a34fu, 0x2d522d0u, 0x1585d978u,
+                      0x2db40c0u, 0xa6e141u, 0xe5c2634u, 0x30644eu};
+    const u32 N0 = 0x4866389u; // -p^-1 mod 2^29
+    u32 x[9];
+    x[0] = (u32)(a.l[0] << 2) & M;
+    x[1] = (u32)(a.l[0] >> 27) & M;
+    x[2] = (u32)((a.l[0] >> 56) | (a.l[1] << 8)) & M;
+    x[3] = (u32)(a.l[1] >> 21) & M;
+    x[4] = (u32)((a.l[1] >> 50) | (a.l[2] << 14)) & M;
+    x[5] = (u32)(a.l[2] >> 15) & M;
+    x[6] = (u32)((a.l[2] >> 44) | (a.l[3] << 20)) & M;
+    x[7] = (u32)(a.l[3] >> 9) & M;
+    x[8] = (u32)(a.l[3] >> 38);
+    u64 w[18] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        u64 xi = x[i];
+#pragma unroll
+        for (int j = i + 1; j < 9; ++j) w[i + j] += xi * x[j];
+    }
+#pragma unroll
+    for (int k = 1; k < 16; ++k) w[k] <<= 1;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) w[2 * i] += (u64)x[i] * x[i];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        u64 m = ((u32)w[i] * N0) & M;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) w[i + j] += m * P[j];
+        // The low limb is now zero: carry its upper bits into the next column.
+        w[i + 1] += w[i] >> 29;
+    }
+    u64 r[9], carry = 0;
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        u64 v = w[9 + j] + carry;
+        r[j] = v & M;
+        carry = v >> 29;
+    }
+    U256 out;
+    out.l[0] = r[0] | (r[1] << 29) | (r[2] << 58);
+    out.l[1] = (r[2] >> 6) | (r[3] << 23) | (r[4] << 52);
+    out.l[2] = (r[4] >> 12) | (r[5] << 17) | (r[6] << 46);
+    out.l[3] = (r[6] >> 18) | (r[7] << 11) | (r[8] << 40);
+    out = fq_reduce_once(out);
+    return fq_add(out, out);
+}
+#else
 // Montgomery squaring: 36 limb products for the square instead of 64, then a separate reduction.
 __device__ __noinline__ U256 fq_sqr(U256 a) {
     const u32 P[8] = {
@@ -168,6 +326,7 @@ __device__ __noinline__ U256 fq_sqr(U256 a) {
     for (int i = 0; i < 4; ++i) out.l[i] = (u64)w[8 + 2 * i] | ((u64)w[9 + 2 * i] << 32);
     return fq_reduce_once(out);
 }
+#endif
 
 __device__ __forceinline__ Fq2 fq2_add(Fq2 a, Fq2 b) { Fq2 r; r.c0 = fq_add(a.c0, b.c0); r.c1 = fq_add(a.c1, b.c1); return r; }
 __device__ __forceinline__ Fq2 fq2_sub(Fq2 a, Fq2 b) { Fq2 r; r.c0 = fq_sub(a.c0, b.c0); r.c1 = fq_sub(a.c1, b.c1); return r; }

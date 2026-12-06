@@ -11,6 +11,8 @@ pub mod booth;
 mod cuda_backend;
 pub mod enc;
 pub mod fq_mont;
+#[cfg(all(feature = "hip", not(target_os = "macos")))]
+mod hip;
 pub mod kangaroo;
 pub mod koshelev;
 #[cfg(target_os = "macos")]

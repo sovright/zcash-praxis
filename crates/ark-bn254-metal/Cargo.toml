@@ -21,6 +21,12 @@ rayon = "1.10"
 # NVIDIA backend via NVRTC; libcuda/libnvrtc are loaded at runtime (CPU fallback if absent).
 # Has no effect on macOS, where the Metal backend is used.
 cuda = ["dep:cudarc"]
+# AMD backend via HIP and its run-time compiler (ROCm); libamdhip64/libhiprtc are loaded at
+# run time (CPU fallback if absent). Runs the same kernels as `cuda`, in its place.
+hip = ["cuda", "dep:libloading"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libloading = { version = "0.9", optional = true }
 
 # The version feature only selects which NVRTC library names are looked for: the driver calls
 # the backend makes are the same in all of them. 13.x also finds libnvrtc.so.12; on Windows

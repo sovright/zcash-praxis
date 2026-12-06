@@ -6,6 +6,45 @@
 #define R3 0x30644e72e131a029ull
 #define FR_INV32 0xefffffffu
 
+#if defined(__HIP__)
+__device__ __forceinline__ U256 fr_reduce_once(U256 a) {
+    U256 d;
+    u64 borrow = 0;
+    d.l[0] = __builtin_subcll(a.l[0], R0, borrow, &borrow);
+    d.l[1] = __builtin_subcll(a.l[1], R1, borrow, &borrow);
+    d.l[2] = __builtin_subcll(a.l[2], R2, borrow, &borrow);
+    d.l[3] = __builtin_subcll(a.l[3], R3, borrow, &borrow);
+    return borrow ? a : d;
+}
+
+__device__ __forceinline__ U256 fr_add(U256 a, U256 b) {
+    U256 s;
+    u64 carry = 0;
+    s.l[0] = __builtin_addcll(a.l[0], b.l[0], carry, &carry);
+    s.l[1] = __builtin_addcll(a.l[1], b.l[1], carry, &carry);
+    s.l[2] = __builtin_addcll(a.l[2], b.l[2], carry, &carry);
+    s.l[3] = __builtin_addcll(a.l[3], b.l[3], carry, &carry);
+    // r < 2^254 so a + b never overflows 256 bits.
+    return fr_reduce_once(s);
+}
+
+__device__ __forceinline__ U256 fr_sub(U256 a, U256 b) {
+    U256 d;
+    u64 borrow = 0;
+    d.l[0] = __builtin_subcll(a.l[0], b.l[0], borrow, &borrow);
+    d.l[1] = __builtin_subcll(a.l[1], b.l[1], borrow, &borrow);
+    d.l[2] = __builtin_subcll(a.l[2], b.l[2], borrow, &borrow);
+    d.l[3] = __builtin_subcll(a.l[3], b.l[3], borrow, &borrow);
+    if (borrow) {
+        u64 carry = 0;
+        d.l[0] = __builtin_addcll(d.l[0], R0, carry, &carry);
+        d.l[1] = __builtin_addcll(d.l[1], R1, carry, &carry);
+        d.l[2] = __builtin_addcll(d.l[2], R2, carry, &carry);
+        d.l[3] = __builtin_addcll(d.l[3], R3, carry, &carry);
+    }
+    return d;
+}
+#else
 __device__ __forceinline__ U256 fr_reduce_once(U256 a) {
     U256 d;
     u64 t0, t1, t2, t3, borrow;
@@ -56,6 +95,7 @@ __device__ __forceinline__ U256 fr_sub(U256 a, U256 b) {
     }
     return d;
 }
+#endif
 
 // Same 8 x 32-bit CIOS as `fq_mul`, over the scalar-field modulus.
 __device__ __forceinline__ U256 fr_mul(U256 a, U256 b) {

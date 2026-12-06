@@ -13,12 +13,22 @@ use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ec::{AdditiveGroup, CurveGroup, PrimeGroup};
 use ark_ff::{Field, One, PrimeField};
 use bytemuck::Pod;
+#[cfg(not(feature = "hip"))]
 use cudarc::driver::sys::CUdevice_attribute;
+#[cfg(not(feature = "hip"))]
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig,
     PushKernelArg,
 };
+#[cfg(not(feature = "hip"))]
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
+
+// With `hip`, the same backend drives an AMD device through bindings of the same shape.
+#[cfg(feature = "hip")]
+use crate::hip::{
+    DevicePtr, DeviceRepr, HipContext as CudaContext, HipFunction as CudaFunction,
+    HipSlice as CudaSlice, HipStream as CudaStream, LaunchConfig, PushKernelArg,
+};
 
 use crate::fq_mont::{GpuKangarooDp, GpuKangarooJump, GpuKangarooParams, GpuKangarooWalker};
 
@@ -107,7 +117,8 @@ impl FrPolySrc<'_> {
 pub(crate) struct CudaBackend {
     stream: Arc<CudaStream>,
     /// The stream of the decrypt row folds, which run beside the quotient's device work: on
-    /// one stream, each copy or wait of a fold would queue behind that work.
+    /// one stream, each copy or wait of a fold would queue behind that work. On HIP the
+    /// default stream, as everything else.
     fold_stream: Arc<CudaStream>,
     kangaroo_fn: CudaFunction,
     /// Walkers per Kangaroo launch on this device.
@@ -325,8 +336,14 @@ const BLOCK_DIM: u32 = 128;
 /// 55 to 60 M at any count from 2^13 up: with [`BLOCK_DIM`] threads per block, two blocks
 /// for each of its 40 multiprocessors, which is the rule for every device (see
 /// [`kangaroo_capacity`]).
+#[cfg(not(feature = "hip"))]
 const KANGAROO_WALKERS: usize = 1 << 12;
+/// An RX 9070 XT keeps scaling to about 2^16 walkers (32 M steps/s at 2^12 walkers, 123 M at
+/// 2^16, 134 M at 2^18).
+#[cfg(feature = "hip")]
+const KANGAROO_WALKERS: usize = 1 << 16;
 /// Most Kangaroo walkers stepped per launch, whatever the device.
+#[cfg(not(feature = "hip"))]
 const KANGAROO_WALKERS_MAX: usize = 1 << 16;
 /// Threads per block for the bucket-sum kernel.
 const MSM_BLOCK_DIM: u32 = 64;
@@ -374,12 +391,17 @@ fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
 /// Makes the context of `buf` current on the calling thread, which is about to free device
 /// memory. cudarc frees a buffer on the thread that drops it and, where the context is not
 /// current, keeps the memory and records the failure for the next device call to report.
+/// The AMD bindings select the device in each call.
 fn free_on_this_thread<T>(buf: &CudaSlice<T>) {
+    #[cfg(not(feature = "hip"))]
     let _ = buf.context().bind_to_thread();
+    #[cfg(feature = "hip")]
+    let _ = buf;
 }
 
 /// The compute capabilities (`major * 10 + minor`) the installed NVRTC compiles for, or
 /// `None` when it cannot say (the query is newer than CUDA 11.1).
+#[cfg(not(feature = "hip"))]
 fn nvrtc_archs() -> Option<Vec<i32>> {
     use cudarc::nvrtc::sys;
     // A library without the two entry points panics in the loader.
@@ -402,6 +424,7 @@ fn nvrtc_archs() -> Option<Vec<i32>> {
 /// capability loads on a newer device but not the other way round. `None` when the compiler
 /// no longer targets anything as old as the device. Without the compiler's list, the
 /// device's own capability.
+#[cfg(not(feature = "hip"))]
 fn compile_arch(device: i32, supported: Option<&[i32]>) -> Option<i32> {
     match supported {
         Some(archs) => archs.iter().copied().filter(|&a| a <= device).max(),
@@ -412,6 +435,7 @@ fn compile_arch(device: i32, supported: Option<&[i32]>) -> Option<i32> {
 /// Kangaroo walkers per launch for a device with `multiprocessors` of them: two blocks of
 /// [`BLOCK_DIM`] walkers for each, within [`KANGAROO_WALKERS`] and [`KANGAROO_WALKERS_MAX`].
 /// Without the count, the fewest.
+#[cfg(not(feature = "hip"))]
 fn kangaroo_capacity(multiprocessors: Option<i32>) -> usize {
     let blocks = multiprocessors
         .and_then(|n| usize::try_from(n).ok())
@@ -428,23 +452,26 @@ impl CudaBackend {
     /// Returns `None` if `libcuda`/`libnvrtc` are missing, no device is present, or the
     /// kernel fails to compile.
     pub(crate) fn try_init() -> Option<Self> {
-        // cudarc's dynamic loader panics when a shared library or one of its symbols is absent,
-        // so probe first and stay quiet on machines without CUDA, or with a library of that
-        // name that is not the driver.
-        // SAFETY: the probes only open the CUDA driver and NVRTC shared libraries and look up
-        // one entry point in each; nothing is called.
-        let libs_present = unsafe {
-            cudarc::driver::sys::is_culib_present()
-                && cudarc::nvrtc::sys::is_culib_present()
-                && cudarc::driver::sys::culib()
-                    .get::<unsafe extern "C" fn()>(b"cuInit\0")
-                    .is_ok()
-                && cudarc::nvrtc::sys::culib()
-                    .get::<unsafe extern "C" fn()>(b"nvrtcCreateProgram\0")
-                    .is_ok()
-        };
-        if !libs_present {
-            return None;
+        #[cfg(not(feature = "hip"))]
+        {
+            // cudarc's dynamic loader panics when a shared library or one of its symbols is
+            // absent, so probe first and stay quiet on machines without CUDA, or with a
+            // library of that name that is not the driver.
+            // SAFETY: the probes only open the CUDA driver and NVRTC shared libraries and
+            // look up one entry point in each; nothing is called.
+            let libs_present = unsafe {
+                cudarc::driver::sys::is_culib_present()
+                    && cudarc::nvrtc::sys::is_culib_present()
+                    && cudarc::driver::sys::culib()
+                        .get::<unsafe extern "C" fn()>(b"cuInit\0")
+                        .is_ok()
+                    && cudarc::nvrtc::sys::culib()
+                        .get::<unsafe extern "C" fn()>(b"nvrtcCreateProgram\0")
+                        .is_ok()
+            };
+            if !libs_present {
+                return None;
+            }
         }
         // A library that lacks another expected symbol still panics inside cudarc.
         guarded(Self::init)
@@ -452,6 +479,7 @@ impl CudaBackend {
 
     fn init() -> Option<Self> {
         // The first device the kernels can be built for and loaded on.
+        #[cfg(not(feature = "hip"))]
         let (ctx, module) = {
             let devices = usize::try_from(CudaContext::device_count().ok()?).ok()?;
             let supported = nvrtc_archs();
@@ -501,14 +529,26 @@ impl CudaBackend {
                 Some((ctx, module))
             })?
         };
+        #[cfg(not(feature = "hip"))]
         let kangaroo_walkers = kangaroo_capacity(
             ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
                 .ok(),
         );
+        #[cfg(feature = "hip")]
+        let (ctx, module) = {
+            let ctx = CudaContext::new(0).ok()?;
+            let module = ctx.compile(KANGAROO_SRC, &["-O3"]).ok()?;
+            (ctx, module)
+        };
+        #[cfg(feature = "hip")]
+        let kangaroo_walkers = KANGAROO_WALKERS;
         let kangaroo_fn = module.load_function("kangaroo_step").ok()?;
         let fq12_mul_fn = module.load_function("fq12_mul_batch").ok()?;
         let device_name = ctx.name().unwrap_or_else(|_| "CUDA device".into());
+        #[cfg(not(feature = "hip"))]
         let fold_stream = ctx.new_stream().ok()?;
+        #[cfg(feature = "hip")]
+        let fold_stream = ctx.default_stream();
         Some(Self {
             stream: ctx.default_stream(),
             fold_stream,
@@ -574,6 +614,7 @@ impl CudaBackend {
     /// its first device call (see `free_on_this_thread`).
     fn on_device<T>(&self, f: impl FnOnce() -> Option<T>) -> Option<T> {
         guarded(|| {
+            #[cfg(not(feature = "hip"))]
             self.stream.context().bind_to_thread().ok()?;
             f()
         })
@@ -3042,6 +3083,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "hip"))]
     #[test]
     fn compile_arch_follows_the_compiler_and_the_device() {
         let older = [50, 52, 60, 61, 70, 75, 80, 86, 87, 90];
@@ -3056,6 +3098,7 @@ mod tests {
         assert_eq!(compile_arch(61, None), Some(61));
     }
 
+    #[cfg(not(feature = "hip"))]
     #[test]
     fn kangaroo_capacity_follows_the_multiprocessor_count() {
         // A T4 has 40 multiprocessors; a card with 170 gets two blocks of walkers for each.

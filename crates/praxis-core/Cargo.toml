@@ -9,6 +9,7 @@ description = "Praxis practical witness encryption core algebra, QAP, and dual B
 default = []
 gpu = ["dep:ark-bn254-metal"]
 cuda = ["gpu", "ark-bn254-metal/cuda"]
+hip = ["cuda", "ark-bn254-metal/hip"]
 
 [dependencies]
 ark-bn254-metal = { path = "../ark-bn254-metal", optional = true }

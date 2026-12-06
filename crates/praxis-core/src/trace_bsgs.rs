@@ -11,7 +11,7 @@
 //!
 //! Baby steps (`g^n`) and giant steps (`h * G^k`) then cost six `Fq` multiplications instead
 //! of an `Fq12` multiplication, and one stored value covers `+n` and `-n`. This is the
-//! recurrence of `ark_bn254_metal::xtr_bsgs`; here it runs on the CPU or a CUDA device
+//! recurrence of `ark_bn254_metal::xtr_bsgs`; here it runs on the CPU or a CUDA/HIP device
 //! against a table sized by the caller's budget. Giant steps run from the centre outwards
 //! because honest `t` is concentrated around zero. Every candidate is verified with a full
 //! exponentiation, so a returned `t` is always exact.
