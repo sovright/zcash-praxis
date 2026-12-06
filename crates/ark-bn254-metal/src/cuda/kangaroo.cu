@@ -431,6 +431,93 @@ __device__ __forceinline__ u64 trace_step(U256 *w, const U256 *k, int j) {
 // Trace chains. Walker i advances its window state[12i..12i+12] by `steps` values, a multiple
 // of 12, so the window is stored in order, and leaves the key of its value q in
 // keys[q*n + i].
+#if defined(__HIP__)
+// HIP (AMD): keep the window in registers and pre-shifted recurrence coefficients in LDS,
+// accumulating all six 9 x 29-bit products into one 17-limb sum before a single Montgomery
+// reduction (567 multiply-adds per step instead of 6 * 162 = 972, with no call overhead).
+extern "C" __global__ __launch_bounds__(128, 1) void trace_keys(
+    U256 *state, const U256 *coeffs, u32 n, u32 steps, u64 *keys)
+{
+    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 M = 0x1fffffffu;
+    const u32 P[9] = {0x187cfd47u, 0x10460b6u, 0x1c72a34fu, 0x2d522d0u, 0x1585d978u,
+                      0x2db40c0u, 0xa6e141u, 0xe5c2634u, 0x30644eu};
+    const u32 N0 = 0x4866389u;
+    auto unpack = [](U256 a, u32 out[9]) {
+        const u32 M = 0x1fffffffu;
+        out[0] = (u32)a.l[0] & M;
+        out[1] = (u32)(a.l[0] >> 29) & M;
+        out[2] = (u32)((a.l[0] >> 58) | (a.l[1] << 6)) & M;
+        out[3] = (u32)(a.l[1] >> 23) & M;
+        out[4] = (u32)((a.l[1] >> 52) | (a.l[2] << 12)) & M;
+        out[5] = (u32)(a.l[2] >> 17) & M;
+        out[6] = (u32)((a.l[2] >> 46) | (a.l[3] << 18)) & M;
+        out[7] = (u32)(a.l[3] >> 11) & M;
+        out[8] = (u32)(a.l[3] >> 40);
+    };
+    __shared__ u32 k29[6][9];
+    if (threadIdx.x < 6) {
+        U256 c = coeffs[threadIdx.x];
+#pragma unroll
+        for (int b = 0; b < 5; ++b) c = fq_dbl(c);
+        unpack(c, k29[threadIdx.x]);
+    }
+    __syncthreads();
+    if (gid >= n) return;
+    U256 *mine = state + 12 * (u64)gid;
+    U256 w[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) w[i] = mine[i];
+    u64 *out = keys + gid;
+    for (u32 s = 0; s < steps; ++s) {
+        U256 old = w[0];
+        out[(u64)s * n] = old.l[0] ^ ((old.l[1] << 32) | (old.l[1] >> 32));
+        u64 acc[17] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        auto add_prod = [&](U256 val, int r) {
+            u32 y[9];
+            unpack(val, y);
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                u32 ki = k29[r][i];
+#pragma unroll
+                for (int j = 0; j < 9; ++j) acc[i + j] += (u64)ki * (u64)y[j];
+            }
+        };
+        add_prod(w[6], 5);
+        add_prod(fq_add(w[11], w[1]), 0);
+        add_prod(fq_add(w[10], w[2]), 1);
+        add_prod(fq_add(w[9],  w[3]), 2);
+        add_prod(fq_add(w[8],  w[4]), 3);
+        add_prod(fq_add(w[7],  w[5]), 4);
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            u32 m = ((u32)acc[i] * N0) & M;
+#pragma unroll
+            for (int j = 0; j < 9; ++j) acc[i + j] += (u64)m * (u64)P[j];
+            acc[i + 1] += acc[i] >> 29;
+        }
+        u64 r[9], carry = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            u64 v = acc[9 + j] + carry;
+            r[j] = v & M;
+            carry = v >> 29;
+        }
+        r[8] = carry;
+        U256 nxt;
+        nxt.l[0] = r[0] | (r[1] << 29) | (r[2] << 58);
+        nxt.l[1] = (r[2] >> 6) | (r[3] << 23) | (r[4] << 52);
+        nxt.l[2] = (r[4] >> 12) | (r[5] << 17) | (r[6] << 46);
+        nxt.l[3] = (r[6] >> 18) | (r[7] << 11) | (r[8] << 40);
+        nxt = fq_sub(fq_reduce_once(nxt), old);
+#pragma unroll
+        for (int i = 0; i < 11; ++i) w[i] = w[i + 1];
+        w[11] = nxt;
+    }
+#pragma unroll
+    for (int i = 0; i < 12; ++i) mine[i] = w[i];
+}
+#else
 extern "C" __global__ void trace_keys(
     U256 *state, const U256 *coeffs, u32 n, u32 steps, u64 *keys)
 {
@@ -447,6 +534,7 @@ extern "C" __global__ void trace_keys(
     }
     for (int i = 0; i < 12; i++) mine[i] = w[i];
 }
+#endif
 
 // One pass of the keys of `trace_keys` over a hash table on the device, a thread per key: the
 // walk through the table depends on the data, and kept apart from the chains it holds up
