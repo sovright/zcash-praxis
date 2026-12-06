@@ -695,6 +695,12 @@ pub fn read_ciphertext_bn254<R: Read>(
 
 const G1_ENC_CHUNK_ELEMS: usize = 65_536; // 2 MiB serialized G1 wire chunk
 const G2_ENC_CHUNK_ELEMS: usize = 32_768; // 2 MiB serialized G2 wire chunk
+/// Scalars per fixed-base batch on a CUDA device: a launch this size keeps the device busy,
+/// where the CPU chunk sizes leave most of it idle.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const G1_ENC_DEVICE_CHUNK_ELEMS: usize = 1 << 18;
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const G2_ENC_DEVICE_CHUNK_ELEMS: usize = 1 << 17;
 const DEC_G1_CHUNK_PTS: usize = 8_192;
 /// Points per QP/RP Pippenger MSM chunk; wider buckets need fewer additions per point.
 /// Unit tests use tiny chunks (a multiple of 3 for Koshelev triples) so toy parameters still
@@ -705,7 +711,36 @@ const _: () = assert!(DEC_G1_MSM_CHUNK_PTS >= 3);
 /// read and the one being multiplied this bounds the points held in memory to four chunks:
 /// 18 MiB of affine points at the production chunk size.
 const DEC_G1_STREAM_DEPTH: usize = 2;
+/// [`DEC_G1_STREAM_DEPTH`] for a stream of `chunks` QP/RP chunks. On the CPU the folds read
+/// before QP outlast the quotient, so the MSM thread is waiting when the points arrive. A
+/// CUDA device finishes those folds first: there the chunks may wait (64 bytes a point, up to
+/// [`DEC_G1_DEVICE_STREAM_DEPTH`] chunks), or this thread would stall on the quotient with
+/// the G2 sectors still unread.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEC_G1_DEVICE_STREAM_DEPTH: usize = 64; // 256 MiB of decompressed points
+fn dec_g1_stream_depth(chunks: usize) -> usize {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if crate::gpu::GpuContext::global().is_some() {
+        return chunks.clamp(DEC_G1_STREAM_DEPTH, DEC_G1_DEVICE_STREAM_DEPTH);
+    }
+    let _ = chunks;
+    DEC_G1_STREAM_DEPTH
+}
 const DEC_G2_CHUNK_PTS: usize = 8_192;
+/// Points per launch of the per-sector G2 MSMs when a device sums their buckets: one launch
+/// this size keeps the device busy, and at the main tier holds a whole section.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEC_G2_DEVICE_CHUNK_PTS: usize = 1 << 17;
+/// Points per subgroup MSM on a CUDA device. The host combines the same number of buckets
+/// for every MSM, whatever its size, so with the bucket additions on the device a larger
+/// batch is what keeps the host out of the way (about 45 MiB of points and coefficients).
+fn bn254_g2_subgroup_chunk_pts() -> usize {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if crate::gpu::GpuContext::global().is_some() {
+        return 1 << 18;
+    }
+    DEC_G2_CHUNK_PTS
+}
 /// Columns per decrypt row-fold chunk.
 const DEC_ROW_FOLD_CHUNK_PTS: usize = 16_384;
 const PAR_FILL_THRESHOLD: usize = 2048;
@@ -713,58 +748,140 @@ const PAR_FOLD_THRESHOLD: usize = 512;
 
 struct G1BatchWriter<'a, W: Write> {
     w: &'a mut W,
+    /// Scalars per batch.
+    chunk: usize,
     exps: Vec<Fr>,
     proj: Vec<G1Projective>,
     z: Vec<ark_bn254::Fq>,
     out: Vec<u8>,
     koshelev: bool,
     memory: MemoryPreset,
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    pipe: Option<crate::groups::CudaEncPipe>,
 }
 
 impl<'a, W: Write> G1BatchWriter<'a, W> {
     /// Writes ZCPX v5 Koshelev triples instead of plain compressed points.
     fn with_koshelev(mut self, koshelev: bool) -> Self {
         self.koshelev = koshelev;
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        if koshelev {
+            // Triples are built from affine points on the host.
+            self.pipe = None;
+            self.chunk = G1_ENC_CHUNK_ELEMS;
+        }
         self
     }
 
     fn new(w: &'a mut W, memory: MemoryPreset) -> Self {
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        let pipe = crate::groups::CudaEncPipe::new(false);
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        let chunk = if pipe.is_some() {
+            G1_ENC_DEVICE_CHUNK_ELEMS
+        } else {
+            G1_ENC_CHUNK_ELEMS
+        };
+        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        let chunk = G1_ENC_CHUNK_ELEMS;
         Self {
             w,
+            chunk,
             memory,
             exps: Vec::new(),
             proj: Vec::new(),
             z: Vec::new(),
             out: Vec::new(),
             koshelev: false,
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            pipe,
         }
     }
 
-    /// Flush buffered points mid-section: in Koshelev mode, flushes the largest multiple of 3
-    /// as 96-byte Koshelev triples and retains the 0..2 remainder until `flush_section()`.
+    /// Encode and write every buffered scalar, in order. In Koshelev mode the largest
+    /// multiple of 3 goes out as 96-byte triples and the 0..2 remainder is kept until
+    /// `flush_section()`.
     fn flush(&mut self) -> Result<()> {
-        if self.exps.is_empty() {
-            return Ok(());
+        self.flush_chunk()?;
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        while self.collect_one()? {}
+        Ok(())
+    }
+
+    /// Finish the oldest batch queued on the CUDA worker; `false` when none is queued.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn collect_one(&mut self) -> Result<bool> {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return Ok(false);
+        };
+        if pipe.inflight() == 0 {
+            return Ok(false);
         }
-        if !self.koshelev {
-            {
-                let _s = prof::span("enc.g1.fixed_base_encode");
-                Bn254Groups::batch_enc1_compressed_into_with(
-                    &self.exps,
+        let batch = pipe
+            .collect()
+            .ok_or_else(|| PraxisError::EncryptionError("G1 CUDA encode worker stopped".into()))?;
+        {
+            let _s = prof::span("enc.g1.fixed_base_encode");
+            if batch.raw.is_empty() {
+                Bn254Groups::batch_enc1_compressed_into_cpu(
+                    &batch.exps,
                     &mut self.proj,
                     &mut self.z,
                     &mut self.out,
                     self.memory,
                 )
-                .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
+            } else {
+                Bn254Groups::enc1_from_raw(&batch.exps, &batch.raw, &mut self.out)
             }
-            let _s = prof::span("enc.g1.write");
-            self.w
-                .write_all(&self.out)
-                .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
-            self.exps.clear();
+            .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
+        }
+        pipe.recycle(batch);
+        let _s = prof::span("enc.g1.write");
+        self.w
+            .write_all(&self.out)
+            .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
+        Ok(true)
+    }
+
+    fn flush_chunk(&mut self) -> Result<()> {
+        if self.exps.is_empty() {
             return Ok(());
         }
+        if self.koshelev {
+            return self.flush_triples();
+        }
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        if let Some(pipe) = self.pipe.as_mut() {
+            if self.exps.len() >= PAR_FOLD_THRESHOLD && pipe.submit(&mut self.exps) {
+                if pipe.inflight() >= 2 {
+                    self.collect_one()?;
+                }
+                return Ok(());
+            }
+            while self.collect_one()? {}
+        }
+        {
+            let _s = prof::span("enc.g1.fixed_base_encode");
+            Bn254Groups::batch_enc1_compressed_into_with(
+                &self.exps,
+                &mut self.proj,
+                &mut self.z,
+                &mut self.out,
+                self.memory,
+            )
+            .map_err(|e| PraxisError::EncryptionError(format!("G1 serialize failed: {e}")))?;
+        }
+        let _s = prof::span("enc.g1.write");
+        self.w
+            .write_all(&self.out)
+            .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
+        self.exps.clear();
+        Ok(())
+    }
+
+    /// Koshelev mode: writes the largest multiple of 3 buffered points as 96-byte triples and
+    /// keeps the 0..2 remainder for `flush_section()`.
+    fn flush_triples(&mut self) -> Result<()> {
         let triples_len = (self.exps.len() / 3) * 3;
         if triples_len > 0 {
             {
@@ -808,20 +925,20 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
 
     fn push(&mut self, exp: Fr) -> Result<()> {
         self.exps.push(exp);
-        if self.exps.len() == G1_ENC_CHUNK_ELEMS {
-            self.flush()?;
+        if self.exps.len() == self.chunk {
+            self.flush_chunk()?;
         }
         Ok(())
     }
 
     fn extend_from_slice(&mut self, mut slice: &[Fr]) -> Result<()> {
         while !slice.is_empty() {
-            let avail = G1_ENC_CHUNK_ELEMS - self.exps.len();
+            let avail = self.chunk - self.exps.len();
             let take = avail.min(slice.len());
             self.exps.extend_from_slice(&slice[..take]);
             slice = &slice[take..];
-            if self.exps.len() == G1_ENC_CHUNK_ELEMS {
-                self.flush()?;
+            if self.exps.len() == self.chunk {
+                self.flush_chunk()?;
             }
         }
         Ok(())
@@ -829,7 +946,7 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
 
     fn push_scaled(&mut self, scale: Fr, mut base: &[Fr]) -> Result<()> {
         while !base.is_empty() {
-            let avail = G1_ENC_CHUNK_ELEMS - self.exps.len();
+            let avail = self.chunk - self.exps.len();
             let take = avail.min(base.len());
             let chunk = &base[..take];
             let start = self.exps.len();
@@ -845,8 +962,8 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
                 }
             }
             base = &base[take..];
-            if self.exps.len() == G1_ENC_CHUNK_ELEMS {
-                self.flush()?;
+            if self.exps.len() == self.chunk {
+                self.flush_chunk()?;
             }
         }
         Ok(())
@@ -855,30 +972,105 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
 
 struct G2BatchWriter<'a, W: Write> {
     w: &'a mut W,
+    /// Scalars per batch.
+    chunk: usize,
     exps: Vec<Fr>,
     proj: Vec<G2Projective>,
     z: Vec<ark_bn254::Fq2>,
     out: Vec<u8>,
     koshelev: bool,
     memory: MemoryPreset,
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    pipe: Option<crate::groups::CudaEncPipe>,
 }
 
 impl<'a, W: Write> G2BatchWriter<'a, W> {
     fn with_koshelev(w: &'a mut W, memory: MemoryPreset, koshelev: bool) -> Self {
+        // Koshelev records are built from affine points on the host.
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        let pipe = if koshelev {
+            None
+        } else {
+            crate::groups::CudaEncPipe::new(true)
+        };
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        let chunk = if pipe.is_some() {
+            G2_ENC_DEVICE_CHUNK_ELEMS
+        } else {
+            G2_ENC_CHUNK_ELEMS
+        };
+        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        let chunk = G2_ENC_CHUNK_ELEMS;
         Self {
             w,
+            chunk,
             memory,
             exps: Vec::new(),
             proj: Vec::new(),
             z: Vec::new(),
             out: Vec::new(),
             koshelev,
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            pipe,
         }
     }
 
+    /// Encode and write every buffered scalar, in order.
     fn flush(&mut self) -> Result<()> {
+        self.flush_chunk()?;
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        while self.collect_one()? {}
+        Ok(())
+    }
+
+    /// Finish the oldest batch queued on the CUDA worker; `false` when none is queued.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn collect_one(&mut self) -> Result<bool> {
+        let Some(pipe) = self.pipe.as_mut() else {
+            return Ok(false);
+        };
+        if pipe.inflight() == 0 {
+            return Ok(false);
+        }
+        let batch = pipe
+            .collect()
+            .ok_or_else(|| PraxisError::EncryptionError("G2 CUDA encode worker stopped".into()))?;
+        {
+            let _s = prof::span("enc.g2.fixed_base_encode");
+            if batch.raw.is_empty() {
+                Bn254Groups::batch_enc2_compressed_into_cpu(
+                    &batch.exps,
+                    &mut self.proj,
+                    &mut self.z,
+                    &mut self.out,
+                    self.memory,
+                )
+            } else {
+                Bn254Groups::enc2_from_raw(&batch.exps, &batch.raw, &mut self.out)
+            }
+            .map_err(|e| PraxisError::EncryptionError(format!("G2 serialize failed: {e}")))?;
+        }
+        pipe.recycle(batch);
+        let _s = prof::span("enc.g2.write");
+        self.w
+            .write_all(&self.out)
+            .map_err(|e| PraxisError::EncryptionError(format!("G2 write failed: {e}")))?;
+        Ok(true)
+    }
+
+    fn flush_chunk(&mut self) -> Result<()> {
         if self.exps.is_empty() {
             return Ok(());
+        }
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        if let Some(pipe) = self.pipe.as_mut() {
+            if self.exps.len() >= PAR_FOLD_THRESHOLD && pipe.submit(&mut self.exps) {
+                if pipe.inflight() >= 2 {
+                    self.collect_one()?;
+                }
+                return Ok(());
+            }
+            while self.collect_one()? {}
         }
         {
             let _s = prof::span("enc.g2.fixed_base_encode");
@@ -910,20 +1102,20 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
 
     fn push(&mut self, exp: Fr) -> Result<()> {
         self.exps.push(exp);
-        if self.exps.len() == G2_ENC_CHUNK_ELEMS {
-            self.flush()?;
+        if self.exps.len() == self.chunk {
+            self.flush_chunk()?;
         }
         Ok(())
     }
 
     fn extend_from_slice(&mut self, mut slice: &[Fr]) -> Result<()> {
         while !slice.is_empty() {
-            let avail = G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let avail = self.chunk - self.exps.len();
             let take = avail.min(slice.len());
             self.exps.extend_from_slice(&slice[..take]);
             slice = &slice[take..];
-            if self.exps.len() == G2_ENC_CHUNK_ELEMS {
-                self.flush()?;
+            if self.exps.len() == self.chunk {
+                self.flush_chunk()?;
             }
         }
         Ok(())
@@ -931,7 +1123,7 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
 
     fn push_scaled(&mut self, scale: Fr, mut base: &[Fr]) -> Result<()> {
         while !base.is_empty() {
-            let avail = G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let avail = self.chunk - self.exps.len();
             let take = avail.min(base.len());
             let chunk = &base[..take];
             let start = self.exps.len();
@@ -947,8 +1139,8 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
                 }
             }
             base = &base[take..];
-            if self.exps.len() == G2_ENC_CHUNK_ELEMS {
-                self.flush()?;
+            if self.exps.len() == self.chunk {
+                self.flush_chunk()?;
             }
         }
         Ok(())
@@ -966,7 +1158,7 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
         let len = r_plus_a.len();
         let mut offset = 0usize;
         while offset < len {
-            let avail = G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let avail = self.chunk - self.exps.len();
             let take = avail.min(len - offset);
             let end = offset + take;
             let start = self.exps.len();
@@ -985,8 +1177,8 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
                 }
             }
             offset = end;
-            if self.exps.len() == G2_ENC_CHUNK_ELEMS {
-                self.flush()?;
+            if self.exps.len() == self.chunk {
+                self.flush_chunk()?;
             }
         }
         Ok(())
@@ -1007,7 +1199,7 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
         let len = r_plus_a.len();
         let mut offset = 0usize;
         while offset < len {
-            let avail = G2_ENC_CHUNK_ELEMS - self.exps.len();
+            let avail = self.chunk - self.exps.len();
             let take = avail.min(len - offset);
             let end = offset + take;
             let start = self.exps.len();
@@ -1032,8 +1224,8 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
                 }
             }
             offset = end;
-            if self.exps.len() == G2_ENC_CHUNK_ELEMS {
-                self.flush()?;
+            if self.exps.len() == self.chunk {
+                self.flush_chunk()?;
             }
         }
         Ok(())
@@ -1091,7 +1283,51 @@ fn decode_g1(slot: &[u8]) -> Result<G1Affine> {
 }
 
 fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if let Some(pts) =
+        decode_chunk_device(raw, BN254_G1_COMPRESSED_BYTES, decode_g1, |ctx, slots| {
+            crate::gpu::cuda_decompress_g1(ctx, slots)
+        })
+    {
+        return pts;
+    }
     decode_point_chunk::<BN254_G1_COMPRESSED_BYTES, _>(raw, decode_g1)
+}
+
+/// Fewest points of a chunk that a CUDA device decompresses.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEVICE_DECODE_MIN_PTS: usize = 2048;
+
+/// Decodes the compressed points of `raw` on a CUDA device with `device`; a slot the device
+/// does not vouch for is decoded with `decode`, so results and errors are those of the CPU
+/// path. `None` when there is no device, the chunk is small, or the device call fails.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn decode_chunk_device<T: Send>(
+    raw: &[u8],
+    point_bytes: usize,
+    decode: impl Fn(&[u8]) -> Result<T> + Sync,
+    device: impl FnOnce(&crate::gpu::GpuContext, &[u64]) -> Option<Vec<Option<T>>>,
+) -> Option<Result<Vec<T>>> {
+    if raw.len() < DEVICE_DECODE_MIN_PTS * point_bytes || !raw.len().is_multiple_of(point_bytes) {
+        return None;
+    }
+    let ctx = crate::gpu::GpuContext::global()?;
+    let slots: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .par_iter()
+        .map(|word| u64::from_le_bytes(*word))
+        .collect();
+    let pts = {
+        let _s = prof::span("dec.decode.device");
+        device(ctx, &slots)?
+    };
+    Some(
+        pts.into_par_iter()
+            .zip(raw.par_chunks(point_bytes))
+            .map(|(pt, slot)| pt.map_or_else(|| decode(slot), Ok))
+            .collect(),
+    )
 }
 
 // On the curve, subgroup unchecked: callers record the point with a subgroup checker.
@@ -1100,6 +1336,14 @@ fn decode_g2(slot: &[u8]) -> Result<G2Affine> {
 }
 
 fn deser_g2_chunk_unchecked(raw: &[u8]) -> Result<Vec<G2Affine>> {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if let Some(pts) =
+        decode_chunk_device(raw, BN254_G2_COMPRESSED_BYTES, decode_g2, |ctx, slots| {
+            crate::gpu::cuda_decompress_g2(ctx, slots)
+        })
+    {
+        return pts;
+    }
     decode_point_chunk::<BN254_G2_COMPRESSED_BYTES, _>(raw, decode_g2)
 }
 
@@ -1142,18 +1386,756 @@ fn msm_g2(pts: &[G2Affine], scalars: &[Fr]) -> G2Projective {
         }
         return acc;
     }
+    if MSM_DEVICE
+        && pts.len() >= MSM_DEVICE_MIN
+        && <ark_bn254::g2::Config as DeviceMsm>::device_ready()
+    {
+        let limbs: Vec<[u64; 4]> = scalars.par_iter().map(|s| s.into_bigint().0).collect();
+        if let Some(sum) = msm_device(pts, &limbs, Fr::MODULUS_BIT_SIZE as usize) {
+            return sum;
+        }
+    }
     G2Projective::msm_unchecked(pts, scalars)
 }
 
-struct SubgroupChecker<P: SWCurveConfig> {
+/// `sum_i r_i * P_i` for 128-bit `r_i`: bucket sums on a device when one takes them,
+/// arkworks otherwise.
+fn msm_u128<P: DeviceMsm>(pts: &[Affine<P>], scalars: &[u128]) -> Projective<P> {
+    let n = pts.len().min(scalars.len());
+    let (pts, scalars) = (&pts[..n], &scalars[..n]);
+    if MSM_DEVICE && n >= MSM_DEVICE_MIN && P::device_ready() {
+        let limbs: Vec<[u64; 4]> = scalars
+            .par_iter()
+            .map(|&r| [r as u64, (r >> 64) as u64, 0, 0])
+            .collect();
+        if let Some(sum) = msm_device(pts, &limbs, 128) {
+            return sum;
+        }
+    }
+    let bigints: Vec<<P::ScalarField as PrimeField>::BigInt> = scalars
+        .iter()
+        .map(|&r| {
+            let mut bi = <P::ScalarField as PrimeField>::BigInt::default();
+            let limbs = bi.as_mut();
+            limbs[0] = r as u64;
+            limbs[1] = (r >> 64) as u64;
+            bi
+        })
+        .collect();
+    if n <= 4 {
+        pts.iter()
+            .zip(&bigints)
+            .map(|(pt, bi)| pt.mul_bigint(*bi))
+            .sum()
+    } else {
+        Projective::<P>::msm_bigint(pts, &bigints)
+    }
+}
+
+/// Curves whose Pippenger bucket sums can run on a device.
+trait DeviceMsm: SWCurveConfig {
+    /// Whether a device is there to take bucket sums, asked before any work is prepared.
+    fn device_ready() -> bool {
+        false
+    }
+
+    /// Bucket `b` sums `pts[idx[k] & 0x7fff_ffff]` (negated when bit 31 is set) over
+    /// `k in starts[b]..starts[b + 1]`. `None` when no device is available; a `None` entry
+    /// is a bucket the caller must recompute.
+    fn device_bucket_sums(
+        _pts: &[Affine<Self>],
+        _idx: &[u32],
+        _starts: &[u32],
+    ) -> Option<Vec<Option<Projective<Self>>>> {
+        None
+    }
+
+    /// Signed-window MSMs the device buckets and sums (see `cuda_planned_msm_g1`): `shape` is
+    /// the number of scalar vectors, the window width and the window count. `None` when no
+    /// device is available.
+    fn device_planned_msm(
+        _pts: &[Affine<Self>],
+        _scalars: &[[u64; 4]],
+        _shape: (usize, u32, u32),
+        _layout: impl FnOnce(&[u32]) -> Option<(Vec<u32>, Vec<u32>)>,
+    ) -> Option<PlannedMsm<Self>> {
+        None
+    }
+}
+
+/// What a device returns for the MSMs of [`DeviceMsm::device_planned_msm`].
+#[cfg_attr(not(all(feature = "cuda", not(target_os = "macos"))), allow(dead_code))]
+enum PlannedMsm<P: SWCurveConfig> {
+    /// Each window's sum over its buckets, windows in order, set after set.
+    Windows(Vec<Projective<P>>),
+    /// A segment hit an exceptional addition: each segment's sum (`None` for one the host
+    /// must sum itself) and the entries the device laid out.
+    Segments(Vec<Option<Projective<P>>>, Vec<u32>),
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+impl<P: SWCurveConfig> From<crate::gpu::PlannedBuckets<Projective<P>>> for PlannedMsm<P> {
+    fn from(out: crate::gpu::PlannedBuckets<Projective<P>>) -> Self {
+        match out {
+            crate::gpu::PlannedBuckets::Windows(w) => Self::Windows(w),
+            crate::gpu::PlannedBuckets::Segments(sums, idx) => Self::Segments(sums, idx),
+        }
+    }
+}
+
+impl DeviceMsm for ark_bn254::g1::Config {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn device_ready() -> bool {
+        crate::gpu::GpuContext::global().is_some()
+    }
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn device_bucket_sums(
+        pts: &[G1Affine],
+        idx: &[u32],
+        starts: &[u32],
+    ) -> Option<Vec<Option<G1Projective>>> {
+        crate::gpu::cuda_bucket_sums_g1(crate::gpu::GpuContext::global()?, pts, idx, starts)
+    }
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn device_planned_msm(
+        pts: &[G1Affine],
+        scalars: &[[u64; 4]],
+        shape: (usize, u32, u32),
+        layout: impl FnOnce(&[u32]) -> Option<(Vec<u32>, Vec<u32>)>,
+    ) -> Option<PlannedMsm<Self>> {
+        let ctx = crate::gpu::GpuContext::global()?;
+        Some(crate::gpu::cuda_planned_msm_g1(ctx, pts, scalars, shape, layout)?.into())
+    }
+}
+
+impl DeviceMsm for ark_bn254::g2::Config {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn device_ready() -> bool {
+        crate::gpu::GpuContext::global().is_some()
+    }
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn device_bucket_sums(
+        pts: &[G2Affine],
+        idx: &[u32],
+        starts: &[u32],
+    ) -> Option<Vec<Option<G2Projective>>> {
+        crate::gpu::cuda_bucket_sums_g2(crate::gpu::GpuContext::global()?, pts, idx, starts)
+    }
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn device_planned_msm(
+        pts: &[G2Affine],
+        scalars: &[[u64; 4]],
+        shape: (usize, u32, u32),
+        layout: impl FnOnce(&[u32]) -> Option<(Vec<u32>, Vec<u32>)>,
+    ) -> Option<PlannedMsm<Self>> {
+        let ctx = crate::gpu::GpuContext::global()?;
+        Some(crate::gpu::cuda_planned_msm_g2(ctx, pts, scalars, shape, layout)?.into())
+    }
+}
+
+/// Below this size the device round-trip does not pay off.
+const MSM_DEVICE_MIN: usize = 1 << 14;
+
+/// Whether this build has a device bucket-sum backend.
+const MSM_DEVICE: bool = cfg!(all(feature = "cuda", not(target_os = "macos")));
+/// Longest run of bucket points one device thread adds.
+const MSM_DEVICE_SEG_LEN: u32 = 192;
+
+/// Bucket layout of a signed-window MSM whose bucket sums a device computes: the host sorts
+/// point indices by bucket, the device adds each bucket's points, and the host combines the
+/// buckets ([`DeviceMsmPlan::combine`]).
+struct DeviceMsmPlan {
+    /// Window width in bits.
+    c: usize,
+    n_win: usize,
+    /// Point indices sorted by window and bucket; bit 31 negates the point. Empty when the
+    /// device lays them out.
+    idx: Vec<u32>,
+    /// Segment `sg` is `idx[seg_starts[sg]..seg_starts[sg + 1]]`, a run of one bucket.
+    seg_starts: Vec<u32>,
+    /// Bucket `g` owns segments `bucket_segs[g]..bucket_segs[g + 1]`.
+    bucket_segs: Vec<u32>,
+}
+
+impl DeviceMsmPlan {
+    /// Layout for `scalars` below `2^bits`; point `i` is left out where `skip(i)` (the
+    /// identity has no affine form to add). `None` if the layout does not fit 32-bit indices.
+    fn new(scalars: &[[u64; 4]], bits: usize, skip: impl Fn(usize) -> bool + Sync) -> Option<Self> {
+        let n = scalars.len();
+        let (c, n_win) = Self::window(n, bits);
+        if n > 1 << 31 || n_win * n > u32::MAX as usize {
+            return None;
+        }
+        let half = 1usize << (c - 1);
+        let mask = (1u64 << c) - 1;
+        // d_j = window_j(r + K) - half with K = sum_j half * 2^(c j), so sum_j d_j 2^(c j) = r.
+        let mut k = [0u64; 5];
+        for j in 0..n_win {
+            let bit = c * j + c - 1;
+            k[bit / 64] |= 1u64 << (bit % 64);
+        }
+        // A point left out takes the bias alone, whose every digit is zero.
+        let biased: Vec<[u64; 5]> = scalars
+            .par_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if skip(i) {
+                    return k;
+                }
+                let mut out = [0u64; 5];
+                let mut carry = 0u64;
+                for i in 0..5 {
+                    let (t, c1) = a.get(i).copied().unwrap_or(0).overflowing_add(k[i]);
+                    let (t, c2) = t.overflowing_add(carry);
+                    out[i] = t;
+                    carry = (c1 | c2) as u64;
+                }
+                out
+            })
+            .collect();
+        // Counting sort of the point indices by bucket, one window at a time; each window's
+        // digits (at most `2^13` in size) are kept for the second pass.
+        let (digits, counts): (Vec<Vec<i16>>, Vec<Vec<u32>>) = (0..n_win)
+            .into_par_iter()
+            .map(|j| {
+                let (limb, sh) = (c * j / 64, c * j % 64);
+                let mut cnt = vec![0u32; half];
+                let row = biased
+                    .iter()
+                    .map(|b| {
+                        let mut v = b[limb] >> sh;
+                        if sh + c > 64 && limb + 1 < 5 {
+                            v |= b[limb + 1] << (64 - sh);
+                        }
+                        let d = (v & mask) as i64 - half as i64;
+                        if d != 0 {
+                            cnt[d.unsigned_abs() as usize - 1] += 1;
+                        }
+                        d as i16
+                    })
+                    .collect();
+                (row, cnt)
+            })
+            .unzip();
+        let mut plan = Self::from_counts(c, n_win, &counts.concat())?;
+        let mut idx = vec![0u32; *plan.seg_starts.last()? as usize];
+        let mut parts: Vec<&mut [u32]> = Vec::with_capacity(n_win);
+        let mut rest = idx.as_mut_slice();
+        for cnt in &counts {
+            let len: usize = cnt.iter().map(|&v| v as usize).sum();
+            let (head, tail) = rest.split_at_mut(len);
+            parts.push(head);
+            rest = tail;
+        }
+        parts
+            .into_par_iter()
+            .zip(counts.par_iter().zip(&digits))
+            .for_each(|(part, (cnt, row))| {
+                let mut cursor = Vec::with_capacity(half);
+                let mut at = 0u32;
+                for &v in cnt {
+                    cursor.push(at);
+                    at += v;
+                }
+                for (i, &d) in row.iter().enumerate() {
+                    if d != 0 {
+                        let b = d.unsigned_abs() as usize - 1;
+                        part[cursor[b] as usize] = i as u32 | ((d < 0) as u32) << 31;
+                        cursor[b] += 1;
+                    }
+                }
+            });
+        plan.idx = idx;
+        Some(plan)
+    }
+
+    /// Window width and count for `n` points with scalars below `2^bits`: a window adds `n`
+    /// points into `2^(c-1)` buckets and then combines those, so about one bucket per 64
+    /// points, within `2^4..=2^13` buckets. The top window has room for the carry of a signed
+    /// digit below it.
+    fn window(n: usize, bits: usize) -> (usize, usize) {
+        let c = (n.max(1).ilog2() as usize).saturating_sub(6).clamp(5, 14);
+        (c, (bits + 2).div_ceil(c))
+    }
+
+    /// The layout of buckets holding `counts` entries (`2^(c-1)` buckets per window), laid out
+    /// bucket after bucket; `idx` is left empty. `None` past 32-bit positions.
+    fn from_counts(c: usize, n_win: usize, counts: &[u32]) -> Option<Self> {
+        if counts.len() != n_win << (c - 1) {
+            return None;
+        }
+        // A device thread is slow on its own, so long buckets are cut into segments of bounded
+        // length (one thread each); the host adds the segments of a bucket back together.
+        let seg_len = MSM_DEVICE_SEG_LEN;
+        let mut seg_starts = Vec::with_capacity(2 * counts.len());
+        let mut bucket_segs = Vec::with_capacity(counts.len() + 1);
+        let mut at = 0u32;
+        for &k in counts {
+            bucket_segs.push(seg_starts.len() as u32);
+            let end = at.checked_add(k)?;
+            while at < end {
+                seg_starts.push(at);
+                at = at.saturating_add(seg_len).min(end);
+            }
+        }
+        bucket_segs.push(seg_starts.len() as u32);
+        seg_starts.push(at);
+        Some(Self {
+            c,
+            n_win,
+            idx: Vec::new(),
+            seg_starts,
+            bucket_segs,
+        })
+    }
+
+    fn segments(&self) -> usize {
+        self.seg_starts.len() - 1
+    }
+
+    /// The MSM result from the sum of every segment.
+    fn combine<P: SWCurveConfig>(
+        &self,
+        seg_sum: impl Fn(usize) -> Projective<P> + Sync,
+    ) -> Projective<P> {
+        let half = 1usize << (self.c - 1);
+        let win_sums: Vec<Projective<P>> = (0..self.n_win)
+            .into_par_iter()
+            .map(|j| {
+                let mut running = Projective::<P>::zero();
+                let mut res = Projective::<P>::zero();
+                for g in (j * half..(j + 1) * half).rev() {
+                    for sg in self.bucket_segs[g] as usize..self.bucket_segs[g + 1] as usize {
+                        running += seg_sum(sg);
+                    }
+                    res += running;
+                }
+                res
+            })
+            .collect();
+        let mut acc = Projective::<P>::zero();
+        for w in win_sums.iter().rev() {
+            for _ in 0..self.c {
+                ark_ff::AdditiveGroup::double_in_place(&mut acc);
+            }
+            acc += w;
+        }
+        acc
+    }
+}
+
+/// `sum_j 2^(c j) * windows[j]`, by Horner from the top window.
+fn horner_windows<P: SWCurveConfig>(c: usize, windows: &[Projective<P>]) -> Projective<P> {
+    windows.iter().rev().fold(Projective::zero(), |mut acc, w| {
+        for _ in 0..c {
+            ark_ff::AdditiveGroup::double_in_place(&mut acc);
+        }
+        acc + w
+    })
+}
+
+/// The sum of `pts[e & 0x7fff_ffff]`, negated where bit 31 of `e` is set, with complete
+/// formulas.
+fn sum_signed<P: SWCurveConfig>(pts: &[Affine<P>], entries: &[u32]) -> Projective<P> {
+    entries
+        .iter()
+        .map(|&e| {
+            let p = pts[(e & 0x7fff_ffff) as usize];
+            if e >> 31 == 1 { -p } else { p }
+        })
+        .fold(Projective::<P>::zero(), |a, p| a + p)
+}
+
+/// Signed-window bucket MSM with the bucket sums on a device. `None` when no device took
+/// the work.
+fn msm_device<P: DeviceMsm>(
+    pts: &[Affine<P>],
+    scalars: &[[u64; 4]],
+    bits: usize,
+) -> Option<Projective<P>> {
+    let n = pts.len().min(scalars.len());
+    if !MSM_DEVICE || !(MSM_DEVICE_MIN..=1 << 31).contains(&n) || !P::device_ready() {
+        return None;
+    }
+    Some(msm_device_planned(&pts[..n], &[&scalars[..n]], bits)?[0])
+}
+
+/// [`msm_device`] for several scalar vectors over the same points in one device launch:
+/// the points are uploaded once and every vector's buckets are summed side by side.
+fn msm_device_sets<P: DeviceMsm>(
+    pts: &[Affine<P>],
+    sets: &[Vec<[u64; 4]>],
+    bits: usize,
+) -> Option<Vec<Projective<P>>> {
+    let n = pts.len();
+    if !MSM_DEVICE
+        || !(MSM_DEVICE_MIN..=1 << 31).contains(&n)
+        || sets.iter().any(|set| set.len() != n)
+        || !P::device_ready()
+    {
+        return None;
+    }
+    let sets: Vec<&[[u64; 4]]> = sets.iter().map(Vec::as_slice).collect();
+    msm_device_planned(pts, &sets, bits)
+}
+
+/// Signed-window bucket MSMs of several scalar vectors over the same points, each below
+/// `2^bits`, laid out and summed on the device: the host only turns the bucket counts into
+/// segments and combines the segment sums. `None` when no device took the work.
+fn msm_device_planned<P: DeviceMsm>(
+    pts: &[Affine<P>],
+    sets: &[&[[u64; 4]]],
+    bits: usize,
+) -> Option<Vec<Projective<P>>> {
+    let (c, n_win) = DeviceMsmPlan::window(pts.len(), bits);
+    // The identity has no affine form to add: it takes zero scalars.
+    let scalars: Vec<[u64; 4]> = sets
+        .par_iter()
+        .flat_map_iter(|set| {
+            set.iter()
+                .zip(pts)
+                .map(|(s, p)| if p.infinity { [0; 4] } else { *s })
+        })
+        .collect();
+    let mut plans = Vec::with_capacity(sets.len());
+    // Plan `k` owns the segments from `first[k]` on and the entries from `at[k]` on.
+    let mut first = Vec::with_capacity(sets.len());
+    let mut at = Vec::with_capacity(sets.len());
+    let shape = (sets.len(), c as u32, n_win as u32);
+    let out = P::device_planned_msm(pts, &scalars, shape, |counts| {
+        let (mut seg_starts, mut bucket_segs) = (Vec::new(), Vec::new());
+        let mut entries = 0u32;
+        for set in counts.chunks_exact(n_win << (c - 1)) {
+            let plan = DeviceMsmPlan::from_counts(c, n_win, set)?;
+            let own = plan.segments();
+            first.push(seg_starts.len());
+            at.push(entries);
+            let from = seg_starts.len() as u32;
+            bucket_segs.extend(plan.bucket_segs[..set.len()].iter().map(|g| g + from));
+            seg_starts.extend(plan.seg_starts[..own].iter().map(|s| s + entries));
+            entries = entries.checked_add(*plan.seg_starts.last()?)?;
+            plans.push(plan);
+        }
+        bucket_segs.push(seg_starts.len() as u32);
+        seg_starts.push(entries);
+        Some((seg_starts, bucket_segs))
+    })?;
+    if plans.len() != sets.len() {
+        return None;
+    }
+    match out {
+        PlannedMsm::Windows(windows) => (windows.len() == sets.len() * n_win).then(|| {
+            windows
+                .par_chunks_exact(n_win)
+                .map(|w| horner_windows(c, w))
+                .collect()
+        }),
+        PlannedMsm::Segments(segs, idx) => {
+            let segments: usize = plans.iter().map(DeviceMsmPlan::segments).sum();
+            if segs.len() != segments {
+                return None;
+            }
+            Some(
+                plans
+                    .par_iter()
+                    .zip(first)
+                    .zip(at)
+                    .map(|((plan, first), at)| {
+                        plan.combine(|sg| {
+                            segs[first + sg].unwrap_or_else(|| {
+                                let (lo, hi) = (plan.seg_starts[sg], plan.seg_starts[sg + 1]);
+                                sum_signed(pts, &idx[(at + lo) as usize..(at + hi) as usize])
+                            })
+                        })
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// `out[k][g] = sum_l weights[l][k] * bases[g * legs + l]` for the three groups of `legs`
+/// bases of the G2 assembly, as MSMs over all of them on the device: one scalar vector per
+/// `(k, g)`, zero off group `g`. `None` when no device took the work.
+fn assemble_g2_device(
+    bases: &[G2Affine],
+    weights: &[Vec<Fr>],
+    k1: usize,
+) -> Option<Vec<[G2Projective; 3]>> {
+    let legs = weights.len();
+    if !MSM_DEVICE
+        || bases.len() != 3 * legs
+        || weights.iter().any(|w| w.len() != k1)
+        || !<ark_bn254::g2::Config as DeviceMsm>::device_ready()
+    {
+        return None;
+    }
+    let sets: Vec<Vec<[u64; 4]>> = (0..3 * k1)
+        .into_par_iter()
+        .map(|s| {
+            let (k, g) = (s / 3, s % 3);
+            let mut set = vec![[0u64; 4]; 3 * legs];
+            for (slot, w) in set[g * legs..(g + 1) * legs].iter_mut().zip(weights) {
+                *slot = w[k].into_bigint().0;
+            }
+            set
+        })
+        .collect();
+    let sets: Vec<&[[u64; 4]]> = sets.iter().map(Vec::as_slice).collect();
+    let sums = msm_device_planned(bases, &sets, Fr::MODULUS_BIT_SIZE as usize)?;
+    Some(sums.chunks_exact(3).map(|s| [s[0], s[1], s[2]]).collect())
+}
+
+/// [`assemble_g2_device`] on the CPU: each base is multiplied by its `k1` weights from a
+/// fixed-base table, one mixed addition per window, and the multiples added up.
+fn assemble_g2_cpu(bases: &[G2Affine], weights: &[Vec<Fr>], k1: usize) -> Vec<[G2Projective; 3]> {
+    let legs = weights.len();
+    let multiples: Vec<Vec<G2Affine>> = bases
+        .par_iter()
+        .enumerate()
+        .map(|(b, base)| ark_ec::ScalarMul::batch_mul(base.into_group(), &weights[b % legs]))
+        .collect();
+    (0..k1)
+        .into_par_iter()
+        .map(|k| {
+            let mut acc = [G2Projective::zero(); 3];
+            for (b, column) in multiples.iter().enumerate() {
+                acc[b / legs] += &column[k];
+            }
+            acc
+        })
+        .collect()
+}
+
+/// [`msm_device`] for the columns of a row-major grid of points whose rows share a scalar:
+/// `out[j] = sum_i scalars[i] * pts[i * cols + j]`. One bucket layout serves every column and
+/// one device launch sums all of their buckets. `None` when no device took the work, or a
+/// point is the identity.
+fn msm_device_columns<P: DeviceMsm>(
+    pts: &[Affine<P>],
+    cols: usize,
+    scalars: &[[u64; 4]],
+    bits: usize,
+) -> Option<Vec<Projective<P>>> {
+    if !MSM_DEVICE
+        || cols == 0
+        || pts.len() != scalars.len() * cols
+        || !(MSM_DEVICE_MIN..=1 << 31).contains(&pts.len())
+        || !P::device_ready()
+        || pts.iter().any(|pt| pt.infinity)
+    {
+        return None;
+    }
+    let plan = DeviceMsmPlan::new(scalars, bits, |_| false)?;
+    let (per_col, segments) = (plan.idx.len(), plan.segments());
+    if per_col * cols > u32::MAX as usize {
+        return None;
+    }
+    let mut idx = Vec::with_capacity(per_col * cols);
+    let mut seg_starts = Vec::with_capacity(segments * cols + 1);
+    for j in 0..cols {
+        let at = (j * per_col) as u32;
+        seg_starts.extend(plan.seg_starts[..segments].iter().map(|s| s + at));
+        idx.extend(
+            plan.idx
+                .iter()
+                .map(|&e| (e & 0x8000_0000) | ((e & 0x7fff_ffff) * cols as u32 + j as u32)),
+        );
+    }
+    seg_starts.push(idx.len() as u32);
+    let segs = P::device_bucket_sums(pts, &idx, &seg_starts)?;
+    if segs.len() + 1 != seg_starts.len() {
+        return None;
+    }
+    Some(
+        (0..cols)
+            .into_par_iter()
+            .map(|j| {
+                plan.combine(|sg| {
+                    let sg = j * segments + sg;
+                    segs[sg].unwrap_or_else(|| {
+                        sum_signed(
+                            pts,
+                            &idx[seg_starts[sg] as usize..seg_starts[sg + 1] as usize],
+                        )
+                    })
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Points per device launch of the per-sector G2 MSMs; 0 without a device.
+fn dec_g2_launch_pts() -> usize {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if crate::gpu::GpuContext::global().is_some() {
+        return DEC_G2_DEVICE_CHUNK_PTS;
+    }
+    0
+}
+
+/// Adds `sum_i weights[i] * pts[i * cols + j]` to `acc[j]` for each of the `cols` columns of
+/// a row-major grid of points.
+fn msm_g2_columns(
+    pts: &[G2Affine],
+    cols: usize,
+    weights: &[Fr],
+    col_pts: &mut Vec<G2Affine>,
+    acc: &mut [G2Projective],
+) {
+    if cols == 1 {
+        acc[0] += msm_g2(pts, weights);
+        return;
+    }
+    if MSM_DEVICE
+        && pts.len() >= MSM_DEVICE_MIN
+        && <ark_bn254::g2::Config as DeviceMsm>::device_ready()
+    {
+        let limbs: Vec<[u64; 4]> = weights.par_iter().map(|w| w.into_bigint().0).collect();
+        if let Some(sums) = msm_device_columns(pts, cols, &limbs, Fr::MODULUS_BIT_SIZE as usize) {
+            for (slot, sum) in acc.iter_mut().zip(sums) {
+                *slot += sum;
+            }
+            return;
+        }
+    }
+    for (j, slot) in acc.iter_mut().enumerate().take(cols) {
+        col_pts.clear();
+        col_pts.extend((0..weights.len()).map(|i| pts[i * cols + j]));
+        *slot += msm_g2(col_pts, weights);
+    }
+}
+
+/// The column MSMs of one block of a G2 sector, over chunks of points the reader has decoded
+/// and checked. The CPU computes each chunk's sums as it arrives. A device is not kept busy
+/// by a chunk that size, so there the chunks gather into launches of [`dec_g2_launch_pts`]
+/// points, while the stream is still read and checked chunk by chunk as on the CPU.
+struct G2ColumnMsm {
+    cols: usize,
+    launch_pts: usize,
+    pts: Vec<G2Affine>,
+    weights: Vec<Fr>,
+    col_pts: Vec<G2Affine>,
+}
+
+impl G2ColumnMsm {
+    fn new(cols: usize) -> Self {
+        Self {
+            cols,
+            launch_pts: dec_g2_launch_pts(),
+            pts: Vec::new(),
+            weights: Vec::new(),
+            col_pts: Vec::new(),
+        }
+    }
+
+    /// Adds `sum_i weights[i] * pts[i * cols + j]` to `acc[j]`, now or by [`Self::finish`].
+    fn add(&mut self, pts: &[G2Affine], weights: &[Fr], acc: &mut [G2Projective]) {
+        if self.launch_pts == 0 {
+            msm_g2_columns(pts, self.cols, weights, &mut self.col_pts, acc);
+            return;
+        }
+        self.pts.extend_from_slice(pts);
+        self.weights.extend_from_slice(weights);
+        if self.pts.len() >= self.launch_pts {
+            self.finish(acc);
+        }
+    }
+
+    /// Adds the sums of the chunks still gathered to `acc`.
+    fn finish(&mut self, acc: &mut [G2Projective]) {
+        if !self.weights.is_empty() {
+            msm_g2_columns(&self.pts, self.cols, &self.weights, &mut self.col_pts, acc);
+            self.pts.clear();
+            self.weights.clear();
+        }
+    }
+}
+
+/// Scalar vectors per device launch in [`msm_g1_accumulate`]: with the index lists of a
+/// 2^16-point chunk about 60 MiB. These launches queue behind the row folds' long ones, so
+/// a few large ones wait less than many small ones.
+const DEC_G1_MSM_SETS: usize = 8;
+
+/// Adds `sum_i coeff(k, i) * pts[i]` to `acc[k]` for every `k`. A device takes several of
+/// these sums per launch; the CPU computes them one at a time, in the scratch vector `set`.
+fn msm_g1_accumulate(
+    pts: &[G1Affine],
+    acc: &mut [G1Projective],
+    set: &mut Vec<Fr>,
+    coeff: impl Fn(usize, usize) -> Fr + Sync,
+) {
+    if !(MSM_DEVICE
+        && pts.len() >= MSM_DEVICE_MIN
+        && <ark_bn254::g1::Config as DeviceMsm>::device_ready())
+    {
+        for (k, acc) in acc.iter_mut().enumerate() {
+            set.clear();
+            set.extend((0..pts.len()).map(|i| coeff(k, i)));
+            // A vector of zeros adds nothing.
+            if set.iter().any(|c| !c.is_zero()) {
+                *acc += msm_g1(pts, set);
+            }
+        }
+        return;
+    }
+    for (group, accs) in acc.chunks_mut(DEC_G1_MSM_SETS).enumerate() {
+        let sets: Vec<Vec<Fr>> = (0..accs.len())
+            .into_par_iter()
+            .map(|k| {
+                let k = group * DEC_G1_MSM_SETS + k;
+                (0..pts.len()).map(|i| coeff(k, i)).collect()
+            })
+            .collect();
+        // A vector of zeros adds nothing.
+        let live: Vec<usize> = (0..sets.len())
+            .filter(|&k| sets[k].iter().any(|c| !c.is_zero()))
+            .collect();
+        let limbs: Vec<Vec<[u64; 4]>> = live
+            .par_iter()
+            .map(|&k| sets[k].iter().map(|c| c.into_bigint().0).collect())
+            .collect();
+        match msm_device_sets(pts, &limbs, Fr::MODULUS_BIT_SIZE as usize) {
+            Some(sums) => {
+                for (&k, sum) in live.iter().zip(sums) {
+                    accs[k] += sum;
+                }
+            }
+            None => {
+                for &k in &live {
+                    accs[k] += msm_g1(pts, &sets[k]);
+                }
+            }
+        }
+    }
+}
+
+/// `n` non-zero 128-bit coefficients for a random linear combination.
+fn random_coefficients(n: usize) -> impl Iterator<Item = u128> {
+    let mut rng = rand::thread_rng();
+    (0..n).map(move |_| {
+        loop {
+            let v = rng.r#gen::<u128>();
+            if v != 0 {
+                break v;
+            }
+        }
+    })
+}
+
+struct SubgroupChecker<P: DeviceMsm> {
     acc: Projective<P>,
     pts_buf: Vec<Affine<P>>,
-    bigints_buf: Vec<<P::ScalarField as PrimeField>::BigInt>,
+    bigints_buf: Vec<u128>,
     chunk_pts: usize,
     label: &'static str,
 }
 
-impl<P: SWCurveConfig> SubgroupChecker<P> {
+impl<P: DeviceMsm> SubgroupChecker<P> {
     fn with_chunk_and_label(chunk_pts: usize, label: &'static str) -> Self {
         Self {
             acc: Projective::<P>::zero(),
@@ -1168,30 +2150,18 @@ impl<P: SWCurveConfig> SubgroupChecker<P> {
         if self.pts_buf.is_empty() {
             return;
         }
-        let mut rng = rand::thread_rng();
         self.bigints_buf.clear();
-        self.bigints_buf.reserve(self.pts_buf.len());
-        for _ in 0..self.pts_buf.len() {
-            let r = loop {
-                let v = rng.r#gen::<u128>();
-                if v != 0 {
-                    break v;
-                }
-            };
-            let mut bi = <P::ScalarField as PrimeField>::BigInt::default();
-            let limbs = bi.as_mut();
-            limbs[0] = r as u64;
-            limbs[1] = (r >> 64) as u64;
-            self.bigints_buf.push(bi);
-        }
-        if self.pts_buf.len() <= 4 {
-            for (pt, bi) in self.pts_buf.iter().zip(self.bigints_buf.iter()) {
-                self.acc += pt.mul_bigint(*bi);
-            }
-        } else {
-            self.acc += Projective::<P>::msm_bigint(&self.pts_buf, &self.bigints_buf);
-        }
+        self.bigints_buf
+            .extend(random_coefficients(self.pts_buf.len()));
+        self.acc += msm_u128(&self.pts_buf, &self.bigints_buf);
         self.pts_buf.clear();
+    }
+
+    /// Counts points whose random linear combination, with coefficients drawn by
+    /// [`random_coefficients`], was computed elsewhere.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn add_combination(&mut self, sum: Projective<P>) {
+        self.acc += sum;
     }
 
     fn record_slice(&mut self, pts: &[Affine<P>]) {
@@ -1225,7 +2195,7 @@ type G2SubgroupChecker = SubgroupChecker<ark_bn254::g2::Config>;
 
 impl G2SubgroupChecker {
     fn new() -> Self {
-        Self::with_chunk_and_label(DEC_G2_CHUNK_PTS, "G2")
+        Self::with_chunk_and_label(bn254_g2_subgroup_chunk_pts(), "G2")
     }
 }
 
@@ -1412,65 +2382,26 @@ fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1P
         let raw = &mut chunk_buf[..bits.len() * BN254_G1_COMPRESSED_BYTES];
         r.read_exact(raw)
             .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
-        let (slots, _) = raw.as_chunks::<BN254_G1_COMPRESSED_BYTES>();
-        if bits.len() < PAR_FOLD_THRESHOLD {
-            for (slot, bit) in slots.iter().zip(bits) {
-                if !bit.is_zero() {
-                    acc += decode_g1(slot)?;
-                }
-            }
-        } else {
-            #[cfg(feature = "gpu")]
-            if let Some(ctx) = crate::gpu::GpuContext::global() {
-                let mut selected = Vec::with_capacity(bits.len() * BN254_G1_COMPRESSED_BYTES);
-                for (slot, bit) in slots.iter().zip(bits) {
-                    if !bit.is_zero() {
-                        selected.extend_from_slice(slot);
-                    }
-                }
-                if selected.len() >= 512 * BN254_G1_COMPRESSED_BYTES {
-                    let backend = crate::gpu::GpuBackend::Device(ctx.clone());
-                    let pts =
-                        crate::gpu::batch_decompress_g1(&backend, &selected).map_err(|e| {
-                            PraxisError::DecryptionError(format!("invalid G1 point: {e}"))
-                        })?;
-                    acc += pts
-                        .par_iter()
-                        .fold(G1Projective::zero, |mut sum, pt| {
-                            sum += pt;
-                            sum
-                        })
-                        .reduce(G1Projective::zero, |a, b| a + b);
-                    continue;
-                }
-            }
-            acc += slots
-                .par_iter()
-                .zip(bits)
-                .try_fold(G1Projective::zero, |mut sum, (slot, bit)| {
-                    if !bit.is_zero() {
-                        sum += decode_g1(slot)?;
-                    }
-                    Ok(sum)
-                })
-                .try_reduce(G1Projective::zero, |a, b| Ok(a + b))?;
-        }
+        acc += fold_g1_slots(raw, bits)?;
     }
     Ok(acc)
 }
 
-/// Fold a `G1` row in the layout's point encoding: Koshelev triples for ZCPX v5.
-fn fold_g1_row_as<R: Read>(
+/// Folds `rows` consecutive `G1` rows in the layout's point encoding. ZCPX v5 rows are
+/// Koshelev triples, which are decoded on the host.
+fn fold_g1_rows_as<R: Read>(
     r: &mut R,
     x: &[Fr],
+    rows: usize,
     chunk_buf: &mut [u8],
     koshelev: bool,
-) -> Result<G1Projective> {
+) -> Result<Vec<G1Projective>> {
     if koshelev {
-        fold_g1_row_koshelev(r, x, chunk_buf)
-    } else {
-        fold_g1_row(r, x, chunk_buf)
+        return (0..rows)
+            .map(|_| fold_g1_row_koshelev(r, x, chunk_buf))
+            .collect();
     }
+    fold_g1_rows(r, x, rows, chunk_buf)
 }
 
 /// Fold a `G1` row encoded as ZCPX v5 Koshelev 96-byte triples + 0..2 standard tail points.
@@ -1572,6 +2503,484 @@ fn deser_g1_koshelev_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
     Ok(pts)
 }
 
+/// Sum of the compressed G1 slots of `raw` that `bits` selects, decoded on the CPU.
+fn fold_g1_slots(raw: &[u8], bits: &[Fr]) -> Result<G1Projective> {
+    let (slots, _) = raw.as_chunks::<BN254_G1_COMPRESSED_BYTES>();
+    if bits.len() < PAR_FOLD_THRESHOLD {
+        let mut acc = G1Projective::zero();
+        for (slot, bit) in slots.iter().zip(bits) {
+            if !bit.is_zero() {
+                acc += decode_g1(slot)?;
+            }
+        }
+        return Ok(acc);
+    }
+    #[cfg(feature = "gpu")]
+    if let Some(ctx) = crate::gpu::GpuContext::global() {
+        let mut selected = Vec::with_capacity(bits.len() * BN254_G1_COMPRESSED_BYTES);
+        for (slot, bit) in slots.iter().zip(bits) {
+            if !bit.is_zero() {
+                selected.extend_from_slice(slot);
+            }
+        }
+        if selected.len() >= 512 * BN254_G1_COMPRESSED_BYTES {
+            let backend = crate::gpu::GpuBackend::Device(ctx.clone());
+            let pts = crate::gpu::batch_decompress_g1(&backend, &selected)
+                .map_err(|e| PraxisError::DecryptionError(format!("invalid G1 point: {e}")))?;
+            return Ok(pts
+                .par_iter()
+                .fold(G1Projective::zero, |mut sum, pt| {
+                    sum += pt;
+                    sum
+                })
+                .reduce(G1Projective::zero, |a, b| a + b));
+        }
+    }
+    slots
+        .par_iter()
+        .zip(bits)
+        .try_fold(G1Projective::zero, |mut sum, (slot, bit)| {
+            if !bit.is_zero() {
+                sum += decode_g1(slot)?;
+            }
+            Ok(sum)
+        })
+        .try_reduce(G1Projective::zero, |a, b| Ok(a + b))
+}
+
+/// Folds `rows` consecutive G1 rows of `x.len()` columns each; `x` must be Boolean.
+fn fold_g1_rows<R: Read>(
+    r: &mut R,
+    x: &[Fr],
+    rows: usize,
+    chunk_buf: &mut [u8],
+) -> Result<Vec<G1Projective>> {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if let Some(ctx) = crate::gpu::GpuContext::global() {
+        return fold_rows_device(
+            r,
+            x,
+            rows,
+            BN254_G1_COMPRESSED_BYTES,
+            |raw, bits, groups| gather_slots(raw, bits, groups, BN254_G1_COMPRESSED_BYTES),
+            |slots, groups| fold_g1_groups_device(ctx, slots, groups),
+            finish_g1_fold,
+            |raw, bits| fold_g1_slots(raw, bits).map(drop),
+        );
+    }
+    (0..rows).map(|_| fold_g1_row(r, x, chunk_buf)).collect()
+}
+
+/// Folds `rows` consecutive G2 rows of `x.len()` columns each, recording every selected
+/// point with `checker` unless `skip_subgroup_check` is set; `x` must be Boolean.
+fn fold_g2_rows<R: Read>(
+    r: &mut R,
+    x: &[Fr],
+    rows: usize,
+    chunk_buf: &mut [u8],
+    checker: &mut G2SubgroupChecker,
+    skip_subgroup_check: bool,
+    koshelev: bool,
+) -> Result<Vec<G2Projective>> {
+    // A device folds plain compressed rows; Koshelev rows are decompressed on the host.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if !koshelev && let Some(ctx) = crate::gpu::GpuContext::global() {
+        return fold_rows_device(
+            r,
+            x,
+            rows,
+            BN254_G2_COMPRESSED_BYTES,
+            |raw, bits, groups| plan_g2_fold(raw, bits, groups, !skip_subgroup_check),
+            |planned, groups| fold_g2_groups_device(ctx, planned, groups),
+            |folded, raw, bits, groups| {
+                finish_g2_fold(folded, raw, bits, groups, checker, skip_subgroup_check)
+            },
+            |raw, bits| {
+                fold_checked_slots(raw, bits, BN254_G2_COMPRESSED_BYTES, decode_g2, |_| {})
+                    .map(drop)
+            },
+        );
+    }
+    (0..rows)
+        .map(|_| fold_g2_row(r, x, chunk_buf, checker, skip_subgroup_check, koshelev))
+        .collect()
+}
+
+/// Selected points per device launch of a row fold: enough threads to keep a device busy.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEVICE_FOLD_PTS: usize = 1 << 18;
+/// Below this many selected points a device round-trip does not pay off.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEVICE_FOLD_MIN_PTS: usize = 2048;
+/// Columns per row-fold chunk on a CUDA device, for rows too long to fold whole.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEVICE_FOLD_CHUNK_COLS: usize = if cfg!(test) { 1 << 12 } else { 1 << 19 };
+// A device chunk of a long row covers whole CPU chunks, so both paths check the same slots
+// before they read on.
+#[cfg(all(feature = "cuda", not(target_os = "macos"), not(test)))]
+const _: () = assert!(DEVICE_FOLD_CHUNK_COLS.is_multiple_of(DEC_ROW_FOLD_CHUNK_PTS));
+/// Most bytes of whole rows read for one device launch of a row fold.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEVICE_FOLD_BYTES: usize = 64 << 20;
+
+/// Row folds on a CUDA device. Rows that fit a chunk go several at a time, so that a launch
+/// has about [`DEVICE_FOLD_PTS`] points; longer rows are folded chunk by chunk.
+///
+/// This thread reads the rows of a launch and has `prepare(raw, bits, groups)` lay them out
+/// for the device. A second thread hands each launch to the device with `device(prepared,
+/// groups)`, and a third has `finish(folded, raw, bits, groups)` return the sum of each of
+/// the `groups` rows (or row chunks) in `raw` under the selection `bits`. So the device folds
+/// one launch while the next is read and the host finishes the one before.
+///
+/// The reads run ahead of the checks by up to three launches, where the CPU folds check a row
+/// in chunks of [`DEC_ROW_FOLD_CHUNK_PTS`] slots as they read it. Errors still come in
+/// stream order: one from an earlier launch goes before a failed read, and when the stream
+/// ends inside a launch, `check_cpu(raw, bits)`, the CPU check for one such chunk, runs
+/// over the chunks that did arrive, so that the error is the one the CPU folds report.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
+fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
+    r: &mut R,
+    x: &[P::ScalarField],
+    rows: usize,
+    point_bytes: usize,
+    prepare: impl Fn(&[u8], &[P::ScalarField], usize) -> T,
+    mut device: impl FnMut(T, usize) -> D + Send,
+    mut finish: impl FnMut(D, &[u8], &[P::ScalarField], usize) -> Result<Vec<Projective<P>>> + Send,
+    check_cpu: impl Fn(&[u8], &[P::ScalarField]) -> Result<()>,
+) -> Result<Vec<Projective<P>>> {
+    debug_assert!(x.iter().all(|bit| bit.is_zero() || bit.is_one()));
+    let read = |r: &mut R, raw: &mut [u8], bits: &[P::ScalarField]| -> Result<()> {
+        let _s = prof::span("dec.fold.read");
+        let (filled, err) = read_full(r, raw);
+        let Some(err) = err else {
+            return Ok(());
+        };
+        // `raw` holds rows of `bits`, and `bits` starts on a CPU chunk boundary of its row.
+        let row_bytes = bits.len() * point_bytes;
+        'rows: for (g, row) in raw.chunks(row_bytes).enumerate() {
+            let mut at = 0;
+            for chunk in bits.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
+                let end = at + chunk.len() * point_bytes;
+                if g * row_bytes + end > filled {
+                    break 'rows;
+                }
+                check_cpu(&row[at..end], chunk)?;
+                at = end;
+            }
+        }
+        Err(PraxisError::DecryptionError(format!("read failed: {err}")))
+    };
+    /// One launch: `groups` rows of `bits`, or one chunk of a long row. Its sums are added
+    /// to the rows from `row` on. `work` is what the launch is at: prepared, then folded.
+    struct Launch<'x, F, T> {
+        raw: Vec<u8>,
+        bits: &'x [F],
+        groups: usize,
+        row: usize,
+        work: T,
+    }
+    // (first row, rows, columns) of every launch, in stream order.
+    let launches: Vec<(usize, usize, &[P::ScalarField])> = if x.len() > DEVICE_FOLD_CHUNK_COLS {
+        (0..rows)
+            .flat_map(|row| {
+                x.chunks(DEVICE_FOLD_CHUNK_COLS)
+                    .map(move |bits| (row, 1, bits))
+            })
+            .collect()
+    } else {
+        let selected = x.iter().filter(|bit| !bit.is_zero()).count();
+        let row_bytes = x.len() * point_bytes;
+        // Whole rows are read, selected or not: a sparse selection must not buy a huge
+        // buffer.
+        let per_launch = (DEVICE_FOLD_PTS / selected.max(1))
+            .min(DEVICE_FOLD_BYTES / row_bytes.max(1))
+            .clamp(1, rows.max(1));
+        (0..rows)
+            .step_by(per_launch)
+            .map(|row| (row, per_launch.min(rows - row), x))
+            .collect()
+    };
+    std::thread::scope(|sc| {
+        // A launch waits here, read and prepared, until the device is done with the one
+        // before, and then, folded, until the host has finished that one; its buffer comes
+        // back for the launch after.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Launch<P::ScalarField, T>>(0);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Launch<P::ScalarField, D>>(0);
+        let (spare_tx, spare_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let folder = sc.spawn(move || {
+            for launch in rx {
+                let Launch {
+                    raw,
+                    bits,
+                    groups,
+                    row,
+                    work,
+                } = launch;
+                let work = device(work, groups);
+                let launch = Launch {
+                    raw,
+                    bits,
+                    groups,
+                    row,
+                    work,
+                };
+                // The finisher stopped on an error.
+                if done_tx.send(launch).is_err() {
+                    return;
+                }
+            }
+        });
+        let finisher = sc.spawn(move || -> Result<Vec<Projective<P>>> {
+            let mut sums = vec![Projective::<P>::zero(); rows];
+            for launch in done_rx {
+                let folded = finish(launch.work, &launch.raw, launch.bits, launch.groups)?;
+                for (sum, part) in sums[launch.row..].iter_mut().zip(folded) {
+                    *sum += part;
+                }
+                let _ = spare_tx.send(launch.raw);
+            }
+            Ok(sums)
+        });
+        let read_all = (|| -> Result<()> {
+            let mut fresh = 3;
+            for (row, groups, bits) in launches {
+                let mut raw = if fresh > 0 {
+                    fresh -= 1;
+                    Vec::new()
+                } else {
+                    match spare_rx.recv() {
+                        Ok(raw) => raw,
+                        // The folds stopped on an error, reported below.
+                        Err(_) => return Ok(()),
+                    }
+                };
+                raw.resize(groups * bits.len() * point_bytes, 0);
+                read(r, &mut raw, bits)?;
+                let prepared = prepare(&raw, bits, groups);
+                let launch = Launch {
+                    raw,
+                    bits,
+                    groups,
+                    row,
+                    work: prepared,
+                };
+                if tx.send(launch).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })();
+        drop(tx);
+        folder
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let sums = finisher
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        read_all?;
+        Ok(sums)
+    })
+}
+
+/// Fills `buf` as `read_exact` does, but says how far it got when the stream fails or ends
+/// first: the bytes read, and the error `read_exact` would return.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> (usize, Option<std::io::Error>) {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                let eof = std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                );
+                return (filled, Some(eof));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return (filled, Some(e)),
+        }
+    }
+    (filled, None)
+}
+
+/// The slots of `raw` (`groups` rows of `bits.len()` slots) that `bits` selects, as the
+/// little-endian words a device takes, and the number selected per row. `None` when there
+/// are too few for a device round-trip to pay off.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn gather_slots<F: Field>(
+    raw: &[u8],
+    bits: &[F],
+    groups: usize,
+    point_bytes: usize,
+) -> Option<(Vec<u64>, usize)> {
+    let cols: Vec<usize> = (0..bits.len()).filter(|&i| !bits[i].is_zero()).collect();
+    if cols.is_empty() || groups * cols.len() < DEVICE_FOLD_MIN_PTS {
+        return None;
+    }
+    let _s = prof::span("dec.fold.gather");
+    let words = point_bytes / 8;
+    let mut slots = vec![0u64; groups * cols.len() * words];
+    slots
+        .par_chunks_mut(cols.len() * words)
+        .zip(raw.par_chunks(bits.len() * point_bytes))
+        .for_each(|(dst, row)| {
+            for (dst, &col) in dst.chunks_exact_mut(words).zip(&cols) {
+                let slot = &row[col * point_bytes..(col + 1) * point_bytes];
+                for (word, bytes) in dst.iter_mut().zip(slot.as_chunks::<8>().0) {
+                    *word = u64::from_le_bytes(*bytes);
+                }
+            }
+        });
+    Some((slots, cols.len()))
+}
+
+/// Folds `groups` G1 rows: their selected slots (`slots`, from [`gather_slots`]) go to the
+/// device as one batch, which decompresses, checks and sums them. `None` (or `None` for a
+/// row) where the device does not vouch for the sums.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn fold_g1_groups_device(
+    ctx: &crate::gpu::GpuContext,
+    slots: Option<(Vec<u64>, usize)>,
+    groups: usize,
+) -> Option<Vec<Option<G1Projective>>> {
+    slots.and_then(|(slots, selected)| {
+        let _s = prof::span("dec.fold.device");
+        crate::gpu::cuda_fold_g1(ctx, &slots, groups, selected)
+    })
+}
+
+/// The sums of `groups` G1 rows held in `raw` from what [`fold_g1_groups_device`] returned
+/// for them. A row the device does not vouch for is folded on the CPU, so results and
+/// errors are those of the CPU path.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn finish_g1_fold(
+    device: Option<Vec<Option<G1Projective>>>,
+    raw: &[u8],
+    bits: &[Fr],
+    groups: usize,
+) -> Result<Vec<G1Projective>> {
+    let row_bytes = bits.len() * BN254_G1_COMPRESSED_BYTES;
+    debug_assert_eq!(raw.len(), groups * row_bytes);
+    (0..groups)
+        .map(|g| match device.as_ref().and_then(|sums| sums[g]) {
+            Some(sum) => Ok(sum),
+            None => fold_g1_slots(&raw[g * row_bytes..(g + 1) * row_bytes], bits),
+        })
+        .collect()
+}
+
+/// A G2 launch as the device takes it: the selected slots of its rows, their number per
+/// row, and, when the subgroup is checked, the coefficients of the check's random linear
+/// combination over them, a fresh 128-bit one for every point.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+type G2FoldPlan = (Vec<u64>, usize, Option<Vec<[u64; 4]>>);
+
+/// Lays out `groups` G2 rows held in `raw` for [`fold_g2_groups_device`], with the subgroup
+/// check's coefficients if `check` is set. `None` when the CPU is to fold them.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn plan_g2_fold(raw: &[u8], bits: &[Fr], groups: usize, check: bool) -> Option<G2FoldPlan> {
+    let (slots, selected) = gather_slots(raw, bits, groups, BN254_G2_COMPRESSED_BYTES)?;
+    if !check {
+        return Some((slots, selected, None));
+    }
+    let _s = prof::span("dec.fold.plan");
+    let coeffs: Vec<[u64; 4]> = random_coefficients(groups * selected)
+        .map(|r| [r as u64, (r >> 64) as u64, 0, 0])
+        .collect();
+    Some((slots, selected, Some(coeffs)))
+}
+
+/// What the device returned for a G2 launch: the row sums and the subgroup check's random
+/// linear combination (see [`crate::gpu::cuda_fold_g2`]), and the check's bucket layout.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+type G2Folded = (Option<G2DeviceSums>, Option<DeviceMsmPlan>);
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+type G2DeviceSums = (
+    Vec<Option<G2Projective>>,
+    Option<PlannedMsm<ark_bn254::g2::Config>>,
+);
+
+/// Folds `groups` G2 rows on the device as [`fold_g1_groups_device`] does. With a subgroup
+/// check planned, the device also runs its random linear combination over the points while
+/// it holds them.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn fold_g2_groups_device(
+    ctx: &crate::gpu::GpuContext,
+    planned: Option<G2FoldPlan>,
+    groups: usize,
+) -> Option<G2Folded> {
+    let (slots, selected, coeffs) = planned?;
+    let _s = prof::span("dec.fold.device");
+    let mut plan = None;
+    let msm = coeffs.as_ref().map(|coeffs| {
+        let (c, n_win) = DeviceMsmPlan::window(coeffs.len(), 128);
+        let plan = &mut plan;
+        let layout: crate::gpu::MsmLayout<'_> = Box::new(move |counts: &[u32]| {
+            let p = DeviceMsmPlan::from_counts(c, n_win, counts)?;
+            let out = (p.seg_starts.clone(), p.bucket_segs.clone());
+            *plan = Some(p);
+            Some(out)
+        });
+        (&coeffs[..], (1, c as u32, n_win as u32), layout)
+    });
+    let folded = crate::gpu::cuda_fold_g2(ctx, &slots, groups, selected, msm)
+        .map(|(sums, msm)| (sums, msm.map(PlannedMsm::from)));
+    Some((folded, plan))
+}
+
+/// The sums of `groups` G2 rows held in `raw` from what [`fold_g2_groups_device`] returned
+/// for them, with the device's bucket sums added to `checker`. Unless the device vouches for
+/// the whole batch, the CPU folds it, and records it for the check unless
+/// `skip_subgroup_check` is set.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn finish_g2_fold(
+    folded: Option<G2Folded>,
+    raw: &[u8],
+    bits: &[Fr],
+    groups: usize,
+    checker: &mut G2SubgroupChecker,
+    skip_subgroup_check: bool,
+) -> Result<Vec<G2Projective>> {
+    let row_bytes = bits.len() * BN254_G2_COMPRESSED_BYTES;
+    debug_assert_eq!(raw.len(), groups * row_bytes);
+    if let Some((Some((sums, msm)), plan)) = folded
+        && let Some(sums) = sums.into_iter().collect::<Option<Vec<_>>>()
+    {
+        match (plan, msm) {
+            (None, _) => return Ok(sums),
+            (Some(plan), Some(PlannedMsm::Windows(w))) if w.len() == plan.n_win => {
+                checker.add_combination(horner_windows(plan.c, &w));
+                return Ok(sums);
+            }
+            (Some(plan), Some(PlannedMsm::Segments(segs, _))) if segs.len() == plan.segments() => {
+                if let Some(segs) = segs.into_iter().collect::<Option<Vec<_>>>() {
+                    let _s = prof::span("dec.fold.combine");
+                    checker.add_combination(plan.combine(|sg| segs[sg]));
+                    return Ok(sums);
+                }
+            }
+            _ => {}
+        }
+    }
+    (0..groups)
+        .map(|g| {
+            fold_checked_slots(
+                &raw[g * row_bytes..(g + 1) * row_bytes],
+                bits,
+                BN254_G2_COMPRESSED_BYTES,
+                decode_g2,
+                |points| {
+                    if !skip_subgroup_check {
+                        checker.record_slice(points);
+                    }
+                },
+            )
+        })
+        .collect()
+}
+
 // `x` must be Boolean, as for `fold_g1_row`. Record and sum each selected point in wire order.
 fn fold_checked_row<P: SWCurveConfig>(
     r: &mut impl Read,
@@ -1587,23 +2996,7 @@ fn fold_checked_row<P: SWCurveConfig>(
         let raw = &mut chunk_buf[..bits.len() * point_bytes];
         r.read_exact(raw)
             .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
-        if bits.len() < PAR_FOLD_THRESHOLD {
-            for (slot, bit) in raw.chunks_exact(point_bytes).zip(bits) {
-                if !bit.is_zero() {
-                    let point = decode(slot)?;
-                    record(std::slice::from_ref(&point));
-                    acc += point;
-                }
-            }
-        } else {
-            let points: Vec<_> = raw
-                .par_chunks_exact(point_bytes)
-                .zip(bits)
-                .filter_map(|(slot, bit)| (!bit.is_zero()).then(|| decode(slot)))
-                .collect::<Result<_>>()?;
-            record(&points);
-            acc += points.par_iter().sum::<Projective<P>>();
-        }
+        acc += fold_checked_slots(raw, bits, point_bytes, &decode, &mut record)?;
     }
     Ok(acc)
 }
@@ -1615,6 +3008,34 @@ fn deser_g2_chunk_mode(raw: &[u8], koshelev: bool) -> Result<Vec<G2Affine>> {
     } else {
         deser_g2_chunk_unchecked(raw)
     }
+}
+
+/// Sum of the slots of `raw` that `bits` selects, each decoded and recorded in wire order.
+fn fold_checked_slots<P: SWCurveConfig>(
+    raw: &[u8],
+    bits: &[P::ScalarField],
+    point_bytes: usize,
+    decode: impl Fn(&[u8]) -> Result<Affine<P>> + Sync,
+    mut record: impl FnMut(&[Affine<P>]),
+) -> Result<Projective<P>> {
+    if bits.len() < PAR_FOLD_THRESHOLD {
+        let mut acc = Projective::<P>::zero();
+        for (slot, bit) in raw.chunks_exact(point_bytes).zip(bits) {
+            if !bit.is_zero() {
+                let point = decode(slot)?;
+                record(std::slice::from_ref(&point));
+                acc += point;
+            }
+        }
+        return Ok(acc);
+    }
+    let points: Vec<_> = raw
+        .par_chunks_exact(point_bytes)
+        .zip(bits)
+        .filter_map(|(slot, bit)| (!bit.is_zero()).then(|| decode(slot)))
+        .collect::<Result<_>>()?;
+    record(&points);
+    Ok(points.par_iter().sum())
 }
 
 fn fold_g2_row<R: Read>(
@@ -1651,7 +3072,8 @@ fn fold_g2_row<R: Read>(
         return Ok(acc);
     }
 
-    #[cfg(feature = "gpu")]
+    // Metal decompresses a row's points; a CUDA device folds whole rows in `fold_g2_rows`.
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     if x.len() >= PAR_FOLD_THRESHOLD
         && let Some(ctx) = crate::gpu::GpuContext::global()
     {
@@ -1718,26 +3140,31 @@ fn l2_row_base<F: PrimeField>(
     }
 }
 
-fn prepare_g2_row_bases<F: PrimeField, H: FormOracle<F>>(
-    pp: &SparsePublicParams<F>,
-    qap: &mut QapTauEval<F>,
+/// The three form evaluations the G2 row bases are built from. They depend on the seed and
+/// on the coins `beta` and `u` only.
+fn eval_g2_masks<F: PrimeField, H: FormOracle<F> + ?Sized>(
+    p: &Params,
     form_oracle: &H,
     seed: &Seed,
+    beta: F,
+    u: F,
+) -> Result<[Vec<F>; 3]> {
+    let _s = prof::span("enc.g2_prep.eval_lam_batch");
+    form_oracle
+        .eval_lam_batch(p, seed, &[-u, -beta * u, beta.pow([(p.m - 1) as u64]) * u])
+        .try_into()
+        .map_err(|_| PraxisError::EncryptionError("expected three form evaluations".into()))
+}
+
+fn prepare_g2_row_bases<F: PrimeField>(
+    pp: &SparsePublicParams<F>,
+    qap: &mut QapTauEval<F>,
+    mut masks: [Vec<F>; 3],
     coins: &Coins<F>,
     columns: usize,
 ) -> Result<[RowBase<F>; 5]> {
     let p = &pp.params;
     let s = &coins.s;
-    let s_prep = prof::span("enc.g2_prep.eval_lam_batch");
-    let mut masks: [Vec<F>; 3] = form_oracle
-        .eval_lam_batch(
-            p,
-            seed,
-            &[-s.u, -pp.beta * s.u, pp.beta.pow([(p.m - 1) as u64]) * s.u],
-        )
-        .try_into()
-        .map_err(|_| PraxisError::EncryptionError("expected three form evaluations".into()))?;
-    drop(s_prep);
     let _s_prep = prof::span("enc.g2_prep.masks");
     for mask in &mut masks {
         if mask.len() < coins.y.len() {
@@ -1872,7 +3299,6 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let p = &pp.params;
     p.validate_bounds()?;
     coins.check_valid_sparse(pp)?;
-    let n_cols = p.n_vars + 1;
     let wire_cols = rows.columns(p);
 
     // 1. Sparse QAP evaluation at tau in O(D + nnz(S))
@@ -1898,80 +3324,35 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     rows.write_header(w, p, &header)?;
     drop(s_hdr);
 
-    // 3. Stream G1 in exact `g1Order`: L1, L2, totL1, totL2, QP, RP, GY
-    let s_g1 = prof::span("enc.g1");
-    let s_ph = prof::span("enc.g1.L1");
+    // 3. Stream G1. The form evaluations for G2 depend only on the seed and the coins; while
+    // a device encodes G1 the host has cores to spare, so an oracle that threads can share
+    // evaluates them meanwhile. It does so on a pool of its own: on the stream's pool, the
+    // stream's short jobs would queue behind the evaluation.
     let koshelev = rows.is_koshelev();
-    let mut g1_writer = G1BatchWriter::new(w, memory).with_koshelev(koshelev);
-    let y_slice = &coins.y[..n_cols];
-    let sum_y: Fr = y_slice.iter().copied().sum();
-    let mut tot_l1_exps = Vec::with_capacity(p.k1);
-    for k1 in 0..p.k1 {
-        let pk1 = pi_at_raw(pp.beta, coins, k1);
-        tot_l1_exps.push(pk1 * sum_y);
-        g1_writer.push_scaled(pk1, &y_slice[..wire_cols])?;
-        if koshelev {
-            g1_writer.flush_section()?;
-        }
-    }
-    drop(s_ph);
-
-    let s_ph = prof::span("enc.g1.L2");
-    let l2_base = l2_row_base(coins, &qap_ev.a_tau, wire_cols, sum_y);
-    let mut tot_l2_exps = Vec::with_capacity(p.k1);
-    for k1 in 0..p.k1 {
-        let pk1 = pi_at_raw(pp.beta, coins, k1);
-        tot_l2_exps.push(pk1 * l2_base.total);
-        g1_writer.push_scaled(pk1, &l2_base.values)?;
-        if koshelev {
-            g1_writer.flush_section()?;
-        }
-    }
-    drop(l2_base);
-
-    g1_writer.extend_from_slice(&tot_l1_exps)?;
-    g1_writer.extend_from_slice(&tot_l2_exps)?;
-    if koshelev {
-        g1_writer.flush_section()?;
-    }
-    drop(s_ph);
-
-    let s_ph = prof::span("enc.g1.QP");
-    let mut tau_pow = Fr::one();
-    for _ in 0..p.e1 {
-        g1_writer.push(coins.s.zeta * tau_pow)?;
-        tau_pow *= coins.s.tau;
-    }
-    if koshelev {
-        g1_writer.flush_section()?;
-    }
-    drop(s_ph);
-
-    let s_ph = prof::span("enc.g1.RP");
-    tau_pow = Fr::one();
-    for s in 0..(p.u * p.e1p) {
-        if s % p.u != 0 {
-            g1_writer.push(coins.s.zeta_p * tau_pow)?;
-        }
-        tau_pow *= coins.s.tau;
-    }
-    if koshelev {
-        g1_writer.flush_section()?;
-    }
-    drop(s_ph);
-
-    let s_ph = prof::span("enc.g1.GY");
-    g1_writer.push_scaled(coins.s.zeta4, &y_slice[..wire_cols])?;
-    g1_writer.flush_section()?;
-    drop(g1_writer);
-    drop(s_ph);
-    drop(s_g1);
+    let (g1_done, early_masks) = std::thread::scope(|sc| {
+        // Koshelev triples are encoded on the host, which then has no cores to spare.
+        let early = (!koshelev && device_encodes())
+            .then(|| form_oracle.as_sync())
+            .flatten()
+            .map(|oracle| {
+                let (beta, u) = (pp.beta, coins.s.u);
+                sc.spawn(move || on_side_pool(|| eval_g2_masks(p, oracle, &seed, beta, u)))
+            });
+        let g1_done = stream_bn254_g1(w, pp, coins, &qap_ev.a_tau, wire_cols, memory, koshelev);
+        let early = early.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        (g1_done, early)
+    });
+    g1_done?;
 
     // 4. Precompute shared G2 scalar ingredients and stream Plain then Alpha sector
     let u = coins.s.u;
     let b_prime = -pp.beta;
+    let masks = match early_masks {
+        Some(masks) => masks?,
+        None => eval_g2_masks(p, form_oracle, &seed, pp.beta, u)?,
+    };
     let [r_plus_a, b_minus_y, mask_v, mask_eo1, mask_eo2] =
-        prepare_g2_row_bases(pp, &mut qap_ev, form_oracle, &seed, coins, wire_cols)?;
+        prepare_g2_row_bases(pp, &mut qap_ev, masks, coins, wire_cols)?;
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
 
     let legs = leg_list(p);
@@ -2108,6 +3489,117 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
         .map_err(|e| PraxisError::EncryptionError(format!("GT serialize failed: {e}")))?;
 
     Ok(header)
+}
+
+/// True if a device encodes the fixed-base streams, leaving host cores idle meanwhile.
+fn device_encodes() -> bool {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if crate::gpu::GpuContext::global().is_some() {
+        return true;
+    }
+    false
+}
+
+/// Threads for work that runs beside a device-encoded stream: a quarter of the stream's, which
+/// leaves the stream the cores it needs to keep the device fed, but no fewer than four, so
+/// that on a host with few cores the side work is not what the stream ends up waiting for.
+fn side_pool_threads() -> usize {
+    let threads = rayon::current_num_threads();
+    (threads / 4).max(4).min(threads)
+}
+
+/// Runs `f` on a pool of [`side_pool_threads`] of its own: on the stream's pool, the
+/// stream's short jobs would queue behind it.
+fn on_side_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(side_pool_threads())
+        .build()
+    {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
+}
+
+/// The G1 part of a BN254 ciphertext in exact `g1Order`: L1, L2, totL1, totL2, QP, RP, GY.
+/// `koshelev` writes each section as ZCPX v5 triples.
+fn stream_bn254_g1<W: Write>(
+    w: &mut W,
+    pp: &SparsePublicParams,
+    coins: &Coins,
+    a_tau: &[Fr],
+    wire_cols: usize,
+    memory: MemoryPreset,
+    koshelev: bool,
+) -> Result<()> {
+    let p = &pp.params;
+    let n_cols = p.n_vars + 1;
+    let s_g1 = prof::span("enc.g1");
+    let s_ph = prof::span("enc.g1.L1");
+    let mut g1_writer = G1BatchWriter::new(w, memory).with_koshelev(koshelev);
+    let y_slice = &coins.y[..n_cols];
+    let sum_y: Fr = y_slice.iter().copied().sum();
+    let mut tot_l1_exps = Vec::with_capacity(p.k1);
+    for k1 in 0..p.k1 {
+        let pk1 = pi_at_raw(pp.beta, coins, k1);
+        tot_l1_exps.push(pk1 * sum_y);
+        g1_writer.push_scaled(pk1, &y_slice[..wire_cols])?;
+        if koshelev {
+            g1_writer.flush_section()?;
+        }
+    }
+    drop(s_ph);
+
+    let s_ph = prof::span("enc.g1.L2");
+    let l2_base = l2_row_base(coins, a_tau, wire_cols, sum_y);
+    let mut tot_l2_exps = Vec::with_capacity(p.k1);
+    for k1 in 0..p.k1 {
+        let pk1 = pi_at_raw(pp.beta, coins, k1);
+        tot_l2_exps.push(pk1 * l2_base.total);
+        g1_writer.push_scaled(pk1, &l2_base.values)?;
+        if koshelev {
+            g1_writer.flush_section()?;
+        }
+    }
+    drop(l2_base);
+
+    g1_writer.extend_from_slice(&tot_l1_exps)?;
+    g1_writer.extend_from_slice(&tot_l2_exps)?;
+    if koshelev {
+        g1_writer.flush_section()?;
+    }
+    drop(s_ph);
+
+    let s_ph = prof::span("enc.g1.QP");
+    let mut tau_pow = Fr::one();
+    for _ in 0..p.e1 {
+        g1_writer.push(coins.s.zeta * tau_pow)?;
+        tau_pow *= coins.s.tau;
+    }
+    if koshelev {
+        g1_writer.flush_section()?;
+    }
+    drop(s_ph);
+
+    let s_ph = prof::span("enc.g1.RP");
+    tau_pow = Fr::one();
+    for s in 0..(p.u * p.e1p) {
+        if s % p.u != 0 {
+            g1_writer.push(coins.s.zeta_p * tau_pow)?;
+        }
+        tau_pow *= coins.s.tau;
+    }
+    if koshelev {
+        g1_writer.flush_section()?;
+    }
+    drop(s_ph);
+
+    let s_ph = prof::span("enc.g1.GY");
+    g1_writer.push_scaled(coins.s.zeta4, &y_slice[..wire_cols])?;
+    g1_writer.flush_section()?;
+    drop(g1_writer);
+    drop(s_ph);
+    drop(s_g1);
+    Ok(())
 }
 
 /// Randomized streaming BN254 encryption directly to a `Write` sink.
@@ -2424,15 +3916,16 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     // decompresses and hands over in bounded chunks between the L1/L2 folds and the G2 sectors.
     type G1Msms = (Vec<G1Projective>, Vec<G1Projective>, Vec<G1Projective>);
     let scoped = std::thread::scope(|s| -> Result<Option<_>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<G1Affine>>(DEC_G1_STREAM_DEPTH);
+        let g1_chunks = p.e1.div_ceil(DEC_G1_MSM_CHUNK_PTS)
+            + ((p.u - 1) * p.e1p).div_ceil(DEC_G1_MSM_CHUNK_PTS);
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<Vec<G1Affine>>(dec_g1_stream_depth(g1_chunks));
         // `Ok(None)` means the stream ended before every QP/RP point arrived.
         let g1_handle = s.spawn(move || -> Result<Option<G1Msms>> {
             let quot = prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x))?;
-            let mut g1_scalars = Vec::with_capacity(DEC_G1_MSM_CHUNK_PTS);
-
-            // QP[a]: accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM, one chunk at a time.
-            let mut hk_qp = vec![G1Projective::zero(); p.mq];
-            let mut ho_qp = vec![G1Projective::zero(); p.mq];
+            // QP[a]: accumulate hk_qp[j] and ho_qp[j] (interleaved here), one chunk at a time.
+            let mut g1_scalars = Vec::new();
+            let mut qp = vec![G1Projective::zero(); 2 * p.mq];
             let mut start = 0usize;
             while start < p.e1 {
                 let Ok(pts) = rx.recv() else {
@@ -2441,38 +3934,16 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 let _s_ph = prof::span("dec.g1.QP_msm");
                 let len = pts.len();
                 debug_assert!(len > 0 && start + len <= p.e1);
-                for j in 0..p.mq {
-                    g1_scalars.clear();
-                    let mut any_nz = false;
-                    for a in start..start + len {
-                        let ck = poly_coeff(&quot.hk, a + p.e1 * j);
-                        if !ck.is_zero() {
-                            any_nz = true;
-                        }
-                        g1_scalars.push(-ck);
-                    }
-                    if any_nz {
-                        hk_qp[j] += msm_g1(&pts, &g1_scalars);
-                    }
-
-                    g1_scalars.clear();
-                    let mut any_nz_ho = false;
-                    for a in start..start + len {
-                        let co = poly_coeff(&quot.ho, a + p.e1 * j);
-                        if !co.is_zero() {
-                            any_nz_ho = true;
-                        }
-                        g1_scalars.push(-co);
-                    }
-                    if any_nz_ho {
-                        ho_qp[j] += msm_g1(&pts, &g1_scalars);
-                    }
-                }
+                msm_g1_accumulate(&pts, &mut qp, &mut g1_scalars, |k, i| {
+                    let poly = if k % 2 == 0 { &quot.hk } else { &quot.ho };
+                    -poly_coeff(poly, start + i + p.e1 * (k / 2))
+                });
                 start += len;
             }
+            let hk_qp: Vec<G1Projective> = qp.iter().copied().step_by(2).collect();
+            let ho_qp: Vec<G1Projective> = qp.iter().copied().skip(1).step_by(2).collect();
 
-            // RP[s] (non-multiples of U): accumulate r_rp[j] via VariableBaseMSM, one chunk at
-            // a time.
+            // RP[s] (non-multiples of U): accumulate r_rp[j], one chunk at a time.
             let mut r_rp = vec![G1Projective::zero(); p.wr];
             let mut a_cursor = 0usize;
             let mut remaining_rp = (p.u - 1) * p.e1p;
@@ -2492,20 +3963,9 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     a_indices.push(a_cursor);
                     a_cursor += 1;
                 }
-                for (j, acc) in r_rp.iter_mut().enumerate().take(p.wr) {
-                    g1_scalars.clear();
-                    let mut any_nz = false;
-                    for &a in &a_indices {
-                        let c = poly_coeff(&quot.r, a + p.u * p.e1p * j);
-                        if !c.is_zero() {
-                            any_nz = true;
-                        }
-                        g1_scalars.push(-c);
-                    }
-                    if any_nz {
-                        *acc += msm_g1(&pts, &g1_scalars);
-                    }
-                }
+                msm_g1_accumulate(&pts, &mut r_rp, &mut g1_scalars, |j, i| {
+                    -poly_coeff(&quot.r, a_indices[i] + p.u * p.e1p * j)
+                });
                 remaining_rp -= len;
             }
             Ok(Some((hk_qp, ho_qp, r_rp)))
@@ -2515,32 +3975,31 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
         let mut g1_handle = Some(g1_handle);
 
         let streamed = catch_unwind(AssertUnwindSafe(|| -> Result<Option<_>> {
-            let s_ws = prof::span("dec.witness_scalars");
-            let weights = prof::time("dec.witness_scalars.honest_weights", || {
-                HonestWeights::compute_streaming(p, pp.beta, form_oracle, &seed, x)
-            });
-            if weights.w_key().is_zero() {
-                return Ok(None);
-            }
-            let (_tp, tie_quot) = prof::time("dec.witness_scalars.tie_scalars", || {
-                honest_tie_scalars(p, pp.beta, &weights)
-            });
-            let cross_scalars = prof::time("dec.witness_scalars.cross_scalars", || {
-                honest_cross_scalars(p, pp.beta, &weights)
-            });
-            drop(s_ws);
-            let wk = weights.w_key();
+            // The witness scalars, or `None` when the key weight is zero.
+            let witness_scalars = |oracle: &dyn FormOracle| {
+                let _s = prof::span("dec.witness_scalars");
+                let weights = prof::time("dec.witness_scalars.honest_weights", || {
+                    HonestWeights::compute_streaming(p, pp.beta, oracle, &seed, x)
+                });
+                if weights.w_key().is_zero() {
+                    return None;
+                }
+                let (_tp, tie_quot) = prof::time("dec.witness_scalars.tie_scalars", || {
+                    honest_tie_scalars(p, pp.beta, &weights)
+                });
+                let cross_scalars = prof::time("dec.witness_scalars.cross_scalars", || {
+                    honest_cross_scalars(p, pp.beta, &weights)
+                });
+                Some((weights, tie_quot, cross_scalars))
+            };
 
             // 1. Stream G1 block using bounded row-fold chunks
-            let (l1_x, l2_x) = prof::time("dec.g1.L1_L2_fold", || -> Result<_> {
-                let mut l1_x = Vec::with_capacity(p.k1);
-                for _ in 0..p.k1 {
-                    l1_x.push(fold_g1_row_as(r, fold_bits, &mut g1_chunk_buf, koshelev)?);
-                }
-                let mut l2_x = Vec::with_capacity(p.k1);
-                for _ in 0..p.k1 {
-                    l2_x.push(fold_g1_row_as(r, fold_bits, &mut g1_chunk_buf, koshelev)?);
-                }
+            let mut fold_l1_l2 = || -> Result<_> {
+                let _s = prof::span("dec.g1.L1_L2_fold");
+                // L1 and L2 rows follow each other with the same selection: one pass.
+                let mut l1_x =
+                    fold_g1_rows_as(r, fold_bits, 2 * p.k1, &mut g1_chunk_buf, koshelev)?;
+                let mut l2_x = l1_x.split_off(p.k1);
                 if use_complement {
                     let tot_bytes = 2 * p.k1 * BN254_G1_COMPRESSED_BYTES;
                     let mut tot_raw = vec![0u8; tot_bytes];
@@ -2558,7 +4017,32 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     skip_exact(r, 2 * p.k1 * BN254_G1_COMPRESSED_BYTES, &mut skip_scratch)?;
                 }
                 Ok((l1_x, l2_x))
-            })?;
+            };
+            // While a device folds L1 and L2 the host has cores to spare: an oracle that
+            // threads can share computes the witness scalars meanwhile, on a pool of its own.
+            // A zero key weight still ends the decryption before any fold error is reported.
+            let shared = (!koshelev && device_encodes())
+                .then(|| form_oracle.as_sync())
+                .flatten();
+            let (scalars, folded) = match shared {
+                Some(oracle) => std::thread::scope(|sc| {
+                    let early = sc.spawn(|| on_side_pool(|| witness_scalars(oracle)));
+                    let folded = fold_l1_l2();
+                    let scalars = early
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                    (scalars, Some(folded))
+                }),
+                None => (witness_scalars(form_oracle), None),
+            };
+            let Some((weights, tie_quot, cross_scalars)) = scalars else {
+                return Ok(None);
+            };
+            let wk = weights.w_key();
+            let (l1_x, l2_x) = match folded {
+                Some(folded) => folded?,
+                None => fold_l1_l2()?,
+            };
 
             // QP then RP: decompress each chunk here, so a malformed point is rejected before
             // any later block is read, and hand it to the MSM thread.
@@ -2592,8 +4076,8 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             drop(tx.take());
 
             let gy_x = prof::time("dec.g1.GY_fold", || {
-                fold_g1_row_as(r, x_slice, &mut g1_chunk_buf, koshelev)
-            })?;
+                fold_g1_rows_as(r, x_slice, 1, &mut g1_chunk_buf, koshelev)
+            })?[0];
             drop(g1_chunk_buf);
 
             // 2. Stream Plain then Alpha G2 sectors and evaluate (lam0, psi0), (lam1, psi1)
@@ -2601,35 +4085,23 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 vec![0u8; n_cols.min(DEC_ROW_FOLD_CHUNK_PTS) * BN254_G2_COMPRESSED_BYTES];
             let mut g2_checker = G2SubgroupChecker::new();
             let mut g2_raw_buf = Vec::new();
-            let mut g2_col_pts = Vec::new();
             let mut g2_scalars = Vec::new();
 
             let skip_g2_sg = options.skip_g2_subgroup_check;
             let mut stream_sector = |r: &mut R| -> Result<(Vec<G2Projective>, Vec<G2Projective>)> {
                 let _s_sector = prof::span("dec.g2");
                 let s_ph = prof::span("dec.g2.R1_R2_fold");
-                let mut r1_x = Vec::with_capacity(legs.len());
-                for _ in 0..legs.len() {
-                    r1_x.push(fold_g2_row(
-                        r,
-                        fold_bits,
-                        &mut g2_chunk_buf,
-                        &mut g2_checker,
-                        skip_g2_sg,
-                        koshelev,
-                    )?);
-                }
-                let mut r2_x = Vec::with_capacity(legs.len());
-                for _ in 0..legs.len() {
-                    r2_x.push(fold_g2_row(
-                        r,
-                        fold_bits,
-                        &mut g2_chunk_buf,
-                        &mut g2_checker,
-                        skip_g2_sg,
-                        koshelev,
-                    )?);
-                }
+                // R1 and R2 rows follow each other with the same selection: one pass.
+                let mut r1_x = fold_g2_rows(
+                    r,
+                    fold_bits,
+                    2 * legs.len(),
+                    &mut g2_chunk_buf,
+                    &mut g2_checker,
+                    skip_g2_sg,
+                    koshelev,
+                )?;
+                let mut r2_x = r1_x.split_off(legs.len());
                 if use_complement {
                     let tot_bytes = 2 * legs.len() * BN254_G2_COMPRESSED_BYTES;
                     g2_raw_buf.resize(tot_bytes, 0);
@@ -2676,9 +4148,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     let mut skip_bytes = 0usize;
                     g2_raw_buf.clear();
                     g2_scalars.clear();
+                    let mut qb_msm = G2ColumnMsm::new(p.mq);
                     let flush_qb = |raw: &mut Vec<u8>,
                                     weights_buf: &mut Vec<Fr>,
-                                    col_pts: &mut Vec<G2Affine>,
+                                    msm: &mut G2ColumnMsm,
                                     checker: &mut G2SubgroupChecker,
                                     qb_other: &mut [G2Projective]|
                      -> Result<()> {
@@ -2689,13 +4162,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                         if !skip_g2_sg {
                             checker.record_slice(&pts);
                         }
-                        for (j, slot) in qb_other.iter_mut().enumerate().take(p.mq) {
-                            col_pts.clear();
-                            for c_idx in 0..weights_buf.len() {
-                                col_pts.push(pts[c_idx * p.mq + j]);
-                            }
-                            *slot += msm_g2(col_pts, weights_buf);
-                        }
+                        msm.add(&pts, weights_buf, qb_other);
                         raw.clear();
                         weights_buf.clear();
                         Ok(())
@@ -2718,7 +4185,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                                 flush_qb(
                                     &mut g2_raw_buf,
                                     &mut g2_scalars,
-                                    &mut g2_col_pts,
+                                    &mut qb_msm,
                                     &mut g2_checker,
                                     &mut qb_other,
                                 )?;
@@ -2728,10 +4195,11 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     flush_qb(
                         &mut g2_raw_buf,
                         &mut g2_scalars,
-                        &mut g2_col_pts,
+                        &mut qb_msm,
                         &mut g2_checker,
                         &mut qb_other,
                     )?;
+                    qb_msm.finish(&mut qb_other);
                     if skip_bytes > 0 {
                         skip_exact(r, skip_bytes, &mut skip_scratch)?;
                     }
@@ -2747,9 +4215,10 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     let mut skip_bytes = 0usize;
                     g2_raw_buf.clear();
                     g2_scalars.clear();
+                    let mut rb_msm = G2ColumnMsm::new(p.wr);
                     let flush_rb = |raw: &mut Vec<u8>,
                                     weights_buf: &mut Vec<Fr>,
-                                    col_pts: &mut Vec<G2Affine>,
+                                    msm: &mut G2ColumnMsm,
                                     checker: &mut G2SubgroupChecker,
                                     rb_sum: &mut [G2Projective]|
                      -> Result<()> {
@@ -2760,13 +4229,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                         if !skip_g2_sg {
                             checker.record_slice(&pts);
                         }
-                        for (j, slot) in rb_sum.iter_mut().enumerate().take(p.wr) {
-                            col_pts.clear();
-                            for c_idx in 0..weights_buf.len() {
-                                col_pts.push(pts[c_idx * p.wr + j]);
-                            }
-                            *slot += msm_g2(col_pts, weights_buf);
-                        }
+                        msm.add(&pts, weights_buf, rb_sum);
                         raw.clear();
                         weights_buf.clear();
                         Ok(())
@@ -2789,7 +4252,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                                 flush_rb(
                                     &mut g2_raw_buf,
                                     &mut g2_scalars,
-                                    &mut g2_col_pts,
+                                    &mut rb_msm,
                                     &mut g2_checker,
                                     &mut rb_sum,
                                 )?;
@@ -2799,10 +4262,11 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     flush_rb(
                         &mut g2_raw_buf,
                         &mut g2_scalars,
-                        &mut g2_col_pts,
+                        &mut rb_msm,
                         &mut g2_checker,
                         &mut rb_sum,
                     )?;
+                    rb_msm.finish(&mut rb_sum);
                     if skip_bytes > 0 {
                         skip_exact(r, skip_bytes, &mut skip_scratch)?;
                     }
@@ -2825,6 +4289,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                     let mut skip_bytes = 0usize;
                     g2_raw_buf.clear();
                     g2_scalars.clear();
+                    let mut gb_gm_msm = G2ColumnMsm::new(1);
                     let gb_gm_scalars = cross_scalars
                         .iter()
                         .flat_map(|row| row.iter().take(2 * p.n - 1))
@@ -2846,7 +4311,11 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                                 if !skip_g2_sg {
                                     g2_checker.record_slice(&pts);
                                 }
-                                acc_gy_g2 += msm_g2(&pts, &g2_scalars);
+                                gb_gm_msm.add(
+                                    &pts,
+                                    &g2_scalars,
+                                    std::slice::from_mut(&mut acc_gy_g2),
+                                );
                                 g2_raw_buf.clear();
                                 g2_scalars.clear();
                             }
@@ -2857,10 +4326,11 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                         if !skip_g2_sg {
                             g2_checker.record_slice(&pts);
                         }
-                        acc_gy_g2 += msm_g2(&pts, &g2_scalars);
+                        gb_gm_msm.add(&pts, &g2_scalars, std::slice::from_mut(&mut acc_gy_g2));
                         g2_raw_buf.clear();
                         g2_scalars.clear();
                     }
+                    gb_gm_msm.finish(std::slice::from_mut(&mut acc_gy_g2));
                     if skip_bytes > 0 {
                         skip_exact(r, skip_bytes, &mut skip_scratch)?;
                     }
@@ -2877,10 +4347,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 let mut g2_lam = Vec::with_capacity(2 * p.k1 + 2 * p.mq + p.wr + 1);
                 let mut g2_psi = Vec::with_capacity(p.k1);
 
-                // Each of the 3 * legs bases is multiplied by K1 weights: a fixed-base table per
-                // base makes that one mixed addition per window instead of a scalar multiplication.
-                // The 3 * legs * K1 multiples are held at once and, while they are being built,
-                // one window table per rayon worker.
+                // Each of the 3 * legs bases is weighted K1 times: K1 MSMs over each group of legs.
                 let leg_weights: Vec<Vec<Fr>> = legs
                     .par_iter()
                     .map(|&leg| {
@@ -2889,28 +4356,12 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                             .collect()
                     })
                     .collect();
-                let multiples: Vec<Vec<G2Affine>> = (0..3 * legs.len())
-                    .into_par_iter()
-                    .map(|b| {
-                        let l_idx = b % legs.len();
-                        let base = match b / legs.len() {
-                            0 => r1_x[l_idx],
-                            1 => r2_x[l_idx],
-                            _ => sc_aff[l_idx].into(),
-                        };
-                        ark_ec::ScalarMul::batch_mul(base, &leg_weights[l_idx])
-                    })
-                    .collect();
-                let assembled: Vec<[G2Projective; 3]> = (0..p.k1)
-                    .into_par_iter()
-                    .map(|k1| {
-                        let mut acc = [G2Projective::zero(); 3];
-                        for (b, column) in multiples.iter().enumerate() {
-                            acc[b / legs.len()] += &column[k1];
-                        }
-                        acc
-                    })
-                    .collect();
+                let mut bases = G2Projective::normalize_batch(&[&r1_x[..], &r2_x[..]].concat());
+                bases.extend_from_slice(&sc_aff);
+                let assembled = match assemble_g2_device(&bases, &leg_weights, p.k1) {
+                    Some(assembled) => assembled,
+                    None => assemble_g2_cpu(&bases, &leg_weights, p.k1),
+                };
                 for [acc_r1, acc_r2, acc_sc] in assembled {
                     g2_lam.push(acc_r1);
                     g2_lam.push(acc_r2);
@@ -4001,8 +5452,9 @@ fn encrypt_bw6_rows<W: Write, H: FormOracle<Bw6Fr>, K: Kdf>(
     // Precompute shared G2 scalar ingredients and stream Plain then Alpha sector
     let u = coins.s.u;
     let b_prime = -pp.beta;
+    let masks = eval_g2_masks(p, form_oracle, &seed, pp.beta, u)?;
     let [r_plus_a, b_minus_y, mask_v, mask_eo1, mask_eo2] =
-        prepare_g2_row_bases(pp, &mut qap_ev, form_oracle, &seed, coins, wire_cols)?;
+        prepare_g2_row_bases(pp, &mut qap_ev, masks, coins, wire_cols)?;
     let eps_inv = coins.s.eps.inverse().expect("eps != 0");
 
     let legs = leg_list(p);
@@ -4746,6 +6198,298 @@ mod tests {
         check(BN254_G2_COMPRESSED_BYTES, decode_g2);
         check(BW6_761_G1_COMPRESSED_BYTES, decode_bw6_g1);
         check(BW6_761_G2_COMPRESSED_BYTES, decode_bw6_g2);
+    }
+
+    /// The device row folds return what the CPU folds return, row by row, and fail where
+    /// they fail; for G2 the subgroup check sees the same points. Rows hold distinct points,
+    /// so the device sums them itself; the special rows (an identity, a row that starts
+    /// with the same point twice) are the ones it hands back.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn device_row_folds_match_the_cpu_folds() {
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(!crate::groups::test_device_required(), "no CUDA device");
+            return;
+        }
+        // Rows folded whole, several per launch, and rows long enough to be cut into chunks.
+        for cols in [3000, 2 * DEVICE_FOLD_CHUNK_COLS + 808] {
+            device_row_folds(cols);
+        }
+    }
+
+    /// Chunks decoded on a device give the points and errors of the CPU decoder, for the
+    /// special and malformed slots of [`fold_variants`].
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn device_chunk_decoding_matches_the_cpu() {
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(!crate::groups::test_device_required(), "no CUDA device");
+            return;
+        }
+        let (rows, cols) = (5usize, 3000usize);
+        let mut g1 = Vec::new();
+        let mut g2 = Vec::new();
+        let mut p1 = G1Projective::zero();
+        let mut p2 = G2Projective::zero();
+        for _ in 0..rows * cols {
+            p1 += G1Affine::generator();
+            p2 += G2Affine::generator();
+            p1.into_affine().serialize_compressed(&mut g1).unwrap();
+            p2.into_affine().serialize_compressed(&mut g2).unwrap();
+        }
+        let valid = |slot: &[u8]| decode_g1(slot).is_ok();
+        for (v, (wire, ..)) in fold_variants(&g1, cols, BN254_G1_COMPRESSED_BYTES, &valid)
+            .iter()
+            .enumerate()
+        {
+            let want = decode_point_chunk::<BN254_G1_COMPRESSED_BYTES, _>(wire, decode_g1);
+            let got = decode_chunk_device(wire, BN254_G1_COMPRESSED_BYTES, decode_g1, |ctx, s| {
+                crate::gpu::cuda_decompress_g1(ctx, s)
+            })
+            .expect("device decoding");
+            assert_eq!(
+                got.map_err(|e| format!("{e:?}")),
+                want.map_err(|e| format!("{e:?}")),
+                "G1 variant {v}"
+            );
+        }
+        let valid = |slot: &[u8]| decode_g2(slot).is_ok();
+        for (v, (wire, ..)) in fold_variants(&g2, cols, BN254_G2_COMPRESSED_BYTES, &valid)
+            .iter()
+            .enumerate()
+        {
+            let want = decode_point_chunk::<BN254_G2_COMPRESSED_BYTES, _>(wire, decode_g2);
+            let got = decode_chunk_device(wire, BN254_G2_COMPRESSED_BYTES, decode_g2, |ctx, s| {
+                crate::gpu::cuda_decompress_g2(ctx, s)
+            })
+            .expect("device decoding");
+            assert_eq!(
+                got.map_err(|e| format!("{e:?}")),
+                want.map_err(|e| format!("{e:?}")),
+                "G2 variant {v}"
+            );
+        }
+    }
+
+    /// Wire images of rows to fold, each with whether a selected slot is not a point and
+    /// whether every point is in the subgroup: the rows as they are, rows with valid slots
+    /// the device formulas do not cover, and rows with one selected slot that is malformed
+    /// in a way the device must notice by itself. `valid` is the CPU decoder's verdict.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn fold_variants(
+        wire: &[u8],
+        cols: usize,
+        slot: usize,
+        valid: &dyn Fn(&[u8]) -> bool,
+    ) -> Vec<(Vec<u8>, bool, bool)> {
+        let at = |row: usize, col: usize| (row * cols + col) * slot;
+        let mut special = wire.to_vec();
+        special[at(1, 0)..at(1, 1)].fill(0);
+        special[at(1, 1) - 1] = 0x40;
+        special.copy_within(at(3, 0)..at(3, 1), at(3, 2));
+        special[at(4, 1)..at(4, 2)].fill(0xff);
+        let mut out = vec![(wire.to_vec(), false, true), (special, false, true)];
+        // Not canonical, with both flags set.
+        let mut corrupt = wire.to_vec();
+        corrupt[at(2, 3)..at(2, 4)].fill(0xff);
+        out.push((corrupt, true, true));
+        // A canonical x with no y on the curve.
+        let mut corrupt = wire.to_vec();
+        let no_y = (0..=255u8)
+            .find(|&b| {
+                corrupt[at(2, 3)] = b;
+                !valid(&corrupt[at(2, 3)..at(2, 4)])
+            })
+            .is_some();
+        assert!(no_y);
+        out.push((corrupt, true, true));
+        // The first coordinate is the modulus: one past the largest canonical value.
+        let modulus = ark_ff::BigInteger::to_bytes_le(&ark_bn254::Fq::MODULUS);
+        let mut corrupt = wire.to_vec();
+        let flags = corrupt[at(2, 3) + 31] & 0xc0;
+        corrupt[at(2, 3)..at(2, 3) + 32].copy_from_slice(&modulus);
+        if slot == BN254_G1_COMPRESSED_BYTES {
+            corrupt[at(2, 3) + 31] |= flags;
+        }
+        out.push((corrupt, true, true));
+        if slot == BN254_G2_COMPRESSED_BYTES {
+            // A bit above the field in the coordinate that carries no flags.
+            let mut corrupt = wire.to_vec();
+            corrupt[at(2, 3) + 31] |= 0x80;
+            out.push((corrupt, true, true));
+            // A curve point whose right-hand side `x^3 + b` has no imaginary part, which the
+            // device's square root leaves to the CPU: with `x = t + s u`, that part is
+            // `3 t^2 s - s^3 + b.c1`.
+            let b = <ark_bn254::g2::Config as SWCurveConfig>::COEFF_B;
+            let x = (1u64..)
+                .find_map(|s| {
+                    let s = ark_bn254::Fq::from(s);
+                    ((s.square() * s - b.c1) / (ark_bn254::Fq::from(3u64) * s))
+                        .sqrt()
+                        .map(|t| ark_bn254::Fq2::new(t, s))
+                })
+                .expect("some s gives a square");
+            let point = G2Affine::get_point_from_x_unchecked(x, false)
+                .expect("every element of Fq is a square in Fq2");
+            let mut real_rhs = wire.to_vec();
+            point
+                .serialize_compressed(&mut real_rhs[at(2, 3)..at(2, 4)])
+                .unwrap();
+            out.push((
+                real_rhs,
+                false,
+                point.is_in_correct_subgroup_assuming_on_curve(),
+            ));
+        }
+        out
+    }
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    fn device_row_folds(cols: usize) {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(11);
+        let rows = 5usize;
+        let bits: Vec<Fr> = (0..cols).map(|i| Fr::from(u64::from(i % 3 != 1))).collect();
+
+        let mut wire = Vec::new();
+        let mut point = G1Affine::generator() * Fr::from(rng.r#gen::<u128>());
+        for _ in 0..rows * cols {
+            point += G1Affine::generator();
+            point.into_affine().serialize_compressed(&mut wire).unwrap();
+        }
+        let valid = |slot: &[u8]| decode_g1(slot).is_ok();
+        for (v, (wire, rejects, _)) in fold_variants(&wire, cols, BN254_G1_COMPRESSED_BYTES, &valid)
+            .iter()
+            .enumerate()
+        {
+            // The whole stream, and one that ends inside the last row: there the device has
+            // read past the malformed slot and must still report it as the CPU does.
+            for len in [wire.len(), wire.len() - 7] {
+                let mut input = &wire[..len];
+                let mut buf = vec![0; cols * BN254_G1_COMPRESSED_BYTES];
+                let want: Result<Vec<G1Projective>> = (0..rows)
+                    .map(|_| fold_g1_row(&mut input, &bits, &mut buf))
+                    .collect();
+                let mut input = &wire[..len];
+                let got = fold_g1_rows(&mut input, &bits, rows, &mut buf);
+                assert_eq!(
+                    want.is_err(),
+                    *rejects || len < wire.len(),
+                    "G1 variant {v}, {cols} columns"
+                );
+                assert_eq!(
+                    got.map_err(|e| format!("{e:?}")),
+                    want.map_err(|e| format!("{e:?}")),
+                    "G1 variant {v}, {cols} columns, {len} bytes"
+                );
+            }
+        }
+
+        let mut wire = Vec::new();
+        let mut point = G2Affine::generator() * Fr::from(rng.r#gen::<u128>());
+        for _ in 0..rows * cols {
+            point += G2Affine::generator();
+            point.into_affine().serialize_compressed(&mut wire).unwrap();
+        }
+        let valid = |slot: &[u8]| decode_g2(slot).is_ok();
+        for (v, (wire, rejects, in_subgroup)) in
+            fold_variants(&wire, cols, BN254_G2_COMPRESSED_BYTES, &valid)
+                .iter()
+                .enumerate()
+        {
+            for len in [wire.len(), wire.len() - 7] {
+                let mut input = &wire[..len];
+                let mut buf = vec![0; cols * BN254_G2_COMPRESSED_BYTES];
+                let mut cpu_checker = G2SubgroupChecker::new();
+                let want: Result<Vec<G2Projective>> = (0..rows)
+                    .map(|_| {
+                        fold_g2_row(&mut input, &bits, &mut buf, &mut cpu_checker, false, false)
+                    })
+                    .collect();
+                let mut input = &wire[..len];
+                let mut checker = G2SubgroupChecker::new();
+                let got = fold_g2_rows(
+                    &mut input,
+                    &bits,
+                    rows,
+                    &mut buf,
+                    &mut checker,
+                    false,
+                    false,
+                );
+                let mut input = &wire[..len];
+                let mut unchecked = G2SubgroupChecker::new();
+                let skipped = fold_g2_rows(
+                    &mut input,
+                    &bits,
+                    rows,
+                    &mut buf,
+                    &mut unchecked,
+                    true,
+                    false,
+                );
+                let want = want.map_err(|e| format!("{e:?}"));
+                assert_eq!(
+                    skipped.map_err(|e| format!("{e:?}")),
+                    want,
+                    "G2 variant {v}, {cols} columns, {len} bytes, check skipped"
+                );
+                let rejected = want.is_err();
+                assert_eq!(
+                    rejected,
+                    *rejects || len < wire.len(),
+                    "G2 variant {v}, {cols} columns"
+                );
+                assert_eq!(
+                    got.map_err(|e| format!("{e:?}")),
+                    want,
+                    "G2 variant {v}, {cols} columns, {len} bytes"
+                );
+                if !rejected && *in_subgroup {
+                    // Every point is in the subgroup, so the check passes on both paths.
+                    cpu_checker.verify_and_reset().unwrap();
+                    checker.verify_and_reset().unwrap();
+                }
+            }
+        }
+
+        // A selected point outside the subgroup must fail the check that the device fed.
+        let outside = (1u64..)
+            .filter_map(|x| G2Affine::get_point_from_x_unchecked(ark_bn254::Fq2::from(x), false))
+            .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+            .expect("a curve point outside G2");
+        let at = 2 * cols * BN254_G2_COMPRESSED_BYTES;
+        outside
+            .serialize_compressed(&mut wire[at..at + BN254_G2_COMPRESSED_BYTES])
+            .unwrap();
+        let mut input = wire.as_slice();
+        let mut buf = vec![0; cols * BN254_G2_COMPRESSED_BYTES];
+        let mut checker = G2SubgroupChecker::new();
+        fold_g2_rows(
+            &mut input,
+            &bits,
+            rows,
+            &mut buf,
+            &mut checker,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(checker.verify_and_reset().is_err());
+        // With the check skipped nothing reaches the checker.
+        let mut input = wire.as_slice();
+        let mut unchecked = G2SubgroupChecker::new();
+        fold_g2_rows(
+            &mut input,
+            &bits,
+            rows,
+            &mut buf,
+            &mut unchecked,
+            true,
+            false,
+        )
+        .unwrap();
+        unchecked.verify_and_reset().unwrap();
     }
 
     #[test]
@@ -6098,5 +7842,336 @@ mod tests {
                 "parallel G2 Q+Q13 escaped at trial {t}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod msm_u128_tests {
+    use super::*;
+    use ark_std::UniformRand;
+
+    #[test]
+    fn msm_u128_matches_naive() {
+        let mut rng = rand::thread_rng();
+        for n in [0usize, 1, 3, 37, 700] {
+            let pts: Vec<G2Affine> = (0..n)
+                .map(|_| G2Projective::rand(&mut rng).into_affine())
+                .collect();
+            let mut sc: Vec<u128> = (0..n).map(|_| rng.r#gen::<u128>()).collect();
+            let mut pts = pts;
+            if n > 30 {
+                // Equal points, opposite points and infinity exercise double/cancel paths.
+                for k in 3..20 {
+                    pts[k] = pts[3];
+                    sc[k] = sc[3];
+                }
+                pts[21] = -pts[20];
+                sc[21] = sc[20];
+                pts[22] = G2Affine::identity();
+                for k in 23..30 {
+                    pts[k] = if k % 2 == 0 { pts[23] } else { -pts[23] };
+                }
+            }
+            if n > 2 {
+                sc[0] = u128::MAX;
+                sc[1] = 1;
+                sc[2] = 0;
+            }
+            let want: G2Projective = pts
+                .iter()
+                .zip(&sc)
+                .map(|(p, &r)| p.mul_bigint([r as u64, (r >> 64) as u64]))
+                .sum();
+            assert_eq!(msm_u128(&pts, &sc), want);
+        }
+    }
+
+    /// Device bucket sums against arkworks, including repeated, opposite and identity points
+    /// (the exceptional additions the host recomputes). Skipped without a device.
+    /// With a device, the writers must really encode through it, in order, across several
+    /// chunks and a partial last one, and write the bytes the CPU encoder writes.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn cuda_writers_match_cpu_bytes_across_chunks() {
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no CUDA device came up"
+            );
+            eprintln!("no device; skipping");
+            return;
+        }
+        use rand::{SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(0xc0da);
+        // Small batches: this shares a process with the tests that bound its memory.
+        let chunk = 8192;
+        let n = 2 * chunk + 1234;
+        let exps: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+        assert!(
+            crate::groups::cuda_comb(&exps[..4096], false).is_some(),
+            "the G1 comb did not run on the device"
+        );
+        assert!(
+            crate::groups::cuda_comb(&exps[..4096], true).is_some(),
+            "the G2 comb did not run on the device"
+        );
+
+        let mut got = Vec::new();
+        {
+            let mut w = G1BatchWriter::new(&mut got, MemoryPreset::Low);
+            assert!(w.pipe.is_some());
+            w.chunk = chunk;
+            w.extend_from_slice(&exps).unwrap();
+            w.flush().unwrap();
+        }
+        let mut want = Vec::new();
+        Bn254Groups::batch_enc1_compressed_into_cpu(
+            &exps,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut want,
+            MemoryPreset::Low,
+        )
+        .unwrap();
+        assert!(got == want, "G1 bytes differ from the CPU encoder");
+
+        let exps = &exps[..chunk + 1234];
+        let mut got = Vec::new();
+        {
+            let mut w = G2BatchWriter::with_koshelev(&mut got, MemoryPreset::Low, false);
+            assert!(w.pipe.is_some());
+            w.chunk = chunk / 2;
+            w.extend_from_slice(exps).unwrap();
+            w.flush().unwrap();
+        }
+        let mut want = Vec::new();
+        Bn254Groups::batch_enc2_compressed_into_cpu(
+            exps,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut want,
+            MemoryPreset::Low,
+        )
+        .unwrap();
+        assert!(got == want, "G2 bytes differ from the CPU encoder");
+    }
+
+    /// Several scalar vectors over the same points in one launch, with a repeated point and
+    /// an identity among them, and an all-zero vector.
+    #[test]
+    fn msm_device_sets_match_arkworks() {
+        let mut rng = rand::thread_rng();
+        let n = MSM_DEVICE_MIN + 77;
+        let base = G1Projective::rand(&mut rng);
+        let mut pts: Vec<G1Affine> = (0..n)
+            .map(|i| (base * Fr::from(i as u64 + 1)).into_affine())
+            .collect();
+        pts[9] = pts[8];
+        pts[10] = G1Affine::identity();
+        let mut sets: Vec<Vec<Fr>> = (0..3)
+            .map(|_| (0..n).map(|_| Fr::rand(&mut rng)).collect())
+            .collect();
+        sets[1][9] = sets[1][8];
+        sets.push(vec![Fr::zero(); n]);
+        let limbs: Vec<Vec<[u64; 4]>> = sets
+            .iter()
+            .map(|set| set.iter().map(|s| s.into_bigint().0).collect())
+            .collect();
+        let Some(got) = msm_device_sets(&pts, &limbs[..3], 254) else {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no CUDA device came up"
+            );
+            eprintln!("no device; skipping");
+            return;
+        };
+        for (got, set) in got.iter().zip(&sets) {
+            assert_eq!(*got, G1Projective::msm_unchecked(&pts, set));
+        }
+        // The accumulating wrapper skips the zero vector and adds to what is there.
+        let mut acc = vec![base; sets.len()];
+        msm_g1_accumulate(&pts, &mut acc, &mut Vec::new(), |k, i| sets[k][i]);
+        for (acc, set) in acc.iter().zip(&sets) {
+            assert_eq!(*acc, base + G1Projective::msm_unchecked(&pts, set));
+        }
+    }
+
+    /// One scalar per row of a grid of points, a sum per column: with a point repeated under
+    /// the same scalar (an exceptional addition on the device), and, through the wrapper, with
+    /// an identity among the points (which the CPU sums).
+    #[test]
+    fn msm_g2_columns_match_arkworks() {
+        let mut rng = rand::thread_rng();
+        let (cols, rows) = (5, MSM_DEVICE_MIN / 5 + 77);
+        let base = G2Projective::rand(&mut rng);
+        let mut at = base;
+        let proj: Vec<G2Projective> = (0..rows * cols)
+            .map(|_| {
+                at += base;
+                at
+            })
+            .collect();
+        let mut pts = G2Projective::normalize_batch(&proj);
+        pts[9 * cols + 2] = pts[8 * cols + 2];
+        let mut weights: Vec<Fr> = (0..rows).map(|_| Fr::rand(&mut rng)).collect();
+        weights[9] = weights[8];
+        weights[11] = Fr::zero();
+        let want = |pts: &[G2Affine]| -> Vec<G2Projective> {
+            (0..cols)
+                .map(|j| {
+                    let col: Vec<G2Affine> = (0..rows).map(|i| pts[i * cols + j]).collect();
+                    G2Projective::msm_unchecked(&col, &weights)
+                })
+                .collect()
+        };
+        let limbs: Vec<[u64; 4]> = weights.iter().map(|w| w.into_bigint().0).collect();
+        match msm_device_columns(&pts, cols, &limbs, 254) {
+            Some(got) => assert_eq!(got, want(&pts)),
+            None => {
+                assert!(
+                    !crate::groups::test_device_required(),
+                    "PRAXIS_REQUIRE_CUDA is set but no CUDA device came up"
+                );
+                eprintln!("no device; checking the CPU sums only");
+            }
+        }
+        pts[3 * cols + 1] = G2Affine::identity();
+        assert!(msm_device_columns(&pts, cols, &limbs, 254).is_none());
+        let mut acc = vec![base; cols];
+        msm_g2_columns(&pts, cols, &weights, &mut Vec::new(), &mut acc);
+        for (acc, want) in acc.iter().zip(want(&pts)) {
+            assert_eq!(*acc, base + want);
+        }
+    }
+
+    /// Independent random points, so no exceptional addition in practice: the device sums
+    /// each window itself. With an identity among the points, for G1 and G2.
+    #[test]
+    fn msm_device_window_sums_match_arkworks() {
+        fn check<P: DeviceMsm>(base: Projective<P>) -> bool {
+            let mut rng = rand::thread_rng();
+            let n = MSM_DEVICE_MIN + 3;
+            let r: Vec<P::ScalarField> = (0..n).map(|_| P::ScalarField::rand(&mut rng)).collect();
+            let mut pts = ark_ec::ScalarMul::batch_mul(base, &r);
+            pts[5] = Affine::<P>::identity();
+            let sets: Vec<Vec<P::ScalarField>> = (0..3)
+                .map(|_| (0..n).map(|_| P::ScalarField::rand(&mut rng)).collect())
+                .collect();
+            let limbs: Vec<Vec<[u64; 4]>> = sets
+                .iter()
+                .map(|set| {
+                    set.iter()
+                        .map(|s| {
+                            let l = s.into_bigint();
+                            [l.as_ref()[0], l.as_ref()[1], l.as_ref()[2], l.as_ref()[3]]
+                        })
+                        .collect()
+                })
+                .collect();
+            let (c, n_win) = DeviceMsmPlan::window(n, 254);
+            let shape = (1, c as u32, n_win as u32);
+            let out = P::device_planned_msm(&pts, &limbs[0], shape, |counts| {
+                let plan = DeviceMsmPlan::from_counts(c, n_win, counts)?;
+                Some((plan.seg_starts, plan.bucket_segs))
+            });
+            match out {
+                None => return false,
+                Some(PlannedMsm::Windows(w)) => assert_eq!(w.len(), n_win),
+                Some(PlannedMsm::Segments(..)) => {
+                    panic!("an exceptional addition among random points")
+                }
+            }
+            let got = msm_device_sets(&pts, &limbs, 254).expect("device MSMs");
+            for (got, set) in got.iter().zip(&sets) {
+                assert_eq!(*got, Projective::<P>::msm_unchecked(&pts, set));
+            }
+            true
+        }
+        let mut rng = rand::thread_rng();
+        let g1 = check(G1Projective::rand(&mut rng));
+        let g2 = check(G2Projective::rand(&mut rng));
+        if !(g1 && g2) {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no CUDA device came up"
+            );
+            eprintln!("no device; skipping");
+        }
+    }
+
+    #[test]
+    fn g2_assembly_on_device_matches_cpu() {
+        let mut rng = rand::thread_rng();
+        let (legs, k1) = (36, 24);
+        let mut bases: Vec<G2Affine> = (0..3 * legs)
+            .map(|_| G2Projective::rand(&mut rng).into_affine())
+            .collect();
+        let mut weights: Vec<Vec<Fr>> = (0..legs)
+            .map(|_| (0..k1).map(|_| Fr::rand(&mut rng)).collect())
+            .collect();
+        bases[5] = G2Affine::identity();
+        // A base twice under the same weights: the device meets equal points in its buckets
+        // and hands those back to the host.
+        bases[8] = bases[7];
+        weights[8] = weights[7].clone();
+        let Some(got) = assemble_g2_device(&bases, &weights, k1) else {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no CUDA device came up"
+            );
+            eprintln!("no device; skipping");
+            return;
+        };
+        assert_eq!(got, assemble_g2_cpu(&bases, &weights, k1));
+    }
+
+    #[test]
+    fn msm_device_matches_arkworks() {
+        let mut rng = rand::thread_rng();
+        let n = MSM_DEVICE_MIN + 1234;
+        let g1: Vec<G1Affine> = (0..64)
+            .map(|_| G1Projective::rand(&mut rng).into_affine())
+            .collect();
+        let g2: Vec<G2Affine> = (0..64)
+            .map(|_| G2Projective::rand(&mut rng).into_affine())
+            .collect();
+        let mut p1: Vec<G1Affine> = (0..n)
+            .map(|i| (g1[i % 64] * Fr::from(i as u64 + 1)).into_affine())
+            .collect();
+        let mut p2: Vec<G2Affine> = (0..n)
+            .map(|i| (g2[i % 64] * Fr::from(i as u64 + 1)).into_affine())
+            .collect();
+        let mut sc: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+        for k in 3..40 {
+            p1[k] = p1[3];
+            p2[k] = p2[3];
+            sc[k] = sc[3];
+        }
+        p1[41] = -p1[40];
+        p2[41] = -p2[40];
+        sc[41] = sc[40];
+        p1[42] = G1Affine::identity();
+        p2[42] = G2Affine::identity();
+        sc[43] = Fr::zero();
+        sc[44] = -Fr::one();
+        let limbs: Vec<[u64; 4]> = sc.iter().map(|s| s.into_bigint().0).collect();
+        let Some(got1) = msm_device(&p1, &limbs, 254) else {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no CUDA device came up"
+            );
+            eprintln!("no device; skipping");
+            return;
+        };
+        assert_eq!(got1, G1Projective::msm_unchecked(&p1, &sc));
+        let got2 = msm_device(&p2, &limbs, 254).expect("device G2");
+        assert_eq!(got2, G2Projective::msm_unchecked(&p2, &sc));
+        let small: Vec<[u64; 4]> = limbs.iter().map(|l| [l[0], l[1], 0, 0]).collect();
+        let want: G2Projective = p2
+            .par_iter()
+            .zip(&small)
+            .map(|(p, l)| p.mul_bigint([l[0], l[1]]))
+            .sum();
+        assert_eq!(msm_device(&p2, &small, 128).expect("device G2"), want);
     }
 }

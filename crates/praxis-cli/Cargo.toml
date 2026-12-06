@@ -9,6 +9,7 @@ description = "CLI for Zcash Ironwood Praxis witness encryption, Groth16 verifie
 default = []
 gpu = ["praxis-core/gpu", "praxis-ironwood/gpu"]
 solana-rpc = ["praxis-ironwood/solana-rpc"]
+cuda = ["gpu", "praxis-core/cuda", "praxis-ironwood/cuda"]
 
 [[bin]]
 name = "zcash-praxis"

@@ -738,6 +738,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         batch_inversion(&mut coset_weights);
 
         let coset_plan = GateTransformPlan::new(u, self.points.mu)?;
+        let gate_dev = gate_interp_dev(&delta_u, &coset_weights, u);
 
         let r = interpolate_on_gate_cosets(
             r_vals,
@@ -747,6 +748,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             &delta_inv,
             &coset_tree,
             &coset_weights,
+            gate_dev.as_ref(),
         );
         if r.coeffs.len() > n_gate_pts {
             return Err(PraxisError::DecryptionError(
@@ -769,6 +771,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             &delta_inv,
             &coset_tree,
             &coset_weights,
+            gate_dev.as_ref(),
         );
         let p1b = interpolate_on_gate_cosets(
             p1b_vals,
@@ -778,6 +781,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             &delta_inv,
             &coset_tree,
             &coset_weights,
+            gate_dev.as_ref(),
         );
         drop(coset_plan);
         drop(delta_inv);
@@ -802,120 +806,37 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         drop(_s_ph);
         let _s_ph = crate::prof::span("dec.quot.s4_reconstruct");
         // Step 4: Reconstruct Ax = Z0 * P_{1,A} + P_delta(X^U) * P_{0,A} and Bx = Z0 * P_{1,B} + P_delta(X^U) * P_{0,B}.
-        let (mut ax_coeffs, mut bx_coeffs) =
-            if let Some(domain_d) = GeneralEvaluationDomain::<F>::new(d_deg) {
-                let z0_fft = domain_d.fft(&self.z0.coeffs);
-                let mut a_c = if p1a.is_zero() {
-                    vec![F::zero(); d_deg]
-                } else {
-                    let mut v = p1a.coeffs;
-                    domain_d.fft_in_place(&mut v);
-                    v.par_iter_mut().zip(&z0_fft).for_each(|(a, &z)| *a *= z);
-                    domain_d.ifft_in_place(&mut v);
-                    v.truncate(d_deg);
-                    v
-                };
-                if a_c.len() < d_deg {
-                    a_c.resize(d_deg, F::zero());
-                }
-                let mut b_c = if p1b.is_zero() {
-                    vec![F::zero(); d_deg]
-                } else {
-                    let mut v = p1b.coeffs;
-                    domain_d.fft_in_place(&mut v);
-                    v.par_iter_mut().zip(&z0_fft).for_each(|(b, &z)| *b *= z);
-                    domain_d.ifft_in_place(&mut v);
-                    v.truncate(d_deg);
-                    v
-                };
-                if b_c.len() < d_deg {
-                    b_c.resize(d_deg, F::zero());
-                }
-                (a_c, b_c)
-            } else {
-                let mut a_c = poly_mul_fast(&self.z0, &p1a).coeffs;
-                a_c.resize(d_deg, F::zero());
-                let mut b_c = poly_mul_fast(&self.z0, &p1b).coeffs;
-                b_c.resize(d_deg, F::zero());
-                (a_c, b_c)
-            };
-
-        add_pdelta_xpowu_mul_p0(&mut ax_coeffs, &p_delta, &p0a, u);
-        drop(p0a);
-        add_pdelta_xpowu_mul_p0(&mut bx_coeffs, &p_delta, &p0b, u);
-        drop(p0b);
-        drop(p_delta);
-
-        let ax = DensePolynomial::from_coefficients_vec(ax_coeffs);
-        let bx = DensePolynomial::from_coefficients_vec(bx_coeffs);
-
-        drop(_s_ph);
-        let _s_ph = crate::prof::span("dec.quot.s5_quotient");
-        // Step 5: Compute ho = (Ax * Bx - Z0 * R) / Z via two disjoint cosets of size M >= D
+        // Step 5 computes ho = (Ax * Bx - Z0 * R) / Z via two disjoint cosets of size M >= D
         // (degree 2M >= 2D > 2D - 2), cutting peak FFT RAM in half vs a single 2M-size domain.
-        let ho = if let Some(domain_m) = GeneralEvaluationDomain::<F>::new(d_deg) {
+        let domain_m = GeneralEvaluationDomain::<F>::new(d_deg);
+        let cosets = domain_m.as_ref().map(|domain_m| {
             let m_size = domain_m.size();
             let mut offset1 = F::from(0x9e37_79b9_7f4a_7c15_u64);
             let (coset1, offset1_pow) = loop {
                 if !offset1.is_zero() {
                     let op = offset1.pow([m_size as u64]);
-                    let collides = (0..d_deg)
-                        .into_par_iter()
-                        .any(|k| k != rho_idx && self.all_pts[k].pow([m_size as u64]) == op);
+                    // Gate point `delta_t * mu^j` has `M`-th power `(delta_t^U)^(M / U)`
+                    // whenever `U` divides `M`, since `mu` has order `U`.
+                    let collides = if m_size.is_multiple_of(u) {
+                        self.all_pts[..rho_idx]
+                            .par_iter()
+                            .any(|pt| pt.pow([m_size as u64]) == op)
+                            || self
+                                .points
+                                .delta
+                                .par_iter()
+                                .any(|d| d.pow([m_size as u64]) == op)
+                    } else {
+                        (0..d_deg)
+                            .into_par_iter()
+                            .any(|k| k != rho_idx && self.all_pts[k].pow([m_size as u64]) == op)
+                    };
                     if !collides && let Some(cd) = domain_m.get_coset(offset1) {
                         break (cd, op);
                     }
                 }
                 offset1 += F::one();
             };
-
-            let mut num_eval = if !r.is_zero() && !self.z0.is_zero() {
-                let mut z0_eval = self.z0.coeffs.clone();
-                coset1.fft_in_place(&mut z0_eval);
-                let mut r_eval = r.coeffs.clone();
-                coset1.fft_in_place(&mut r_eval);
-                z0_eval
-                    .par_iter_mut()
-                    .zip(&r_eval)
-                    .for_each(|(z0v, &rv)| *z0v = -(*z0v * rv));
-                z0_eval
-            } else {
-                vec![F::zero(); m_size]
-            };
-
-            if !ax.is_zero() && !bx.is_zero() {
-                let mut ax_eval = ax.coeffs.clone();
-                coset1.fft_in_place(&mut ax_eval);
-                let mut bx_eval = bx.coeffs.clone();
-                coset1.fft_in_place(&mut bx_eval);
-                num_eval
-                    .par_iter_mut()
-                    .zip(ax_eval.par_iter().zip(&bx_eval))
-                    .for_each(|(num, (&av, &bv))| *num += av * bv);
-            }
-
-            let mut z_eval = self.z.coeffs.clone();
-            coset1.fft_in_place(&mut z_eval);
-            if z_eval.par_iter().any(|v| v.is_zero()) {
-                return Err(PraxisError::DecryptionError(
-                    "SparseQap::honest_quot: coset collided with root of Z".into(),
-                ));
-            }
-            batch_inversion(&mut z_eval);
-            num_eval
-                .par_iter_mut()
-                .zip(&z_eval)
-                .for_each(|(num, &zinv)| *num *= zinv);
-            drop(z_eval);
-
-            coset1.ifft_in_place(&mut num_eval);
-            if !num_eval[d_deg..].par_iter().all(|c| c.is_zero()) {
-                return Err(PraxisError::DecryptionError(
-                    "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
-                ));
-            }
-            num_eval.truncate(d_deg);
-            let ho = DensePolynomial::from_coefficients_vec(num_eval);
 
             // Second disjoint coset (X^M - offset2^M) proves exact divisibility across degree 2M >= 2D.
             let mut offset2 = offset1 + F::one();
@@ -928,67 +849,205 @@ impl<F: PrimeField + FftField> SparseQap<F> {
                 }
                 offset2 += F::one();
             };
+            (offset1, coset1, offset2, coset2)
+        });
+        let not_divisible = || {
+            PraxisError::DecryptionError(
+                "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
+            )
+        };
+        drop(_s_ph);
 
-            let mut diff_eval = if ax.is_zero() || bx.is_zero() {
+        // With a device, steps 4 and 5 run there without the polynomials coming back.
+        let s_dev = crate::prof::span("dec.quot.s5_quotient");
+        let dev = match (&domain_m, &cosets) {
+            (Some(domain_m), Some((offset1, _, offset2, _))) => quotient_dev(
+                domain_m,
+                [
+                    &p1a.coeffs,
+                    &p1b.coeffs,
+                    &p0a.coeffs,
+                    &p0b.coeffs,
+                    &self.z0.coeffs,
+                    &r.coeffs,
+                    &self.z.coeffs,
+                ],
+                (&p_delta, u),
+                (*offset1, *offset2),
+            ),
+            _ => None,
+        };
+        drop(s_dev);
+        let ho = if let Some((mut ho, z_zero, nonzero)) = dev {
+            if z_zero {
+                return Err(PraxisError::DecryptionError(
+                    "SparseQap::honest_quot: coset collided with root of Z".into(),
+                ));
+            }
+            if !ho[d_deg..].par_iter().all(|c| c.is_zero()) || nonzero {
+                return Err(not_divisible());
+            }
+            ho.truncate(d_deg);
+            DensePolynomial::from_coefficients_vec(ho)
+        } else {
+            let _s_ph = crate::prof::span("dec.quot.s4_reconstruct");
+            let (mut ax_coeffs, mut bx_coeffs) =
+                if let Some(domain_d) = GeneralEvaluationDomain::<F>::new(d_deg) {
+                    let mut z0_fft = self.z0.coeffs.clone();
+                    coset_fft(&domain_d, &mut z0_fft);
+                    let mut a_c = if p1a.is_zero() {
+                        vec![F::zero(); d_deg]
+                    } else {
+                        let mut v = p1a.coeffs;
+                        coset_fft(&domain_d, &mut v);
+                        v.par_iter_mut().zip(&z0_fft).for_each(|(a, &z)| *a *= z);
+                        coset_ifft(&domain_d, &mut v);
+                        v.truncate(d_deg);
+                        v
+                    };
+                    if a_c.len() < d_deg {
+                        a_c.resize(d_deg, F::zero());
+                    }
+                    let mut b_c = if p1b.is_zero() {
+                        vec![F::zero(); d_deg]
+                    } else {
+                        let mut v = p1b.coeffs;
+                        coset_fft(&domain_d, &mut v);
+                        v.par_iter_mut().zip(&z0_fft).for_each(|(b, &z)| *b *= z);
+                        coset_ifft(&domain_d, &mut v);
+                        v.truncate(d_deg);
+                        v
+                    };
+                    if b_c.len() < d_deg {
+                        b_c.resize(d_deg, F::zero());
+                    }
+                    (a_c, b_c)
+                } else {
+                    let mut a_c = poly_mul_fast(&self.z0, &p1a).coeffs;
+                    a_c.resize(d_deg, F::zero());
+                    let mut b_c = poly_mul_fast(&self.z0, &p1b).coeffs;
+                    b_c.resize(d_deg, F::zero());
+                    (a_c, b_c)
+                };
+
+            add_pdelta_xpowu_mul_p0(&mut ax_coeffs, &p_delta, &p0a, u);
+            drop(p0a);
+            add_pdelta_xpowu_mul_p0(&mut bx_coeffs, &p_delta, &p0b, u);
+            drop(p0b);
+            drop(p_delta);
+            let ax = DensePolynomial::from_coefficients_vec(ax_coeffs);
+            let bx = DensePolynomial::from_coefficients_vec(bx_coeffs);
+
+            drop(_s_ph);
+            let _s_ph = crate::prof::span("dec.quot.s5_quotient");
+            if let (Some(domain_m), Some((_, coset1, _, coset2))) = (domain_m, cosets) {
+                let m_size = domain_m.size();
+                let mut num_eval = if !r.is_zero() && !self.z0.is_zero() {
+                    let mut z0_eval = self.z0.coeffs.clone();
+                    coset_fft(&coset1, &mut z0_eval);
+                    let mut r_eval = r.coeffs.clone();
+                    coset_fft(&coset1, &mut r_eval);
+                    z0_eval
+                        .par_iter_mut()
+                        .zip(&r_eval)
+                        .for_each(|(z0v, &rv)| *z0v = -(*z0v * rv));
+                    z0_eval
+                } else {
+                    vec![F::zero(); m_size]
+                };
+
+                if !ax.is_zero() && !bx.is_zero() {
+                    let mut ax_eval = ax.coeffs.clone();
+                    coset_fft(&coset1, &mut ax_eval);
+                    let mut bx_eval = bx.coeffs.clone();
+                    coset_fft(&coset1, &mut bx_eval);
+                    num_eval
+                        .par_iter_mut()
+                        .zip(ax_eval.par_iter().zip(&bx_eval))
+                        .for_each(|(num, (&av, &bv))| *num += av * bv);
+                }
+
+                let mut z_eval = self.z.coeffs.clone();
+                coset_fft(&coset1, &mut z_eval);
+                if z_eval.par_iter().any(|v| v.is_zero()) {
+                    return Err(PraxisError::DecryptionError(
+                        "SparseQap::honest_quot: coset collided with root of Z".into(),
+                    ));
+                }
+                batch_inversion(&mut z_eval);
+                num_eval
+                    .par_iter_mut()
+                    .zip(&z_eval)
+                    .for_each(|(num, &zinv)| *num *= zinv);
+                drop(z_eval);
+
+                coset_ifft(&coset1, &mut num_eval);
+                if !num_eval[d_deg..].par_iter().all(|c| c.is_zero()) {
+                    return Err(PraxisError::DecryptionError(
+                        "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
+                    ));
+                }
+                num_eval.truncate(d_deg);
+                let ho = DensePolynomial::from_coefficients_vec(num_eval);
+
+                let mut diff_eval = if ax.is_zero() || bx.is_zero() {
+                    drop(ax);
+                    drop(bx);
+                    vec![F::zero(); m_size]
+                } else {
+                    let mut ax_eval = ax.coeffs;
+                    coset_fft(&coset2, &mut ax_eval);
+                    let mut bx_eval = bx.coeffs;
+                    coset_fft(&coset2, &mut bx_eval);
+                    ax_eval
+                        .par_iter_mut()
+                        .zip(&bx_eval)
+                        .for_each(|(a, &b)| *a *= b);
+                    ax_eval
+                };
+
+                if !r.is_zero() && !self.z0.is_zero() {
+                    let mut z0_eval = self.z0.coeffs.clone();
+                    coset_fft(&coset2, &mut z0_eval);
+                    let mut r_eval = r.coeffs.clone();
+                    coset_fft(&coset2, &mut r_eval);
+                    diff_eval
+                        .par_iter_mut()
+                        .zip(z0_eval.par_iter().zip(&r_eval))
+                        .for_each(|(d, (&z0v, &rv))| *d -= z0v * rv);
+                }
+
+                if !ho.is_zero() {
+                    let mut ho_eval = ho.coeffs.clone();
+                    coset_fft(&coset2, &mut ho_eval);
+                    let mut z_eval = self.z.coeffs.clone();
+                    coset_fft(&coset2, &mut z_eval);
+                    diff_eval
+                        .par_iter_mut()
+                        .zip(ho_eval.par_iter().zip(&z_eval))
+                        .for_each(|(d, (&hv, &zv))| *d -= hv * zv);
+                }
+
+                if diff_eval.par_iter().any(|v| !v.is_zero()) {
+                    return Err(not_divisible());
+                }
+                ho
+            } else {
+                let ax_bx = poly_mul_fast(&ax, &bx);
                 drop(ax);
                 drop(bx);
-                vec![F::zero(); m_size]
-            } else {
-                let mut ax_eval = ax.coeffs;
-                coset2.fft_in_place(&mut ax_eval);
-                let mut bx_eval = bx.coeffs;
-                coset2.fft_in_place(&mut bx_eval);
-                ax_eval
-                    .par_iter_mut()
-                    .zip(&bx_eval)
-                    .for_each(|(a, &b)| *a *= b);
-                ax_eval
-            };
-
-            if !r.is_zero() && !self.z0.is_zero() {
-                let mut z0_eval = self.z0.coeffs.clone();
-                coset2.fft_in_place(&mut z0_eval);
-                let mut r_eval = r.coeffs.clone();
-                coset2.fft_in_place(&mut r_eval);
-                diff_eval
-                    .par_iter_mut()
-                    .zip(z0_eval.par_iter().zip(&r_eval))
-                    .for_each(|(d, (&z0v, &rv))| *d -= z0v * rv);
+                let z0_r = poly_mul_fast(&self.z0, &r);
+                let num_o = &ax_bx - &z0_r;
+                let (ho, rem_o) = poly_div_rem(&num_o, &self.z);
+                if !rem_o.is_zero() {
+                    return Err(PraxisError::DecryptionError(
+                        "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
+                    ));
+                }
+                ho
             }
-
-            if !ho.is_zero() {
-                let mut ho_eval = ho.coeffs.clone();
-                coset2.fft_in_place(&mut ho_eval);
-                let mut z_eval = self.z.coeffs.clone();
-                coset2.fft_in_place(&mut z_eval);
-                diff_eval
-                    .par_iter_mut()
-                    .zip(ho_eval.par_iter().zip(&z_eval))
-                    .for_each(|(d, (&hv, &zv))| *d -= hv * zv);
-            }
-
-            if diff_eval.par_iter().any(|v| !v.is_zero()) {
-                return Err(PraxisError::DecryptionError(
-                    "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
-                ));
-            }
-            ho
-        } else {
-            let ax_bx = poly_mul_fast(&ax, &bx);
-            drop(ax);
-            drop(bx);
-            let z0_r = poly_mul_fast(&self.z0, &r);
-            let num_o = &ax_bx - &z0_r;
-            let (ho, rem_o) = poly_div_rem(&num_o, &self.z);
-            if !rem_o.is_zero() {
-                return Err(PraxisError::DecryptionError(
-                    "SparseQap::honest_quot: Z does not divide Ax*Bx - Z0*R".into(),
-                ));
-            }
-            ho
         };
 
-        drop(_s_ph);
         let _s_ph = crate::prof::span("dec.quot.s6_hk");
         // Step 6: Compute hk(X) = (ho(X) - Z(rho)^{-1}) / (X - rho) in a single O(D) pass.
         let (hk, ho_at_rho) = poly_div_linear(&ho, self.points.rho);
@@ -1069,7 +1128,7 @@ fn interpolate_pair_node<F: FftField>(
         .into_par_iter()
         .map(|mut v| {
             if !v.is_empty() {
-                domain.fft_in_place(&mut v);
+                coset_fft(&domain, &mut v);
             }
             v
         })
@@ -1095,7 +1154,7 @@ fn interpolate_pair_node<F: FftField>(
                 std::mem::take(l)
             }
         };
-        domain.ifft_in_place(&mut out);
+        coset_ifft(&domain, &mut out);
         trim_zeros(&mut out);
         out
     };
@@ -1112,7 +1171,7 @@ fn interpolate_pair_node<F: FftField>(
     );
     let t = if with_vanishing {
         let mut t: Vec<F> = tle.par_iter().zip(tre).map(|(&x, &y)| x * y).collect();
-        domain.ifft_in_place(&mut t);
+        coset_ifft(&domain, &mut t);
         trim_zeros(&mut t);
         t
     } else {
@@ -1193,6 +1252,14 @@ fn poly_mul_fast<F: FftField>(
     }
     if a.coeffs.len().min(b.coeffs.len()) <= TREE_BASE {
         poly_mul_schoolbook(&a.coeffs, &b.coeffs)
+    } else if let Some(domain) = gpu_mul_domain::<F>(a.coeffs.len() + b.coeffs.len() - 1) {
+        let (mut ea, mut eb) = (a.coeffs.clone(), b.coeffs.clone());
+        coset_fft(&domain, &mut ea);
+        coset_fft(&domain, &mut eb);
+        ea.par_iter_mut().zip(&eb).for_each(|(x, &y)| *x *= y);
+        drop(eb);
+        coset_ifft(&domain, &mut ea);
+        DensePolynomial::from_coefficients_vec(ea)
     } else {
         a * b
     }
@@ -1955,6 +2022,118 @@ fn multipoint_eval<F: FftField>(poly: &DensePolynomial<F>, xs: &[F]) -> Vec<F> {
     tree.multipoint_eval(poly)
 }
 
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+type GateInterpDev = crate::gpu::InterpPlan;
+#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+type GateInterpDev = ();
+
+/// Device tables for interpolating many weight vectors on `xs` at once: a balanced subproduct
+/// tree with 16-slot leaves, the barycentric `weights` folded into the leaf matrices.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn gate_interp_dev<F: FftField>(xs: &[F], weights: &[F], u: usize) -> Option<GateInterpDev> {
+    use std::any::TypeId;
+    let g = xs.len();
+    if TypeId::of::<F>() != TypeId::of::<Fr>() || g < 256 || u < 64 || weights.len() != g {
+        return None;
+    }
+    let ctx = crate::gpu::GpuContext::global()?;
+    // SAFETY: `F` is `Fr` (checked by `TypeId` above), so the slice casts are identities.
+    let (xs, weights) = unsafe {
+        (
+            std::slice::from_raw_parts(xs.as_ptr().cast::<Fr>(), g),
+            std::slice::from_raw_parts(weights.as_ptr().cast::<Fr>(), g),
+        )
+    };
+    let k = g.next_power_of_two();
+    let leaves = k / 16;
+    let levels = leaves.trailing_zeros() as usize;
+    // Leaf ranges: halve `levels` times, as `len / 2` on the left.
+    let mut bounds = vec![0usize, g];
+    for _ in 0..levels {
+        let mut next = Vec::with_capacity(bounds.len() * 2 - 1);
+        for w in bounds.windows(2) {
+            next.push(w[0]);
+            next.push(w[0] + (w[1] - w[0]) / 2);
+        }
+        next.push(g);
+        bounds = next;
+    }
+    let lstart: Vec<u32> = bounds.iter().map(|&b| b as u32).collect();
+    let leaf_polys: Vec<DensePolynomial<Fr>> = bounds
+        .par_windows(2)
+        .map(|w| poly_from_roots(&xs[w[0]..w[1]]))
+        .collect();
+    let mut mat = vec![Fr::zero(); k * 16];
+    mat.par_chunks_mut(256).enumerate().for_each(|(l, m)| {
+        let t = &leaf_polys[l].coeffs;
+        let cnt = t.len() - 1;
+        for i in 0..cnt {
+            let p = bounds[l] + i;
+            // Synthetic division: T(Y) / (Y - x_p), scaled by the point's weight.
+            let mut carry = t[cnt];
+            for c in (0..cnt).rev() {
+                m[i * 16 + c] = carry * weights[p];
+                carry = t[c] + carry * xs[p];
+            }
+        }
+    });
+    let mut hl = vec![Fr::zero(); levels * k];
+    let mut hr = vec![Fr::zero(); levels * k];
+    let mut polys = leaf_polys;
+    for lvl in 0..levels {
+        let n = 32usize << lvl;
+        let dom = Radix2EvaluationDomain::<Fr>::new(n)?;
+        let n_inv = dom.size_inv;
+        let shift = usize::BITS - n.trailing_zeros();
+        let hat = |poly: &DensePolynomial<Fr>, out: &mut [Fr]| {
+            let ev = dom.fft(&poly.coeffs);
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = ev[i.reverse_bits() >> shift] * n_inv;
+            }
+        };
+        hl[lvl * k..(lvl + 1) * k]
+            .par_chunks_mut(n)
+            .zip(hr[lvl * k..(lvl + 1) * k].par_chunks_mut(n))
+            .enumerate()
+            .for_each(|(p, (l, r))| {
+                hat(&polys[2 * p], l);
+                hat(&polys[2 * p + 1], r);
+            });
+        polys = polys
+            .par_chunks(2)
+            .map(|c| poly_mul_fast(&c[0], &c[1]))
+            .collect();
+    }
+    let dom = Radix2EvaluationDomain::<Fr>::new(k)?;
+    let powers = |w: Fr| -> Vec<Fr> {
+        let mut v = Vec::with_capacity(k / 2);
+        let mut cur = <Fr as Field>::ONE;
+        for _ in 0..k / 2 {
+            v.push(cur);
+            cur *= w;
+        }
+        v
+    };
+    crate::gpu::cuda_interp_plan(
+        ctx,
+        k,
+        &lstart,
+        [
+            &mat,
+            &hl,
+            &hr,
+            &powers(dom.group_gen),
+            &powers(dom.group_gen_inv),
+        ],
+    )
+}
+
+#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+fn gate_interp_dev<F: FftField>(_xs: &[F], _weights: &[F], _u: usize) -> Option<GateInterpDev> {
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn interpolate_on_gate_cosets<F: FftField>(
     mut vals: Vec<F>,
     gates_max: usize,
@@ -1963,6 +2142,7 @@ fn interpolate_on_gate_cosets<F: FftField>(
     delta_inv: &[F],
     coset_tree: &SubproductTree<F>,
     coset_weights: &[F],
+    dev: Option<&GateInterpDev>,
 ) -> DensePolynomial<F> {
     vals.par_chunks_mut(u).enumerate().for_each(|(t, chunk)| {
         coset_plan.inverse_in_place(chunk);
@@ -1973,6 +2153,18 @@ fn interpolate_on_gate_cosets<F: FftField>(
             dp *= d_inv;
         }
     });
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if let (Some(dev), Some(ctx)) = (dev, crate::gpu::GpuContext::global()) {
+        // SAFETY: a plan only exists when `F` is `Fr` (see `gate_interp_dev`).
+        let raw =
+            unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr().cast::<Fr>(), vals.len()) };
+        if crate::gpu::cuda_interp(ctx, dev, raw, u).is_some() {
+            return DensePolynomial::from_coefficients_vec(vals);
+        }
+    }
+    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    let _ = dev;
 
     let slice_polys: Vec<Vec<F>> = (0..u)
         .into_par_iter()
@@ -2321,12 +2513,192 @@ pub fn poly_div_rem<F: FftField>(
     (q, r)
 }
 
+/// Multiplies `v[i]` by `c * g^i`.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn scale_by_powers<F: Field>(v: &mut [F], c: F, g: F) {
+    const CHUNK: usize = 1 << 12;
+    v.par_chunks_mut(CHUNK).enumerate().for_each(|(k, chunk)| {
+        let mut w = c * g.pow([(k * CHUNK) as u64]);
+        for x in chunk {
+            *x *= w;
+            w *= g;
+        }
+    });
+}
+
+/// Runs a large BN254 radix-2 NTT on the CUDA device. Returns `false`, leaving `v` untouched,
+/// when the field, domain or device does not qualify.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn cuda_ntt<F: FftField>(
+    domain: &GeneralEvaluationDomain<F>,
+    v: &mut Vec<F>,
+    inverse: bool,
+) -> bool {
+    use std::any::TypeId;
+    let n = domain.size();
+    if TypeId::of::<F>() != TypeId::of::<Fr>()
+        || !matches!(domain, GeneralEvaluationDomain::Radix2(_))
+        || n < CUDA_NTT_MIN
+        || v.len() > n
+    {
+        return false;
+    }
+    let Some(ctx) = crate::gpu::GpuContext::global() else {
+        return false;
+    };
+    let old_len = v.len();
+    v.resize(n, F::zero());
+    let offset = domain.coset_offset();
+    if !inverse && !offset.is_one() {
+        scale_by_powers(v, F::one(), offset);
+    }
+    let omega = if inverse {
+        domain.group_gen_inv()
+    } else {
+        domain.group_gen()
+    };
+    // SAFETY: `F` is `Fr` (checked by `TypeId` above), so the slice and scalar casts are identities.
+    let ok = unsafe {
+        let raw = std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<Fr>(), n);
+        let omega = *(&omega as *const F).cast::<Fr>();
+        crate::gpu::cuda_fr_ntt(ctx, raw, omega).is_some()
+    };
+    if !ok {
+        if !inverse && !offset.is_one() {
+            scale_by_powers(v, F::one(), domain.coset_offset_inv());
+        }
+        v.truncate(old_len);
+        return false;
+    }
+    if inverse {
+        scale_by_powers(v, domain.size_inv(), domain.coset_offset_inv());
+    }
+    true
+}
+
+/// Domain for a product with `len` coefficients when it is large enough for the device NTT.
+#[cfg_attr(
+    not(all(feature = "cuda", not(target_os = "macos"))),
+    allow(unused_variables)
+)]
+fn gpu_mul_domain<F: FftField>(len: usize) -> Option<GeneralEvaluationDomain<F>> {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if len >= CUDA_NTT_MIN && std::any::TypeId::of::<F>() == std::any::TypeId::of::<Fr>() {
+        return GeneralEvaluationDomain::<F>::new(len);
+    }
+    None
+}
+
+/// Steps 4 and 5 on the CUDA device for `polys = [p1a, p1b, p0a, p0b, z0, r, z]`: the
+/// quotient `(ax * bx - z0 * r) / z` with `ax = z0 * p1a + P_delta(X^U) * p0a` and
+/// `bx = z0 * p1b + P_delta(X^U) * p0b`, from the cosets `offsets.0` and `offsets.1` of
+/// `domain` (see `cuda_fr_quotient`). `None` when the field, domain or device does not
+/// qualify.
+#[cfg_attr(
+    not(all(feature = "cuda", not(target_os = "macos"))),
+    allow(unused_variables)
+)]
+fn quotient_dev<F: FftField>(
+    domain: &GeneralEvaluationDomain<F>,
+    polys: [&[F]; 7],
+    (p_delta, u): (&DensePolynomial<F>, usize),
+    offsets: (F, F),
+) -> Option<(Vec<F>, bool, bool)> {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    {
+        use std::any::TypeId;
+        if TypeId::of::<F>() != TypeId::of::<Fr>()
+            || !matches!(domain, GeneralEvaluationDomain::Radix2(_))
+            || domain.size() < CUDA_NTT_MIN
+            || !domain.size().is_multiple_of(u)
+        {
+            return None;
+        }
+        // P_delta(X^U) on the domain: `omega^(U i)` only takes `M / U` values.
+        let wu = domain.group_gen().pow([u as u64]);
+        let pd: Vec<F> = (0..domain.size() / u)
+            .into_par_iter()
+            .map(|k| horner_eval_serial(&p_delta.coeffs, wu.pow([k as u64])))
+            .collect();
+        let ctx = crate::gpu::GpuContext::global()?;
+        // SAFETY: `F` is `Fr` (checked by `TypeId` above), so every cast is an identity.
+        unsafe {
+            let cast = |p: &[F]| std::slice::from_raw_parts(p.as_ptr().cast::<Fr>(), p.len());
+            let fr = |x: &F| *(x as *const F).cast::<Fr>();
+            let (ho, z_zero, nonzero) = crate::gpu::cuda_fr_quotient(
+                ctx,
+                domain.size(),
+                polys.map(cast),
+                cast(&pd),
+                fr(&domain.group_gen()),
+                (fr(&offsets.0), fr(&offsets.1)),
+            )?;
+            let mut ho = std::mem::ManuallyDrop::new(ho);
+            let ho = Vec::from_raw_parts(ho.as_mut_ptr().cast::<F>(), ho.len(), ho.capacity());
+            Some((ho, z_zero, nonzero))
+        }
+    }
+    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    None
+}
+
+/// Smallest transform worth a device round-trip.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const CUDA_NTT_MIN: usize = 1 << 13;
+
+/// `domain.fft_in_place(v)`, on the CUDA device when available.
+fn coset_fft<F: FftField>(domain: &GeneralEvaluationDomain<F>, v: &mut Vec<F>) {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if cuda_ntt(domain, v, false) {
+        return;
+    }
+    domain.fft_in_place(v);
+}
+
+/// `domain.ifft_in_place(v)`, on the CUDA device when available.
+fn coset_ifft<F: FftField>(domain: &GeneralEvaluationDomain<F>, v: &mut Vec<F>) {
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if cuda_ntt(domain, v, true) {
+        return;
+    }
+    domain.ifft_in_place(v);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::params::compute_bn254_primitive_root;
     use ark_ff::One;
     use std::time::Instant;
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn cuda_ntt_matches_cpu() {
+        use ark_ff::UniformRand;
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no device came up"
+            );
+            return;
+        }
+        let mut rng = ark_std::test_rng();
+        for (log_n, len) in [(16usize, 1usize << 16), (17, (1 << 17) - 5), (18, 3)] {
+            let base = GeneralEvaluationDomain::<Fr>::new(1 << log_n).unwrap();
+            for offset in [Fr::one(), Fr::from(7u64)] {
+                let d = base.get_coset(offset).unwrap();
+                let v: Vec<Fr> = (0..len).map(|_| Fr::rand(&mut rng)).collect();
+                let (mut a, mut b) = (v.clone(), v.clone());
+                assert!(cuda_ntt(&d, &mut a, false), "device NTT unavailable");
+                d.fft_in_place(&mut b);
+                assert_eq!(a, b);
+                let (mut a, mut b) = (v.clone(), v.clone());
+                assert!(cuda_ntt(&d, &mut a, true));
+                d.ifft_in_place(&mut b);
+                assert_eq!(a, b);
+            }
+        }
+    }
 
     fn current_rss_kib() -> Option<u64> {
         let pid = std::process::id().to_string();
@@ -2796,5 +3168,146 @@ mod tests {
             RowPoints::construct_bn254(&bad_gates),
             Err(PraxisError::InvalidParams(_))
         ));
+    }
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn device_quotient_matches_cpu() {
+        use ark_ff::UniformRand;
+        use rand::{SeedableRng, rngs::StdRng};
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no device came up"
+            );
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(11);
+        let (n, u) = (CUDA_NTT_MIN, 64usize);
+        let domain = GeneralEvaluationDomain::<Fr>::new(n).unwrap();
+        let mut poly = |len: usize| {
+            DensePolynomial::from_coefficients_vec((0..len).map(|_| Fr::rand(&mut rng)).collect())
+        };
+        let p_delta = poly(5);
+        // P_delta(X^U)
+        let g = {
+            let mut c = vec![Fr::zero(); 4 * u + 1];
+            for (k, &v) in p_delta.coeffs.iter().enumerate() {
+                c[k * u] = v;
+            }
+            DensePolynomial::from_coefficients_vec(c)
+        };
+        let (p1a, p1b) = (poly(n / 2 - 7), poly(n / 2));
+        let (p0a, p0b) = (poly(n - 4 * u), poly(100));
+        let (z0, r, z) = (poly(n / 2), poly(n - 3), poly(n));
+        let (o1, o2) = (Fr::from(5u64), Fr::from(6u64));
+        let run = |z0: &DensePolynomial<Fr>, r: &DensePolynomial<Fr>, z: &DensePolynomial<Fr>| {
+            quotient_dev(
+                &domain,
+                [
+                    &p1a.coeffs,
+                    &p1b.coeffs,
+                    &p0a.coeffs,
+                    &p0b.coeffs,
+                    &z0.coeffs,
+                    &r.coeffs,
+                    &z.coeffs,
+                ],
+                (&p_delta, u),
+                (o1, o2),
+            )
+            .expect("device quotient")
+        };
+        let products = |z0: &DensePolynomial<Fr>| {
+            let ax = &(z0 * &p1a) + &(&g * &p0a);
+            let bx = &(z0 * &p1b) + &(&g * &p0b);
+            &ax * &bx
+        };
+
+        // Not divisible: `ho` is still the interpolant of the pointwise quotient on the
+        // first coset, and the second coset reports the difference.
+        let (ho, z_zero, nonzero) = run(&z0, &r, &z);
+        let coset = domain.get_coset(o1).unwrap();
+        let num = &products(&z0) - &(&z0 * &r);
+        // Reduced mod `X^n - o1^n`, which leaves the values on the coset unchanged.
+        let fold = |p: &DensePolynomial<Fr>| {
+            let wrap = o1.pow([n as u64]);
+            let mut c = vec![Fr::zero(); n];
+            for (i, &v) in p.coeffs.iter().enumerate() {
+                c[i % n] += if i < n { v } else { v * wrap };
+            }
+            c
+        };
+        let mut expect = coset.fft(&fold(&num));
+        let z_eval = coset.fft(&z.coeffs);
+        expect
+            .iter_mut()
+            .zip(&z_eval)
+            .for_each(|(e, zv)| *e *= zv.inverse().unwrap());
+        coset.ifft_in_place(&mut expect);
+        assert_eq!(ho, expect);
+        assert!(!z_zero && nonzero);
+
+        // Divisible, with a constant `z0`: the quotient itself, and nothing left over.
+        let c = DensePolynomial::from_coefficients_vec(vec![Fr::from(3u64)]);
+        let (quot, rem) = poly_div_rem(&products(&c), &z);
+        let r = DensePolynomial::from_coefficients_vec(
+            rem.coeffs
+                .iter()
+                .map(|&v| v * c.coeffs[0].inverse().unwrap())
+                .collect(),
+        );
+        let (ho, z_zero, nonzero) = run(&c, &r, &z);
+        let mut expect = quot.coeffs;
+        expect.resize(n, Fr::zero());
+        assert_eq!(ho, expect);
+        assert!(!z_zero && !nonzero);
+
+        // A root of `z` on the first coset is reported.
+        let z = DensePolynomial::from_coefficients_vec(vec![-o1, Fr::one()]);
+        assert!(run(&z0, &r, &z).1);
+    }
+
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn device_gate_interpolation_matches_cpu() {
+        use ark_ff::UniformRand;
+        use rand::{SeedableRng, rngs::StdRng};
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no device came up"
+            );
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(7);
+        for (g, u) in [(256usize, 64usize), (301, 64), (1021, 128)] {
+            let xs: Vec<Fr> = (0..g).map(|_| Fr::rand(&mut rng)).collect();
+            let weights: Vec<Fr> = (0..g).map(|_| Fr::rand(&mut rng)).collect();
+            let delta_inv: Vec<Fr> = (0..g).map(|_| Fr::rand(&mut rng)).collect();
+            let mut vals: Vec<Fr> = (0..g * u).map(|_| Fr::rand(&mut rng)).collect();
+            // A zero slice and a zero point row must survive the device path too.
+            for t in 0..g {
+                vals[t * u + 3] = Fr::zero();
+            }
+            vals[5 * u..6 * u].fill(Fr::zero());
+            let mu = Radix2EvaluationDomain::<Fr>::new(u).unwrap().group_gen;
+            let plan = GateTransformPlan::new(u, mu).unwrap();
+            let tree = SubproductTree::new(&xs, true);
+            let dev = gate_interp_dev(&xs, &weights, u).expect("device plan");
+            let run = |dev| {
+                interpolate_on_gate_cosets(
+                    vals.clone(),
+                    g,
+                    u,
+                    &plan,
+                    &delta_inv,
+                    &tree,
+                    &weights,
+                    dev,
+                )
+            };
+            assert_eq!(run(Some(&dev)), run(None), "g={g} u={u}");
+        }
     }
 }

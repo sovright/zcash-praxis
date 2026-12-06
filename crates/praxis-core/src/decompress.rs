@@ -1,10 +1,11 @@
-//! Fast BN254 point decompression for the decrypt folds.
+//! Fast BN254 point decompression on the CPU for the decrypt folds.
 //!
-//! Square roots are most of the cost of reading the ciphertext. This module computes them
+//! Square roots dominate decryption once Kangaroo is on the GPU. This module computes them
 //! with fixed-window exponentiation (`Fq`) and a two-exponentiation complex method (`Fq2`).
-//! Every candidate root is verified against the curve equation, and anything unusual (flags,
-//! non-canonical x, non-residue) is delegated to arkworks so results and errors are identical
-//! to the reference path.
+//! Every candidate root is verified against the curve equation, and anything unusual
+//! (flags, non-canonical x, non-residue) is delegated to arkworks so results and errors are
+//! identical to the reference path. A CUDA device decompresses whole rows itself (see
+//! `fold_rows_device` in `wire`) and hands back what it does not vouch for.
 
 use std::sync::OnceLock;
 

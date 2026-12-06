@@ -46,6 +46,13 @@ pub struct FormMatrix<F: Field = Fr> {
 pub trait FormOracle<F: PrimeField = Fr> {
     fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix<F>;
 
+    /// This oracle as one that threads can share, if it is one. A caller may then evaluate
+    /// forms on a second thread; with the default `None` every evaluation stays on the
+    /// calling thread.
+    fn as_sync(&self) -> Option<&(dyn FormOracle<F> + Sync)> {
+        None
+    }
+
     /// Evaluate `z_of(expand_form_vecs(params, &self.sample_forms(params, seed)), x)`
     /// without necessarily materializing `FormMatrix` or `v`.
     fn eval_z(&self, params: &Params, seed: &Seed, x: &[F]) -> KPoly<F> {
@@ -420,6 +427,10 @@ fn eval_lam_cols<F: PrimeField>(
 }
 
 impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
+    fn as_sync(&self) -> Option<&(dyn FormOracle<F> + Sync)> {
+        Some(self)
+    }
+
     fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix<F> {
         let d = params.ring_d;
         let radix = WideRadix::<F>::new();

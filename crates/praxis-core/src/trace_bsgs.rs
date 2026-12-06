@@ -11,10 +11,10 @@
 //!
 //! Baby steps (`g^n`) and giant steps (`h * G^k`) then cost six `Fq` multiplications instead
 //! of an `Fq12` multiplication, and one stored value covers `+n` and `-n`. This is the
-//! recurrence of `ark_bn254_metal::xtr_bsgs`; here it runs on the CPU against a table sized
-//! by the caller's budget. Giant steps run from the centre outwards because honest `t` is
-//! concentrated around zero. Every candidate is verified with a full exponentiation, so a
-//! returned `t` is always exact.
+//! recurrence of `ark_bn254_metal::xtr_bsgs`; here it runs on the CPU or a CUDA device
+//! against a table sized by the caller's budget. Giant steps run from the centre outwards
+//! because honest `t` is concentrated around zero. Every candidate is verified with a full
+//! exponentiation, so a returned `t` is always exact.
 
 use ark_bn254::{Fq, Fq2, Fq6, Fq12};
 use ark_ff::{AdditiveGroup, Field, One, Zero};
@@ -26,6 +26,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const WINDOW: usize = 12;
 /// Values per walker and batch on the CPU.
 const CHAIN: usize = 682 * WINDOW;
+/// Values per walker and launch on a device.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEVICE_CHAIN: usize = 85 * WINDOW;
+/// Most walkers in a device launch.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+const DEVICE_WALKERS: usize = 1 << 14;
 /// Bytes per table slot.
 const SLOT_BYTES: u64 = 8;
 /// Target load factor of the table.
@@ -448,6 +454,76 @@ impl Engine for CpuEngine {
     }
 }
 
+/// Chains on a device, which also keeps the table: the host only checks the few values a
+/// giant batch finds in it.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+struct CudaEngine {
+    ctx: &'static crate::gpu::GpuContext,
+    sess: Option<crate::gpu::TraceSession>,
+    walkers: usize,
+    steps: usize,
+    raw: Vec<u64>,
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+impl CudaEngine {
+    fn new(ctx: &'static crate::gpu::GpuContext, walkers: usize, steps: usize) -> Self {
+        Self {
+            ctx,
+            sess: None,
+            walkers,
+            steps,
+            raw: Vec::new(),
+        }
+    }
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+impl Engine for CudaEngine {
+    fn shape(&self) -> (usize, usize) {
+        (self.walkers, self.steps)
+    }
+    fn baby(
+        &mut self,
+        log2: u32,
+        windows: Vec<Fq>,
+        coeffs: &[Fq; 6],
+        batches: usize,
+    ) -> Option<()> {
+        use crate::gpu::TracePass;
+        let ctx = self.ctx;
+        let mut sess = crate::gpu::cuda_trace_session(ctx, self.walkers, self.steps, log2)?;
+        let lane = batches.checked_mul(self.steps)?;
+        crate::gpu::cuda_trace_start(ctx, &mut sess, &windows, coeffs, TracePass::Insert { lane })?;
+        for _ in 1..batches {
+            crate::gpu::cuda_trace_continue(ctx, &mut sess)?;
+        }
+        crate::gpu::cuda_trace_wait(ctx, &sess)?;
+        self.sess = Some(sess);
+        Some(())
+    }
+    fn giant(&mut self, windows: Vec<Fq>, coeffs: &[Fq; 6]) -> Option<()> {
+        let pass = crate::gpu::TracePass::Lookup;
+        crate::gpu::cuda_trace_start(self.ctx, self.sess.as_mut()?, &windows, coeffs, pass)
+    }
+    fn giant_next(&mut self, hits: &mut Vec<(usize, u32)>, more: bool) -> Option<()> {
+        let sess = self.sess.as_mut()?;
+        crate::gpu::cuda_trace_hits(self.ctx, sess, &mut self.raw)?;
+        if more {
+            crate::gpu::cuda_trace_continue(self.ctx, sess)?;
+        }
+        hits.clear();
+        hits.extend(
+            self.raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|h| (h[0] as usize, h[1] as u32)),
+        );
+        Some(())
+    }
+}
+
 /// Finds `t` in `[-max_abs, max_abs]` with `target == base^t`, using a lookup table of at
 /// most `table_bytes` bytes.
 ///
@@ -475,6 +551,21 @@ pub(crate) fn find_t(
     let m_cap = ((1u64 << max_log2) as f64 * LOAD) as u64;
     let m_target = m_ideal.min(m_cap) as usize;
 
+    // A device keeps the table in its own memory, as far as that has room for the budget.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    if m_target >= 1 << 20
+        && let Some(ctx) = crate::gpu::GpuContext::global()
+    {
+        let dev_log2 = max_log2.min(crate::gpu::cuda_trace_table_log2(ctx));
+        if dev_log2 + MAX_SHRINK_LOG2 >= log2_slots_for(m_ideal) {
+            let m_dev = m_ideal.min(((1u64 << dev_log2) as f64 * LOAD) as u64) as usize;
+            let walkers = (DEVICE_WALKERS.min(m_dev / DEVICE_CHAIN) & !1).max(2);
+            let mut eng = CudaEngine::new(ctx, walkers, DEVICE_CHAIN);
+            if let Some(res) = search(&mut eng, target, base, max_abs, m_dev, dev_log2) {
+                return Some(res);
+            }
+        }
+    }
     let steps = (CHAIN.min(m_target / 2) / WINDOW).max(1) * WINDOW;
     let walkers = ((rayon::current_num_threads().max(1) * 4).min(m_target / steps) & !1).max(2);
     let mut eng = CpuEngine::new(walkers, steps);
@@ -574,6 +665,34 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
+    /// A search on the device, with shapes small enough to run several batches of both
+    /// passes, finds what the same search on the CPU does.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn cuda_search_matches_cpu_search() {
+        let Some(ctx) = crate::gpu::GpuContext::global() else {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no CUDA device came up"
+            );
+            eprintln!("no device; skipping");
+            return;
+        };
+        let base = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+        let (walkers, steps, m_target, max_log2) = (16, 2 * WINDOW, 4 * 16 * 2 * WINDOW, 12);
+        let max_abs = 3_000_000u128;
+        for t in [0i128, 5, -1, 123_456, -2_999_999, 3_000_000, 3_000_001] {
+            let target = pow_i128(&base, t);
+            let want = Some((t.unsigned_abs() <= max_abs).then_some(t));
+            let mut cuda = CudaEngine::new(ctx, walkers, steps);
+            let got = search(&mut cuda, &target, &base, max_abs, m_target, max_log2);
+            assert_eq!(got, want, "device, t={t}");
+            let mut cpu = CpuEngine::new(walkers, steps);
+            let got = search(&mut cpu, &target, &base, max_abs, m_target, max_log2);
+            assert_eq!(got, want, "cpu, t={t}");
+        }
+    }
+
     /// The recurrence must reproduce `phi` along a geometric progression in `GT`.
     #[test]
     fn chain_follows_the_powers() {
@@ -626,7 +745,7 @@ mod tests {
                 "t={t}"
             );
         }
-        // A range that takes several batches of both passes.
+        // Large enough for the CUDA engine when one is available.
         let wide = 1u128 << 46;
         for t in [(1i128 << 44) + 12_345, -(1i128 << 45) - 7, -3] {
             let target = pow_i128(&base, t);

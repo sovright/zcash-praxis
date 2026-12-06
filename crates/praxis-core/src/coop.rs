@@ -1,12 +1,14 @@
 //! Blocking waits that do not starve the rayon pool.
 //!
-//! Decryption hands work to a side thread whose own parallel loops need pool workers. When
-//! the caller is itself a pool worker (decryption runs inside `par_iter`, say), a plain
-//! blocking wait on that thread can leave no worker free to serve it, and both sides wait
-//! forever. The helpers here keep a pool worker running queued jobs while it waits; on any
-//! other thread they are the ordinary blocking calls.
+//! Encryption and decryption hand work to a side thread whose own parallel loops need pool
+//! workers. When the caller is itself a pool worker (the operation runs inside `par_iter`,
+//! say), a plain blocking wait on that thread can leave no worker free to serve it, and both
+//! sides wait forever. The helpers here keep a pool worker running queued jobs while it
+//! waits; on any other thread they are the ordinary blocking calls.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+#[cfg(any(test, all(feature = "cuda", not(target_os = "macos"))))]
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::ScopedJoinHandle;
 use std::time::Duration;
@@ -50,6 +52,24 @@ pub(crate) fn send<T>(tx: &SyncSender<T>, value: T) -> Result<(), T> {
         Some(v) if gone => Err(v),
         _ => Ok(()),
     }
+}
+
+/// `Receiver::recv`; `None` when the sender is gone.
+#[cfg(any(test, all(feature = "cuda", not(target_os = "macos"))))]
+pub(crate) fn recv<T>(rx: &Receiver<T>) -> Option<T> {
+    if !on_pool_thread() {
+        return rx.recv().ok();
+    }
+    let mut out = None;
+    wait(|| match rx.try_recv() {
+        Ok(v) => {
+            out = Some(v);
+            true
+        }
+        Err(TryRecvError::Empty) => false,
+        Err(TryRecvError::Disconnected) => true,
+    });
+    out
 }
 
 /// `ScopedJoinHandle::join`.
@@ -160,5 +180,32 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(pool.install(|| send(&tx, 8)), Err(8));
+    }
+
+    /// A reply awaited by the pool's only worker from a side thread that needs the pool.
+    #[test]
+    fn recv_serves_the_pool_from_its_only_worker() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool_sum = |n: u64| pool.install(|| (0..n).into_par_iter().sum::<u64>());
+        pool.install(|| {
+            std::thread::scope(|s| {
+                let (tx, rx) = sync_channel::<u64>(1);
+                let (back_tx, back_rx) = sync_channel::<u64>(1);
+                s.spawn(move || {
+                    for n in rx {
+                        back_tx.send(pool_sum(n)).unwrap();
+                    }
+                });
+                for (n, want) in [(10u64, 45u64), (1_000, 499_500)] {
+                    assert!(send(&tx, n).is_ok());
+                    assert_eq!(recv(&back_rx), Some(want));
+                }
+                drop(tx);
+                assert_eq!(recv(&back_rx), None);
+            })
+        });
     }
 }

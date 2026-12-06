@@ -307,7 +307,7 @@ pub fn find_t_kangaroo_parallel<B: BilinearGroups>(
 where
     B::GT: Eq + Hash + Send + Sync,
 {
-    find_t_kangaroo_parallel_with_budget::<B>(target, base, max_abs, num_threads, 32.0)
+    find_t_kangaroo_parallel_staged::<B>(target, base, max_abs, num_threads, 32.0, true)
 }
 
 fn find_t_kangaroo_parallel_with_budget<B: BilinearGroups>(
@@ -316,6 +316,24 @@ fn find_t_kangaroo_parallel_with_budget<B: BilinearGroups>(
     max_abs: u128,
     num_threads: usize,
     step_factor: f64,
+) -> Option<i128>
+where
+    B::GT: Eq + Hash + Send + Sync,
+{
+    find_t_kangaroo_parallel_staged::<B>(target, base, max_abs, num_threads, step_factor, false)
+}
+
+/// Whether the device Kangaroo of this build is the CUDA one.
+const CUDA_KANGAROO: bool = cfg!(all(feature = "cuda", not(target_os = "macos")));
+
+/// `last_stage` marks the search after which nothing else is tried.
+fn find_t_kangaroo_parallel_staged<B: BilinearGroups>(
+    target: &B::GT,
+    base: &B::GT,
+    max_abs: u128,
+    num_threads: usize,
+    step_factor: f64,
+    last_stage: bool,
 ) -> Option<i128>
 where
     B::GT: Eq + Hash + Send + Sync,
@@ -329,8 +347,13 @@ where
     if B::gt_is_zero(target) {
         return Some(0);
     }
-    if let Some(res) = B::try_gpu_kangaroo_parallel(target, base, max_abs, step_factor) {
-        return res;
+    match B::try_gpu_kangaroo_parallel(target, base, max_abs, step_factor) {
+        Some(Some(t)) => return Some(t),
+        // A CUDA walk that ran out of steps (or of room for distinguished points) has not
+        // shown that there is no solution. An earlier stage moves on to the next one; the
+        // last stage hands over to the CPU walk. The Metal backend keeps its behaviour.
+        Some(None) if !(last_stage && CUDA_KANGAROO) => return None,
+        _ => {}
     }
     find_t_kangaroo_parallel_cpu::<B>(target, base, max_abs, num_threads, step_factor)
 }
