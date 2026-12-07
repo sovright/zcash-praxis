@@ -333,6 +333,58 @@ pub struct Groth16PairingWitness {
     pub w0: Fq12,
 }
 
+/// Compute `(m_const, w0)` purely from `(vk, public_inputs)` without any Groth16 proof,
+/// enabling an encryptor to compile the exact BN254 Groth16 pairing-verifier `Relation<Fr>`
+/// before the decryptor's proof exists.
+pub fn bn254_groth16_vk_constants(
+    vk: &ark_groth16::VerifyingKey<Bn254>,
+    public_inputs: &[Fr],
+) -> Result<(Fq12, Fq12)> {
+    if public_inputs.len() + 1 != vk.gamma_abc_g1.len() {
+        return Err(PraxisError::InvalidWitness(format!(
+            "Groth16 public_inputs length {} + 1 != vk.gamma_abc_g1 length {}",
+            public_inputs.len(),
+            vk.gamma_abc_g1.len()
+        )));
+    }
+    let check_g1 = |pt: G1Affine, name: &str| -> Result<()> {
+        if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+            return Err(PraxisError::InvalidWitness(format!(
+                "BN254 {name} is not a valid non-zero G1 subgroup point"
+            )));
+        }
+        Ok(())
+    };
+    let check_g2 = |pt: G2Affine, name: &str| -> Result<()> {
+        if pt.is_zero() || !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+            return Err(PraxisError::InvalidWitness(format!(
+                "BN254 {name} is not a valid non-zero G2 subgroup point"
+            )));
+        }
+        Ok(())
+    };
+    check_g1(vk.alpha_g1, "vk.alpha_g1")?;
+    check_g2(vk.beta_g2, "vk.beta_g2")?;
+    check_g2(vk.gamma_g2, "vk.gamma_g2")?;
+    check_g2(vk.delta_g2, "vk.delta_g2")?;
+    for (i, &ic) in vk.gamma_abc_g1.iter().enumerate() {
+        if !ic.is_on_curve() || !ic.is_in_correct_subgroup_assuming_on_curve() {
+            return Err(PraxisError::InvalidWitness(format!(
+                "BN254 vk.gamma_abc_g1[{i}] is not a valid G1 subgroup point"
+            )));
+        }
+    }
+    let mut l_proj = G1Projective::from(vk.gamma_abc_g1[0]);
+    for (ic, &pub_i) in vk.gamma_abc_g1[1..].iter().zip(public_inputs.iter()) {
+        l_proj += *ic * pub_i;
+    }
+    let l_aff = l_proj.into_affine();
+    let m_const =
+        affine_miller_loop(-l_aff, vk.gamma_g2) * affine_miller_loop(-vk.alpha_g1, vk.beta_g2);
+    let w0 = bn254_cubic_non_residue_w0();
+    Ok((m_const, w0))
+}
+
 impl Groth16PairingWitness {
     /// Compute the exact pairing witness `(c, c_inv, k)` for an `IronwoodGroth16Package`.
     pub fn compute(pkg: &IronwoodGroth16Package) -> Result<Self> {

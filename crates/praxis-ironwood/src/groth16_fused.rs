@@ -64,7 +64,8 @@ use crate::compiler::{BitVar, BooleanRelationBuilder, MillerLoopLayout};
 use crate::groth16_bridge::IronwoodGroth16Package;
 use crate::groth16_pairing::{
     AffineLine, BN254_ATE_LOOP_COUNT, FullGroth16VerifierMetrics, Groth16PairingWitness,
-    affine_add_g2, affine_double_g2, eval_line_at_g1, g2_frobenius_p, g2_neg_frobenius_p2,
+    affine_add_g2, affine_double_g2, bn254_groth16_vk_constants, eval_line_at_g1, g2_frobenius_p,
+    g2_neg_frobenius_p2,
 };
 
 const LIMB_BITS: usize = 88;
@@ -3300,14 +3301,15 @@ fn alloc_bn254_proof(
 }
 
 /// Final pairing identity: `f_end * (M_const * w0^k) * c^(p^2) - c^p * c^(p^3) == 0`.
-fn enforce_bn254_final_identity(
+fn enforce_bn254_final_identity_parts(
     b: &mut BooleanRelationBuilder,
     f_end: &SymFq12,
     c: &SymFq12,
     k: u8,
-    pw: &Groth16PairingWitness,
+    m_const: Fq12,
+    w0: Fq12,
 ) {
-    let mw0_k_sym = fused_select_scaled_w0_pow(b, k, pw.m_const, pw.w0);
+    let mw0_k_sym = fused_select_scaled_w0_pow(b, k, m_const, w0);
     let f_mw = SymFq12::mul_fused(b, f_end, &mw0_k_sym);
 
     let c_p = SymFq12::frobenius_fused(b, c, 1);
@@ -3315,6 +3317,16 @@ fn enforce_bn254_final_identity(
     let c_p3 = SymFq12::frobenius_fused(b, c, 3);
 
     SymFq12::enforce_mul_eq_mul(b, &f_mw, &c_p2, &c_p, &c_p3);
+}
+
+fn enforce_bn254_final_identity(
+    b: &mut BooleanRelationBuilder,
+    f_end: &SymFq12,
+    c: &SymFq12,
+    k: u8,
+    pw: &Groth16PairingWitness,
+) {
+    enforce_bn254_final_identity_parts(b, f_end, c, k, pw.m_const, pw.w0);
 }
 
 fn build_bn254_verifier(
@@ -3335,6 +3347,38 @@ fn build_bn254_verifier(
         k_residue,
     };
     Ok((rel, witness, metrics))
+}
+
+/// Compile the **complete BN254 Groth16 optimal Ate pairing verifier `Relation<Fr>`** purely from
+/// `(vk, public_inputs)` — **without needing any Groth16 proof**.
+///
+/// The encryptor runs this to lock a Praxis WE / `ZVP2` ciphertext to a future proof; when the
+/// decryptor later produces a valid `pkg` for `(vk, public_inputs)` and compiles its witness via
+/// [`compile_fused_groth16_pairing_verifier`] (or [`compile_fused_groth16_pairing_verifier_in_params`]),
+/// the resulting `Relation<Fr>` is gate-for-gate identical and `rel.is_witness(&wit)` holds.
+pub fn compile_fused_groth16_relation_from_vk(
+    vk: &ark_groth16::VerifyingKey<ark_bn254::Bn254>,
+    public_inputs: &[Fr],
+    params: Option<&Params>,
+) -> Result<(Relation<Fr>, FullGroth16VerifierMetrics)> {
+    let (m_const, w0) = bn254_groth16_vk_constants(vk, public_inputs)?;
+    let dummy_a = ark_bn254::G1Affine::generator();
+    let dummy_b = ark_bn254::G2Affine::generator();
+    let dummy_c = ark_bn254::G1Affine::generator();
+    let (rel, _dummy_wit, metrics) = compile_fused_groth16_from_parts(
+        vk.delta_g2,
+        m_const,
+        w0,
+        dummy_a,
+        dummy_b,
+        dummy_c,
+        Fq12::one(),
+        Fq12::one(),
+        0,
+        params,
+        MillerLoopLayout::Forward,
+    )?;
+    Ok((rel, metrics))
 }
 
 fn compile_fused_groth16_core(
@@ -3362,11 +3406,59 @@ fn compile_fused_groth16_core(
         |l| eval_line_at_g1(l, a_pt),
         |l| Ok(eval_line_at_g1(l, neg_c_pt)),
     )?;
+    compile_fused_groth16_from_parts(
+        pkg.vk.delta_g2,
+        pw.m_const,
+        pw.w0,
+        pkg.proof.a,
+        pkg.proof.b,
+        pkg.proof.c,
+        c_w4,
+        c_inv_w4,
+        k_w4,
+        params,
+        layout,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn compile_fused_groth16_from_parts(
+    delta_g2: G2Affine,
+    m_const: Fq12,
+    w0: Fq12,
+    proof_a: ark_bn254::G1Affine,
+    proof_b: G2Affine,
+    proof_c: ark_bn254::G1Affine,
+    c_w4: Fq12,
+    c_inv_w4: Fq12,
+    k_w4: u8,
+    params: Option<&Params>,
+    layout: MillerLoopLayout,
+) -> Result<(Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics)> {
+    let naf4 = bn254_ate_naf4();
+    let delta_w4 = precompute_delta_w4_lines(delta_g2, &naf4);
     let mut b = BooleanRelationBuilder::new();
 
     // 1. Allocate proof (A, B, C) and enforce curve membership with zero-residual gates
-    let (a_sym, b_sym, c_sym) = alloc_bn254_proof(&mut b, pkg);
+    let a_sym = SymG1 {
+        x: SymFq::from_var(Fq90Var::alloc(&mut b, proof_a.x)),
+        y: SymFq::from_var(Fq90Var::alloc(&mut b, proof_a.y)),
+    };
+    fused_enforce_g1_on_curve(&mut b, &a_sym);
+
+    let b_sym = SymG2 {
+        x: SymFq2::alloc(&mut b, proof_b.x),
+        y: SymFq2::alloc(&mut b, proof_b.y),
+        value: proof_b,
+    };
+    fused_enforce_g2_on_curve(&mut b, &b_sym);
+
+    let c_sym = SymG1 {
+        x: SymFq::from_var(Fq90Var::alloc(&mut b, proof_c.x)),
+        y: SymFq::from_var(Fq90Var::alloc(&mut b, proof_c.y)),
+    };
+    fused_enforce_g1_on_curve(&mut b, &c_sym);
+
     let neg_c_sym = c_sym.neg();
     let neg_b_sym = b_sym.neg();
 
@@ -3497,7 +3589,7 @@ fn compile_fused_groth16_core(
     let f_end = SymFq12::mul_fused(&mut b, &f_1, &l_pair2);
 
     // 5. Final pairing identity: f_end * (M_const * w0^k) * c^(p^2) - c^p * c^(p^3) == 0
-    enforce_bn254_final_identity(&mut b, &f_end, &c_fq12, k_w4, &pw);
+    enforce_bn254_final_identity_parts(&mut b, &f_end, &c_fq12, k_w4, m_const, w0);
     build_bn254_verifier(b, params, naf4.len() - 1, k_w4)
 }
 

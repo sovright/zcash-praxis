@@ -8,6 +8,7 @@ description = "CLI for Zcash Ironwood Praxis witness encryption, Groth16 verifie
 [features]
 default = []
 gpu = ["praxis-core/gpu", "praxis-ironwood/gpu"]
+solana-rpc = ["praxis-ironwood/solana-rpc"]
 
 [[bin]]
 name = "zcash-praxis"
@@ -24,6 +25,7 @@ ark-groth16.workspace = true
 ark-r1cs-std.workspace = true
 ark-relations.workspace = true
 ark-snark.workspace = true
+blake3.workspace = true
 group.workspace = true
 pasta_curves.workspace = true
 rand.workspace = true

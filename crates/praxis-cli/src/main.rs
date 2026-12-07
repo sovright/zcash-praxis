@@ -50,15 +50,25 @@ use praxis_ironwood::{
     prove_full_ironwood_action_groth16, prove_ironwood_pallas_in_groth16,
     prove_trustless_ironwood_pay, prove_trustless_ironwood_swap, read_vwe_bundle,
     sample_arch_a_pairing_statement, sample_merchant_payment, sample_vwe_arch_a_statement,
+    solana_alpenglow::{
+        AlpenglowEpochValset, AlpenglowFinalityStatement, RedPallasAdaptorPreSig, SolanaEscrowPda,
+        SolanaEscrowState, complete_redpallas_adaptor_sig, frost_2of2_adaptor_presign,
+        frost_2of2_keygen, initialize_solana_escrow, run_solana_alpenglow_demo,
+        sign_solana_escrow_claim, solana_flow_a_lock, verify_and_claim_solana_escrow,
+        verify_redpallas_adaptor_presig, verify_redpallas_sig,
+    },
     spend_auth_g, verify_payment_and_issue_unlock, verify_vwe_bundle_before_paying,
     write_vwe_bundle,
     zk_poce::{
-        AdaptorCurve, AdaptorCurveId, Secp256k1Curve, Secp256k1Fr, ZVP2_MAGIC,
-        claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve, create_zkpoce_bundle,
-        create_zkpoce_bundle_with_curve, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
+        AdaptorCurve, AdaptorCurveId, Ed25519Curve, Ed25519Fr, PallasSpendAuthCurve,
+        Secp256k1Curve, Secp256k1Fr, ZVP2_MAGIC, ZkPoceKdfMode, claim_zkpoce_adaptor_secret,
+        claim_zkpoce_adaptor_secret_with_curve, claim_zkpoce_stream_with_curve,
+        create_zkpoce_bundle, create_zkpoce_bundle_with_curve,
+        create_zkpoce_bundle_with_curve_and_kdf, ed25519_from_rfc8032_compressed,
+        ed25519_to_rfc8032_compressed, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
         secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed,
         secp256k1_to_sec1_compressed, verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve,
-        write_zkpoce_bundle,
+        verify_zkpoce_stream_with_curve, write_zkpoce_bundle,
     },
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
@@ -112,10 +122,19 @@ CORE COMMANDS:
                              Prove real BLS12-377 Groth16, compile zero-CRT native Fr_BW6_761
                              Relation, strictly assign witness, & run ZCPX v2 streaming WE roundtrip
     groth16-bls12-377        Alias for bw6-demo
+    solana-alpenglow-demo [--kdf <blake3|poseidon>] [--json]
+                             Run end-to-end Zcash <-> Solana Alpenglow (SIMD-0326) atomic swaps:
+                             Flow A (scriptless RedPallas adaptor + Alpenglow Groth16) &
+                             Flow B (Secp256k1/Ed25519 Solana Escrow) + 5 adversarial checks
+    solana-swap-lock   --out <SWAP.zvp2> --out-meta <META.json> --out-witness <WIT.json>
+                       [--flow <a|b>] [--adaptor-curve <pallas|secp256k1|ed25519>] [--amount <U64>] [--seed <U64>] [--json]
+    solana-swap-verify --in <SWAP.zvp2> --meta <META.json> [--json]
+    solana-swap-claim  --in <SWAP.zvp2> --meta <META.json> --witness <WIT.json> [--json]
+    solana-rpc-info    --solana-rpc-url <URL> [--json]  (requires --features solana-rpc)
 
 SINGLE-CIPHERTEXT ZK-POCE (PRE-PAYMENT BUYER VERIFICATION, ZVP2 k=1):
     zkpoce-lock   --out <SWAP.zvp2> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
-                  [--seed <U64>] [--adaptor-curve <pallas|secp256k1>] [--json]
+                  [--seed <U64>] [--adaptor-curve <pallas|secp256k1|ed25519>] [--json]
     zkpoce-verify --in <SWAP.zvp2> [--expected-y <HEX>]
                   [--adaptor-curve <pallas|secp256k1>] [--json]
     zkpoce-claim  --in <SWAP.zvp2> --witness <WIT.json> [--json]
@@ -3391,10 +3410,584 @@ fn cmd_vwe_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> 
 // Single-Ciphertext zk-PoCE (ZVP2, k=1) CLI Commands
 // ---------------------------------------------------------------------------
 
+fn cmd_solana_alpenglow_demo(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut kdf_mode = ZkPoceKdfMode::PoseidonV2;
+    let mut json_out = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--kdf" => {
+                let s = req_opt(args.next(), "--kdf")?;
+                kdf_mode = match s.as_str() {
+                    "blake3" => ZkPoceKdfMode::Blake3V1,
+                    "poseidon" => ZkPoceKdfMode::PoseidonV2,
+                    other => {
+                        return Err(format!(
+                            "invalid --kdf '{other}': expected 'blake3' or 'poseidon'"
+                        ));
+                    }
+                };
+            }
+            "--json" => json_out = true,
+            other => {
+                return Err(format!(
+                    "unknown option '{other}' for solana-alpenglow-demo"
+                ));
+            }
+        }
+    }
+
+    let rep = run_solana_alpenglow_demo(kdf_mode)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| format!("serialize report: {e}"))?
+        );
+    } else {
+        println!("=== Zcash <-> Solana Alpenglow (SIMD-0326) Praxis VWE Swap Demo ===");
+        println!("Flow A (Post-Alpenglow Scriptless RedPallas <-> Plain Solana):");
+        println!(
+            "  Alpenglow Groth16 : {} R1CS constraints ({:.1} ms prove)",
+            rep.flow_a_alpenglow_constraints, rep.flow_a_alpenglow_prove_ms
+        );
+        println!(
+            "  ZVP2 Lock / Vfy / Claim: {:.1} ms / {:.1} ms / {:.1} ms  (RedPallas sig verified: {})",
+            rep.flow_a_lock_ms,
+            rep.flow_a_verify_ms,
+            rep.flow_a_claim_ms,
+            rep.flow_a_redpallas_verified
+        );
+        println!("Flow B (Solana Escrow <-> Plain Shielded ZEC):");
+        println!(
+            "  Secp256k1 Lock / Vfy / Claim: {:.1} ms / {:.1} ms / {:.1} ms",
+            rep.flow_b_secp256k1_lock_ms,
+            rep.flow_b_secp256k1_verify_ms,
+            rep.flow_b_secp256k1_claim_ms
+        );
+        println!(
+            "  Ed25519   Lock / Vfy / Claim: {:.1} ms / {:.1} ms / {:.1} ms",
+            rep.flow_b_ed25519_lock_ms, rep.flow_b_ed25519_verify_ms, rep.flow_b_ed25519_claim_ms
+        );
+        println!(
+            "Adversarial checks caught: {}/{}",
+            rep.adversarial_checks_passed, rep.adversarial_checks_total
+        );
+    }
+    if !rep.flow_a_redpallas_verified
+        || rep.adversarial_checks_passed != rep.adversarial_checks_total
+    {
+        return Err("solana-alpenglow-demo failed verification checks".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SolanaSwapMetaJson {
+    flow: String,
+    adaptor_curve: AdaptorCurveId,
+    adaptor_pub_y_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alpenglow_statement: Option<AlpenglowFinalityStatement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_rk_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_sighash_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presig_r_base_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presig_s_tilde_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    n_lock_time: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escrow_pda: Option<SolanaEscrowPda>,
+}
+
+fn cmd_solana_swap_lock(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut out_path = None;
+    let mut out_meta = None;
+    let mut out_wit = None;
+    let mut flow = "a".to_string();
+    let mut curve_opt: Option<AdaptorCurveId> = None;
+    let mut amount: u64 = 500_000_000;
+    let mut seed: u64 = 2026;
+    let mut json_out = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => out_path = Some(req_opt(args.next(), "--out")?),
+            "--out-meta" => out_meta = Some(req_opt(args.next(), "--out-meta")?),
+            "--out-witness" => out_wit = Some(req_opt(args.next(), "--out-witness")?),
+            "--flow" => flow = req_opt(args.next(), "--flow")?.to_ascii_lowercase(),
+            "--adaptor-curve" => {
+                curve_opt = Some(parse_adaptor_curve(&req_opt(
+                    args.next(),
+                    "--adaptor-curve",
+                )?)?)
+            }
+            "--amount" => {
+                amount = req_opt(args.next(), "--amount")?
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --amount: {e}"))?;
+            }
+            "--seed" => {
+                seed = req_opt(args.next(), "--seed")?
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for solana-swap-lock")),
+        }
+    }
+
+    let out_path = req_opt(out_path, "--out")?;
+    let out_meta = req_opt(out_meta, "--out-meta")?;
+    let out_wit = req_opt(out_wit, "--out-witness")?;
+    let t0 = Instant::now();
+    let mut rng = StdRng::seed_from_u64(seed);
+
+    let (bundle, meta, wit) = match flow.as_str() {
+        "a" => {
+            if let Some(c) = curve_opt
+                && c != AdaptorCurveId::PallasSpendAuth
+            {
+                return Err("Flow A requires --adaptor-curve pallas".into());
+            }
+            let valset = AlpenglowEpochValset::sample(742);
+            let alice_sol = *blake3::hash(b"alice-solana-pubkey").as_bytes();
+            let mint = *blake3::hash(b"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v").as_bytes();
+            let swap_id = *blake3::hash(&seed.to_le_bytes()).as_bytes();
+            let stmt = AlpenglowFinalityStatement::new(
+                &valset,
+                alice_sol,
+                mint,
+                amount,
+                320_000_000,
+                swap_id,
+            );
+            let keys = frost_2of2_keygen(&mut rng);
+            let spend_sighash = *blake3::hash(b"zcash-orchard-2of2-spend-sighash").as_bytes();
+            let (lock, arch_a_wit) = solana_flow_a_lock(
+                keys.sk_alice + keys.sk_bob,
+                &valset,
+                stmt.clone(),
+                spend_sighash,
+                2_900_000,
+                ZkPoceKdfMode::PoseidonV2,
+                &mut rng,
+            )?;
+            let frost_presig = frost_2of2_adaptor_presign(
+                &keys,
+                lock.presig.y_adaptor,
+                &spend_sighash,
+                2_900_000,
+                &mut rng,
+            );
+            let s_tilde_bytes = PallasSpendAuthCurve::scalar_to_le_bytes(&frost_presig.s_tilde);
+            let meta = SolanaSwapMetaJson {
+                flow: "a".to_string(),
+                adaptor_curve: AdaptorCurveId::PallasSpendAuth,
+                adaptor_pub_y_hex: lock.bundle.header.adaptor_pub_y_hex.clone(),
+                alpenglow_statement: Some(stmt),
+                group_rk_hex: Some(pallas_point_to_hex(&keys.group_rk)),
+                spend_sighash_hex: Some(encode_hex(&spend_sighash)),
+                presig_r_base_hex: Some(pallas_point_to_hex(&frost_presig.r_base)),
+                presig_s_tilde_hex: Some(encode_hex(&s_tilde_bytes)),
+                n_lock_time: Some(frost_presig.n_lock_time),
+                escrow_pda: None,
+            };
+            (lock.bundle, meta, arch_a_wit)
+        }
+        "b" => {
+            let curve = curve_opt.unwrap_or(AdaptorCurveId::Ed25519);
+            let alice_sol = *blake3::hash(b"alice-solana-pubkey").as_bytes();
+            let bob_sol = *blake3::hash(b"bob-solana-pubkey").as_bytes();
+            let mint = *blake3::hash(b"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v").as_bytes();
+            let escrow_id = *blake3::hash(&seed.to_le_bytes()).as_bytes();
+            let action = FullIronwoodActionWitness::sample(seed, 120_000_000, 45_000_000, true);
+            let action_pub = action
+                .derive_public(true, true)
+                .ok_or_else(|| "failed to derive Ironwood Action public inputs".to_string())?;
+            let (manifest, arch_a_wit) = sample_vwe_arch_a_statement(
+                &action_pub,
+                "Zcash Ironwood -> Solana Escrow Flow B swap",
+            );
+            let (bundle, escrow) = match curve {
+                AdaptorCurveId::Secp256k1 => {
+                    let s = Secp256k1Curve::random_scalar(&mut rng);
+                    let y = Secp256k1Curve::generator_mul(&s);
+                    let e = initialize_solana_escrow::<Secp256k1Curve>(
+                        escrow_id,
+                        alice_sol,
+                        bob_sol,
+                        mint,
+                        amount,
+                        &y,
+                        1_800_000_000,
+                    )?;
+                    let b = create_zkpoce_bundle_with_curve_and_kdf::<Secp256k1Curve, _>(
+                        &manifest,
+                        s,
+                        ZkPoceKdfMode::PoseidonV2,
+                        &mut rng,
+                    )?;
+                    (b, e)
+                }
+                AdaptorCurveId::Ed25519 => {
+                    let s = Ed25519Curve::random_scalar(&mut rng);
+                    let y = Ed25519Curve::generator_mul(&s);
+                    let e = initialize_solana_escrow::<Ed25519Curve>(
+                        escrow_id,
+                        alice_sol,
+                        bob_sol,
+                        mint,
+                        amount,
+                        &y,
+                        1_800_000_000,
+                    )?;
+                    let b = create_zkpoce_bundle_with_curve_and_kdf::<Ed25519Curve, _>(
+                        &manifest,
+                        s,
+                        ZkPoceKdfMode::PoseidonV2,
+                        &mut rng,
+                    )?;
+                    (b, e)
+                }
+                AdaptorCurveId::PallasSpendAuth => {
+                    return Err("Flow B requires --adaptor-curve secp256k1 or ed25519".into());
+                }
+            };
+            let meta = SolanaSwapMetaJson {
+                flow: "b".to_string(),
+                adaptor_curve: curve,
+                adaptor_pub_y_hex: bundle.header.adaptor_pub_y_hex.clone(),
+                alpenglow_statement: None,
+                group_rk_hex: None,
+                spend_sighash_hex: None,
+                presig_r_base_hex: None,
+                presig_s_tilde_hex: None,
+                n_lock_time: None,
+                escrow_pda: Some(escrow),
+            };
+            (bundle, meta, arch_a_wit)
+        }
+        other => return Err(format!("invalid --flow '{other}': expected 'a' or 'b'")),
+    };
+
+    {
+        let f =
+            File::create(&out_path).map_err(|e| format!("failed to create '{out_path}': {e}"))?;
+        let mut w = BufWriter::new(f);
+        write_zkpoce_bundle(&mut w, &bundle)?;
+    }
+    fs::write(
+        &out_meta,
+        serde_json::to_string_pretty(&meta).map_err(|e| format!("serialize meta: {e}"))?,
+    )
+    .map_err(|e| format!("write '{out_meta}': {e}"))?;
+    fs::write(
+        &out_wit,
+        serde_json::to_string_pretty(&ArchAWitnessJson::from(&wit))
+            .map_err(|e| format!("serialize witness: {e}"))?,
+    )
+    .map_err(|e| format!("write '{out_wit}': {e}"))?;
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "locked",
+                "flow": meta.flow,
+                "adaptor_curve": adaptor_curve_label(meta.adaptor_curve),
+                "adaptor_pub_y_hex": meta.adaptor_pub_y_hex,
+                "zvp2_path": out_path,
+                "meta_path": out_meta,
+                "elapsed_ms": elapsed_ms,
+            })
+        );
+    } else {
+        println!(
+            "Locked Solana swap (flow={}, curve={}, {:.1} ms) -> {}, {}",
+            meta.flow,
+            adaptor_curve_label(meta.adaptor_curve),
+            elapsed_ms,
+            out_path,
+            out_meta
+        );
+    }
+    Ok(())
+}
+
+fn cmd_solana_swap_verify(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut meta_path = None;
+    let mut json_out = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = Some(req_opt(args.next(), "--in")?),
+            "--meta" => meta_path = Some(req_opt(args.next(), "--meta")?),
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for solana-swap-verify")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let meta_path = req_opt(meta_path, "--meta")?;
+    let t0 = Instant::now();
+    let meta: SolanaSwapMetaJson = serde_json::from_str(
+        &fs::read_to_string(&meta_path).map_err(|e| format!("read '{meta_path}': {e}"))?,
+    )
+    .map_err(|e| format!("parse meta: {e}"))?;
+
+    let mut f = File::open(&in_path).map_err(|e| format!("open '{in_path}': {e}"))?;
+    let report = match meta.adaptor_curve {
+        AdaptorCurveId::PallasSpendAuth => {
+            let y_pt = pallas_point_from_hex(&meta.adaptor_pub_y_hex)?;
+            let rk = pallas_point_from_hex(
+                meta.group_rk_hex
+                    .as_deref()
+                    .ok_or("missing group_rk_hex in Flow A meta")?,
+            )?;
+            let r_base = pallas_point_from_hex(
+                meta.presig_r_base_hex
+                    .as_deref()
+                    .ok_or("missing presig_r_base_hex in Flow A meta")?,
+            )?;
+            let s_tilde_vec = decode_hex_vec(
+                meta.presig_s_tilde_hex
+                    .as_deref()
+                    .ok_or("missing presig_s_tilde_hex in Flow A meta")?,
+                "presig_s_tilde_hex",
+            )?;
+            let s_tilde_arr: [u8; 32] = s_tilde_vec
+                .try_into()
+                .map_err(|_| "presig_s_tilde_hex must be 32 bytes".to_string())?;
+            let s_tilde = PallasSpendAuthCurve::scalar_from_le_bytes_strict(&s_tilde_arr)?;
+            let sighash = decode_hex_vec(
+                meta.spend_sighash_hex
+                    .as_deref()
+                    .ok_or("missing spend_sighash_hex in Flow A meta")?,
+                "spend_sighash_hex",
+            )?;
+            let presig = RedPallasAdaptorPreSig {
+                r_base,
+                y_adaptor: y_pt,
+                s_tilde,
+                n_lock_time: meta.n_lock_time.unwrap_or(0),
+            };
+            if !verify_redpallas_adaptor_presig(&rk, &presig, &sighash) {
+                return Err("Flow A RedPallas FROST adaptor pre-signature invalid".into());
+            }
+            verify_zkpoce_stream_with_curve::<PallasSpendAuthCurve, _>(&mut f, Some(&y_pt))?
+        }
+        AdaptorCurveId::Secp256k1 => {
+            let escrow = meta
+                .escrow_pda
+                .as_ref()
+                .ok_or("missing escrow_pda in Flow B meta")?;
+            if escrow.state != SolanaEscrowState::Locked {
+                return Err("Solana escrow PDA is not in Locked state".into());
+            }
+            let y_pt = secp256k1_from_sec1_compressed(&escrow.adaptor_pub_y_bytes)?;
+            verify_zkpoce_stream_with_curve::<Secp256k1Curve, _>(&mut f, Some(&y_pt))?
+        }
+        AdaptorCurveId::Ed25519 => {
+            let escrow = meta
+                .escrow_pda
+                .as_ref()
+                .ok_or("missing escrow_pda in Flow B meta")?;
+            if escrow.state != SolanaEscrowState::Locked {
+                return Err("Solana escrow PDA is not in Locked state".into());
+            }
+            let y_pt = ed25519_from_rfc8032_compressed(&escrow.adaptor_pub_y_bytes)?;
+            verify_zkpoce_stream_with_curve::<Ed25519Curve, _>(&mut f, Some(&y_pt))?
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "verified",
+                "flow": meta.flow,
+                "adaptor_curve": adaptor_curve_label(meta.adaptor_curve),
+                "soundness_bits": report.soundness_bits,
+                "ct_bytes": report.ct_bytes,
+                "elapsed_ms": elapsed_ms,
+            })
+        );
+    } else {
+        println!(
+            "Pre-payment VERIFIED (flow={}, curve={}, streaming ZVP2, {:.1} ms)",
+            meta.flow,
+            adaptor_curve_label(meta.adaptor_curve),
+            elapsed_ms
+        );
+    }
+    Ok(())
+}
+
+fn cmd_solana_swap_claim(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut in_path = None;
+    let mut meta_path = None;
+    let mut wit_path = None;
+    let mut json_out = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--in" => in_path = Some(req_opt(args.next(), "--in")?),
+            "--meta" => meta_path = Some(req_opt(args.next(), "--meta")?),
+            "--witness" => wit_path = Some(req_opt(args.next(), "--witness")?),
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for solana-swap-claim")),
+        }
+    }
+    let in_path = req_opt(in_path, "--in")?;
+    let meta_path = req_opt(meta_path, "--meta")?;
+    let wit_path = req_opt(wit_path, "--witness")?;
+    let t0 = Instant::now();
+
+    let meta: SolanaSwapMetaJson = serde_json::from_str(
+        &fs::read_to_string(&meta_path).map_err(|e| format!("read '{meta_path}': {e}"))?,
+    )
+    .map_err(|e| format!("parse meta: {e}"))?;
+    let wit_j: ArchAWitnessJson = serde_json::from_str(
+        &fs::read_to_string(&wit_path).map_err(|e| format!("read '{wit_path}': {e}"))?,
+    )
+    .map_err(|e| format!("parse witness: {e}"))?;
+    let wit = ArchAPairingWitness::try_from(&wit_j)?;
+    let mut f = File::open(&in_path).map_err(|e| format!("open '{in_path}': {e}"))?;
+    let mut rng = StdRng::seed_from_u64(0xC1A1_0001);
+
+    let outcome = match meta.adaptor_curve {
+        AdaptorCurveId::PallasSpendAuth => {
+            let s = claim_zkpoce_stream_with_curve::<PallasSpendAuthCurve, _>(&mut f, &wit)?;
+            let y_pt = pallas_point_from_hex(&meta.adaptor_pub_y_hex)?;
+            let rk =
+                pallas_point_from_hex(meta.group_rk_hex.as_deref().ok_or("missing group_rk_hex")?)?;
+            let r_base = pallas_point_from_hex(
+                meta.presig_r_base_hex
+                    .as_deref()
+                    .ok_or("missing presig_r_base_hex")?,
+            )?;
+            let s_tilde_arr: [u8; 32] = decode_hex_vec(
+                meta.presig_s_tilde_hex
+                    .as_deref()
+                    .ok_or("missing presig_s_tilde_hex")?,
+                "presig_s_tilde_hex",
+            )?
+            .try_into()
+            .map_err(|_| "presig_s_tilde_hex must be 32 bytes".to_string())?;
+            let presig = RedPallasAdaptorPreSig {
+                r_base,
+                y_adaptor: y_pt,
+                s_tilde: PallasSpendAuthCurve::scalar_from_le_bytes_strict(&s_tilde_arr)?,
+                n_lock_time: meta.n_lock_time.unwrap_or(0),
+            };
+            let sighash = decode_hex_vec(
+                meta.spend_sighash_hex
+                    .as_deref()
+                    .ok_or("missing spend_sighash_hex")?,
+                "spend_sighash_hex",
+            )?;
+            let sig = complete_redpallas_adaptor_sig(&presig, s)?;
+            if !verify_redpallas_sig(&rk, &sig, &sighash) {
+                return Err("completed RedPallas signature invalid".into());
+            }
+            "redpallas_sig_completed_and_verified"
+        }
+        AdaptorCurveId::Secp256k1 => {
+            let s = claim_zkpoce_stream_with_curve::<Secp256k1Curve, _>(&mut f, &wit)?;
+            let mut escrow = meta.escrow_pda.clone().ok_or("missing escrow_pda")?;
+            let bob = escrow.bob_pubkey;
+            let sig = sign_solana_escrow_claim::<Secp256k1Curve, _>(
+                &escrow.escrow_id,
+                &bob,
+                &s,
+                &mut rng,
+            )?;
+            verify_and_claim_solana_escrow::<Secp256k1Curve>(&mut escrow, &bob, &sig)?;
+            "solana_escrow_secp256k1_claimed"
+        }
+        AdaptorCurveId::Ed25519 => {
+            let s = claim_zkpoce_stream_with_curve::<Ed25519Curve, _>(&mut f, &wit)?;
+            let mut escrow = meta.escrow_pda.clone().ok_or("missing escrow_pda")?;
+            let bob = escrow.bob_pubkey;
+            let sig =
+                sign_solana_escrow_claim::<Ed25519Curve, _>(&escrow.escrow_id, &bob, &s, &mut rng)?;
+            verify_and_claim_solana_escrow::<Ed25519Curve>(&mut escrow, &bob, &sig)?;
+            "solana_escrow_ed25519_claimed"
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "claimed",
+                "flow": meta.flow,
+                "adaptor_curve": adaptor_curve_label(meta.adaptor_curve),
+                "outcome": outcome,
+                "elapsed_ms": elapsed_ms,
+            })
+        );
+    } else {
+        println!(
+            "CLAIMED trustlessly ({outcome}, flow={}, curve={}, {:.1} ms)",
+            meta.flow,
+            adaptor_curve_label(meta.adaptor_curve),
+            elapsed_ms
+        );
+    }
+    Ok(())
+}
+
+fn cmd_solana_rpc_info(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+    let mut rpc_url = "https://api.devnet.solana.com".to_string();
+    let mut json_out = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--solana-rpc-url" => rpc_url = req_opt(args.next(), "--solana-rpc-url")?,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown option '{other}' for solana-rpc-info")),
+        }
+    }
+    #[cfg(feature = "solana-rpc")]
+    {
+        let client = praxis_ironwood::SolanaLiveClient::connect(&rpc_url);
+        let slot = client.get_finalized_slot()?;
+        let (epoch, slot_index) = client.get_epoch_info()?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "rpc_url": rpc_url,
+                    "finalized_slot": slot,
+                    "epoch": epoch,
+                    "slot_index": slot_index,
+                })
+            );
+        } else {
+            println!("Solana RPC: {rpc_url}");
+            println!("  Finalized slot : {slot}");
+            println!("  Epoch / index  : {epoch} / {slot_index}");
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "solana-rpc"))]
+    {
+        let _ = (rpc_url, json_out);
+        Err(
+            "solana-rpc-info requires building with `--features solana-rpc` (e.g. `cargo run --release --features solana-rpc --bin zcash-praxis -- solana-rpc-info`)"
+                .into(),
+        )
+    }
+}
+
 fn adaptor_curve_label(curve: AdaptorCurveId) -> &'static str {
     match curve {
         AdaptorCurveId::PallasSpendAuth => "pallas-spend-auth",
         AdaptorCurveId::Secp256k1 => Secp256k1Curve::CURVE_NAME,
+        AdaptorCurveId::Ed25519 => Ed25519Curve::CURVE_NAME,
     }
 }
 
@@ -3402,8 +3995,9 @@ fn parse_adaptor_curve(s: &str) -> Result<AdaptorCurveId, String> {
     match s {
         "pallas" | "pallas-spend-auth" => Ok(AdaptorCurveId::PallasSpendAuth),
         "secp256k1" => Ok(AdaptorCurveId::Secp256k1),
+        "ed25519" => Ok(AdaptorCurveId::Ed25519),
         other => Err(format!(
-            "invalid --adaptor-curve '{other}': expected 'pallas' or 'secp256k1'"
+            "invalid --adaptor-curve '{other}': expected 'pallas', 'secp256k1', or 'ed25519'"
         )),
     }
 }
@@ -3480,6 +4074,17 @@ fn cmd_zkpoce_lock(args: &mut impl Iterator<Item = String>) -> Result<(), String
             let sec1_hex = encode_hex(&secp256k1_to_sec1_compressed(&expected_y)?);
             let evm_hex = encode_hex(&secp256k1_to_evm_uncompressed(&expected_y)?);
             (b, sec1_hex, Some(evm_hex))
+        }
+        AdaptorCurveId::Ed25519 => {
+            let adaptor_secret = Ed25519Fr::from(raw_secret_seed);
+            let expected_y = Ed25519Curve::generator_mul(&adaptor_secret);
+            let b = create_zkpoce_bundle_with_curve::<Ed25519Curve, _>(
+                &manifest,
+                adaptor_secret,
+                &mut rng,
+            )?;
+            let rfc8032_hex = encode_hex(&ed25519_to_rfc8032_compressed(&expected_y)?);
+            (b, rfc8032_hex, None)
         }
     };
 
@@ -3618,6 +4223,17 @@ fn cmd_zkpoce_verify(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
             };
             verify_zkpoce_bundle_with_curve::<Secp256k1Curve>(&bundle, expected_y.as_ref())?
         }
+        AdaptorCurveId::Ed25519 => {
+            let expected_y = match expected_y_hex {
+                Some(hex) => {
+                    validate_strict_hex(&hex, "--expected-y", Some(32))?;
+                    let bytes = decode_hex_vec(&hex, "--expected-y")?;
+                    Some(ed25519_from_rfc8032_compressed(&bytes)?)
+                }
+                None => None,
+            };
+            verify_zkpoce_bundle_with_curve::<Ed25519Curve>(&bundle, expected_y.as_ref())?
+        }
     };
 
     let elapsed = t0.elapsed();
@@ -3722,6 +4338,19 @@ fn cmd_zkpoce_claim(args: &mut impl Iterator<Item = String>) -> Result<(), Strin
             let y_sec1 = encode_hex(&secp256k1_to_sec1_compressed(&pub_y)?);
             let y_evm = encode_hex(&secp256k1_to_evm_uncompressed(&pub_y)?);
             (s_hex, y_sec1, Some(y_evm))
+        }
+        AdaptorCurveId::Ed25519 => {
+            let secret_s = claim_zkpoce_adaptor_secret_with_curve::<Ed25519Curve>(&bundle, &wit)?;
+            let pub_y = Ed25519Curve::generator_mul(&secret_s);
+            let header_y_bytes =
+                decode_hex_vec(&bundle.header.adaptor_pub_y_hex, "header adaptor_pub_y_hex")?;
+            let expected_y = ed25519_from_rfc8032_compressed(&header_y_bytes)?;
+            if pub_y != expected_y {
+                return Err("recovered Ed25519 secret does not satisfy s * G == Y".into());
+            }
+            let s_hex = encode_hex(&Ed25519Curve::scalar_to_le_bytes(&secret_s));
+            let y_ed = encode_hex(&ed25519_to_rfc8032_compressed(&pub_y)?);
+            (s_hex, y_ed, None)
         }
     };
 
@@ -4434,6 +5063,11 @@ fn main() -> ExitCode {
             "zkpoce-claim" => cmd_zkpoce_claim(&mut args),
             "zkpoce-demo" => cmd_zkpoce_demo(&mut args),
             "bw6-demo" | "groth16-bls12-377" => cmd_bw6_demo(&mut args),
+            "solana-alpenglow-demo" => cmd_solana_alpenglow_demo(&mut args),
+            "solana-swap-lock" => cmd_solana_swap_lock(&mut args),
+            "solana-swap-verify" => cmd_solana_swap_verify(&mut args),
+            "solana-swap-claim" => cmd_solana_swap_claim(&mut args),
+            "solana-rpc-info" => cmd_solana_rpc_info(&mut args),
             "market-list" => cmd_market_list(&mut args),
             "market-buy" => cmd_market_buy(&mut args, global_rpc),
             "market-settle" => cmd_market_settle(&mut args, global_rpc),
