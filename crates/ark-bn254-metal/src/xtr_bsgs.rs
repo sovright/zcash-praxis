@@ -220,10 +220,10 @@ impl XtrBabyTable {
         let per_chunk: Vec<Vec<Vec<(u64, u32)>>> = (0..n_chunks)
             .into_par_iter()
             .map(|cid| {
-                let start = cid * chunk_len;
+                let start = (cid * chunk_len).min(baby_fps.len());
                 let end = (start + chunk_len).min(baby_fps.len());
                 let mut local: Vec<Vec<(u64, u32)>> = (0..Self::NUM_BUCKETS)
-                    .map(|_| Vec::with_capacity((end.saturating_sub(start)) / Self::NUM_BUCKETS + 8))
+                    .map(|_| Vec::with_capacity((end - start) / Self::NUM_BUCKETS + 8))
                     .collect();
                 for (offset, &fp) in baby_fps[start..end].iter().enumerate() {
                     let b = (fp >> 56) as usize;
@@ -295,12 +295,7 @@ fn verify_candidate(target: &Fq12, base: &Fq12, max_abs: u128, t: i128) -> bool 
 }
 
 /// CPU XTR-trace BSGS (used for small bounds and as deterministic fallback when GPU is disabled).
-fn find_t_xtr_bsgs_cpu(
-    target: &Fq12,
-    base: &Fq12,
-    max_abs: u128,
-    m_baby: usize,
-) -> Option<i128> {
+fn find_t_xtr_bsgs_cpu(target: &Fq12, base: &Fq12, max_abs: u128, m_baby: usize) -> Option<i128> {
     let baby_count = m_baby + 1;
     let base_coeffs = xtr_charpoly_coeffs(*base);
 
@@ -348,7 +343,17 @@ fn find_t_xtr_bsgs_cpu(
     };
 
     let table = XtrBabyTable::from_fps(&baby_fps);
+    search_giant_steps_with_table(target, base, max_abs, m_baby, &table)
+}
 
+fn search_giant_steps_with_table(
+    target: &Fq12,
+    base: &Fq12,
+    max_abs: u128,
+    m_baby: usize,
+    table: &XtrBabyTable,
+) -> Option<i128> {
+    let n_threads = rayon::current_num_threads().max(1);
     // Giant steps: stride S = 2*M + 1, outward from k = 0.
     let stride = (2u128 * (m_baby as u128)) + 1;
     let max_k = max_abs.div_ceil(stride) + 1;
@@ -562,7 +567,7 @@ fn find_t_xtr_bsgs_gpu(
     let mut wave: u64 = 0;
     while wave_step_base < total_steps_per_lane {
         let emit_initial = wave == 0;
-        let (hits, _overflowed) = metal.step_xtr_giant_session(&session, emit_initial)?;
+        let (hits, overflowed) = metal.step_xtr_giant_session(&session, emit_initial)?;
         for h in hits {
             let l = (h.lane_id / 2) as u128;
             let is_neg = (h.lane_id & 1) == 1;
@@ -593,6 +598,11 @@ fn find_t_xtr_bsgs_gpu(
                 return Some(Some(t));
             }
         }
+        if overflowed {
+            // Hit buffer saturated (e.g., very high PRAXIS_BSGS_MAX_BABY_BITS): fall back to
+            // exact CPU giant steps so no valid candidate is ever dropped.
+            return None;
+        }
         wave_step_base += steps_per_dispatch as u128;
         wave += 1;
     }
@@ -619,13 +629,8 @@ unsafe impl Sync for XtrBabyPrecomp {}
 impl XtrBabyPrecomp {
     /// Build the XTR baby-step table for `(base, max_abs)`. Returns `None` if `base` is
     /// trivial, not unitary, or `max_abs` exceeds the BSGS regime (`> 2^62`).
-    pub fn build(
-        backend: &GpuBackend,
-        base: &PairingOutput<Bn254>,
-        max_abs: u128,
-    ) -> Option<Self> {
-        if base.0.is_one() || max_abs == 0 || max_abs > (1u128 << 62) || !is_unitary_fq12(&base.0)
-        {
+    pub fn build(backend: &GpuBackend, base: &PairingOutput<Bn254>, max_abs: u128) -> Option<Self> {
+        if base.0.is_one() || max_abs == 0 || max_abs > (1u128 << 62) || !is_unitary_fq12(&base.0) {
             return None;
         }
         let max_m = 1usize << max_baby_bits();
@@ -829,10 +834,13 @@ impl XtrBabyPrecomp {
             ) {
                 let mut wave_step_base: u128 = 0;
                 let mut wave: u64 = 0;
+                let mut gpu_complete = true;
                 while wave_step_base < total_steps_per_lane {
                     let emit_initial = wave == 0;
-                    let Some((hits, _)) = ctx.metal.step_xtr_giant_session(&session, emit_initial)
+                    let Some((hits, overflowed)) =
+                        ctx.metal.step_xtr_giant_session(&session, emit_initial)
                     else {
+                        gpu_complete = false;
                         break;
                     };
                     for h in hits {
@@ -865,18 +873,24 @@ impl XtrBabyPrecomp {
                             return Some(t);
                         }
                     }
+                    if overflowed {
+                        gpu_complete = false;
+                        break;
+                    }
                     wave_step_base += steps_per_dispatch as u128;
                     wave += 1;
                 }
-                return None;
+                if gpu_complete {
+                    return None;
+                }
             }
         }
 
         #[cfg(not(target_os = "macos"))]
         let _ = backend;
 
-        // CPU giant-step fallback using the already-built table
-        find_t_xtr_bsgs_cpu(target_fq, base_fq, max_abs, m_baby)
+        // CPU giant-step fallback reusing `&self.table` directly (no table rebuild).
+        search_giant_steps_with_table(target_fq, base_fq, max_abs, m_baby, table)
     }
 }
 
@@ -932,7 +946,8 @@ mod tests {
 
     fn sample_gt_base(seed: u64) -> PairingOutput<Bn254> {
         let a = (G1Affine::generator() * Fr::from(seed)).into_affine();
-        let b = (G2Affine::generator() * Fr::from(seed.wrapping_mul(7).wrapping_add(3))).into_affine();
+        let b =
+            (G2Affine::generator() * Fr::from(seed.wrapping_mul(7).wrapping_add(3))).into_affine();
         Bn254::pairing(a, b)
     }
 

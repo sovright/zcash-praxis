@@ -7,8 +7,9 @@
 
 use ark_bn254::{Fr, G1Affine, G1Projective};
 use ark_ec::VariableBaseMSM;
+use ark_ff::Zero;
 #[cfg(target_os = "macos")]
-use ark_ff::{AdditiveGroup, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, PrimeField};
 #[cfg(target_os = "macos")]
 use rayon::prelude::*;
 
@@ -129,7 +130,11 @@ fn msm_g1_gpu(
     }
     flat_offsets.push(base_off);
 
-    let gpu_pts: Vec<GpuG1Affine> = pts.par_iter().copied().map(GpuG1Affine::from_affine).collect();
+    let gpu_pts: Vec<GpuG1Affine> = pts
+        .par_iter()
+        .copied()
+        .map(GpuG1Affine::from_affine)
+        .collect();
     let gpu_buckets =
         metal.g1_msm_buckets(&gpu_pts, &flat_entries, &flat_offsets, TOTAL_BUCKETS)?;
 
@@ -195,7 +200,13 @@ mod tests {
 
         let n = 4096usize;
         let pt_scalars: Vec<Fr> = (0..n)
-            .map(|i| Fr::from((i as u64).wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(1)))
+            .map(|i| {
+                Fr::from(
+                    (i as u64)
+                        .wrapping_mul(0x517c_c1b7_2722_0a95)
+                        .wrapping_add(1),
+                )
+            })
             .collect();
         let pts = batch_enc1_affine(&cpu, &pt_scalars);
         let mut scalars: Vec<Fr> = (0..n)

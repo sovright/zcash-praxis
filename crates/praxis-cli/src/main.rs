@@ -1095,6 +1095,7 @@ struct ProdE2eOptions {
     koshelev: bool,
     in_memory: bool,
     skip_g2_subgroup: bool,
+    complement_sums: bool,
     keep_files: bool,
     json_out: bool,
 }
@@ -1112,13 +1113,13 @@ fn run_prod_e2e_tier(
         koshelev,
         in_memory,
         skip_g2_subgroup,
+        complement_sums,
         keep_files,
         json_out,
     } = options;
-    let dec_opts = if skip_g2_subgroup {
-        praxis_core::DecryptOptions::fast_honest()
-    } else {
-        praxis_core::DecryptOptions::default()
+    let dec_opts = praxis_core::DecryptOptions {
+        skip_g2_subgroup_check: skip_g2_subgroup,
+        use_complement_sums: complement_sums,
     };
 
     params
@@ -1375,6 +1376,7 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "--koshelev" => options.koshelev = true,
             "--in-memory" => options.in_memory = true,
             "--skip-g2-subgroup" => options.skip_g2_subgroup = true,
+            "--complement-sums" => options.complement_sums = true,
             "--inverse-miller" => set_miller_layout(&mut layout, MillerLoopLayout::Reciprocal)?,
             "--compact-miller" => {
                 set_miller_layout(&mut layout, MillerLoopLayout::CompactReciprocal)?

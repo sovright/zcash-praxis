@@ -412,8 +412,7 @@ impl G1FixedTable16 {
                 G1Projective::normalize_batch(&proj)
             })
             .collect();
-        let mut table =
-            Vec::with_capacity((G1_AFF_NUM_WINDOWS - 1) * G1_AFF_HALF + G1_AFF_TOP_MAX);
+        let mut table = Vec::with_capacity((G1_AFF_NUM_WINDOWS - 1) * G1_AFF_HALF + G1_AFF_TOP_MAX);
         for chunk in chunks {
             table.extend(chunk);
         }
@@ -591,8 +590,7 @@ impl G2FixedTable14 {
                 G2Projective::normalize_batch(&proj)
             })
             .collect();
-        let mut table =
-            Vec::with_capacity((G2_AFF_NUM_WINDOWS - 1) * G2_AFF_HALF + G2_AFF_TOP_MAX);
+        let mut table = Vec::with_capacity((G2_AFF_NUM_WINDOWS - 1) * G2_AFF_HALF + G2_AFF_TOP_MAX);
         for chunk in chunks {
             table.extend(chunk);
         }

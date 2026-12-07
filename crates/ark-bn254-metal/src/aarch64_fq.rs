@@ -6,14 +6,17 @@
 //! `ark_bn254::Fq`'s 4×64-bit little-endian Montgomery representation (`Fq.0.0`),
 //! with automatic generic fallback on non-`aarch64` targets.
 
+#[cfg(target_arch = "aarch64")]
 use std::marker::PhantomData;
 
 use ark_bn254::{Fq, Fq2};
+#[cfg(target_arch = "aarch64")]
 use ark_ff::{BigInt, Fp};
 
 #[cfg(target_arch = "aarch64")]
 use crate::fq_mont::{FQ_INV, FQ_MODULUS};
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn from_limbs(limbs: [u64; 4]) -> Fq {
     Fp(BigInt(limbs), PhantomData)
@@ -269,8 +272,8 @@ fn reduce_once_aarch64(t: [u64; 4]) -> [u64; 4] {
 }
 
 /// Unreduced 256-bit addition on `aarch64`: for `a, b in [0, p)`, returns `a + b in [0, 2p)`
-/// in 4 instructions without conditional subtraction (valid direct input to `cios_step` because
-/// `2p < 2^255` and `(2p)^2 / 2^256 + p < 2p`).
+/// in 4 instructions without conditional subtraction (safe direct input to `cios_step` since
+/// `2p < 2^255` and `(2p)^2 / 2^256 + p < 2p`, with intermediate limb sums staying `< 3p < 2^256`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn fq_add_unreduced_limbs(al: [u64; 4], bl: [u64; 4]) -> [u64; 4] {

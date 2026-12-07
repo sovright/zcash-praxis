@@ -8,13 +8,13 @@ use rayon::prelude::*;
 use super::GpuBackend;
 #[cfg(target_os = "macos")]
 use super::fq_mont::GpuU256;
+#[cfg(target_os = "macos")]
+use crate::booth::batch_inversion_serial;
 use crate::booth::{
     PAR_THRESHOLD, batch_enc1_affine_batched_cpu, batch_enc1_compressed_batched_cpu,
     batch_enc1_compressed_into_cpu, batch_enc2_affine_batched_cpu,
     batch_enc2_compressed_batched_cpu, batch_enc2_compressed_into_cpu,
 };
-#[cfg(target_os = "macos")]
-use crate::booth::batch_inversion_serial;
 
 #[cfg(target_os = "macos")]
 const HYBRID_CPU_GPU_THRESHOLD: usize = 4096;
@@ -37,7 +37,11 @@ fn gpu_enc1_to_affine(
     };
     let gpu_proj = metal.batch_enc1_proj(&scalars)?;
     if gpu_proj.len() < PAR_THRESHOLD {
-        let proj: Vec<G1Projective> = gpu_proj.iter().copied().map(|p| p.to_projective()).collect();
+        let proj: Vec<G1Projective> = gpu_proj
+            .iter()
+            .copied()
+            .map(|p| p.to_projective())
+            .collect();
         let mut z_s: Vec<Fq> = proj.iter().map(|p| p.z).collect();
         batch_inversion_serial(&mut z_s);
         Some(
@@ -95,7 +99,11 @@ fn gpu_enc2_to_affine(
     };
     let gpu_proj = metal.batch_enc2_proj(&scalars)?;
     if gpu_proj.len() < PAR_THRESHOLD {
-        let proj: Vec<G2Projective> = gpu_proj.iter().copied().map(|p| p.to_projective()).collect();
+        let proj: Vec<G2Projective> = gpu_proj
+            .iter()
+            .copied()
+            .map(|p| p.to_projective())
+            .collect();
         let mut z_s: Vec<Fq2> = proj.iter().map(|p| p.z).collect();
         batch_inversion_serial(&mut z_s);
         Some(
@@ -357,6 +365,22 @@ pub fn batch_enc2_compressed_into(
     batch_enc2_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
 }
 
+#[inline]
+pub(crate) fn check_canonical_g1_infinity(slot: &[u8]) -> Result<(), SerializationError> {
+    if (slot[31] & 0x40) != 0 && (slot[31] != 0x40 || slot[..31].iter().any(|&b| b != 0)) {
+        return Err(SerializationError::InvalidData);
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn check_canonical_g2_infinity(slot: &[u8]) -> Result<(), SerializationError> {
+    if (slot[63] & 0x40) != 0 && (slot[63] != 0x40 || slot[..63].iter().any(|&b| b != 0)) {
+        return Err(SerializationError::InvalidData);
+    }
+    Ok(())
+}
+
 /// CPU fallback for batch `G1` compressed decompression.
 fn batch_decompress_g1_cpu(in_bytes: &[u8]) -> Result<Vec<G1Affine>, SerializationError> {
     if in_bytes.is_empty() {
@@ -366,25 +390,20 @@ fn batch_decompress_g1_cpu(in_bytes: &[u8]) -> Result<Vec<G1Affine>, Serializati
         return Err(SerializationError::InvalidData);
     }
     let count = in_bytes.len() / 32;
+    let decode_one = |mut slot: &[u8]| -> Result<G1Affine, SerializationError> {
+        check_canonical_g1_infinity(slot)?;
+        G1Affine::deserialize_compressed(&mut slot)
+    };
     if count < PAR_THRESHOLD {
-        in_bytes
-            .chunks_exact(32)
-            .map(|mut slot| G1Affine::deserialize_compressed(&mut slot))
-            .collect()
+        in_bytes.chunks_exact(32).map(decode_one).collect()
     } else {
         #[cfg(target_os = "macos")]
         {
-            in_bytes
-                .par_chunks_exact(32)
-                .map(|mut slot| G1Affine::deserialize_compressed(&mut slot))
-                .collect()
+            in_bytes.par_chunks_exact(32).map(decode_one).collect()
         }
         #[cfg(not(target_os = "macos"))]
         {
-            in_bytes
-                .chunks_exact(32)
-                .map(|mut slot| G1Affine::deserialize_compressed(&mut slot))
-                .collect()
+            in_bytes.chunks_exact(32).map(decode_one).collect()
         }
     }
 }
@@ -417,10 +436,7 @@ pub fn batch_decompress_g1(
                 || {
                     ctx.metal.g1_decompress_batch(gpu_bytes).map(|raw| {
                         raw.into_par_iter()
-                            .map(|p| {
-                                p.to_affine_checked()
-                                    .ok_or(SerializationError::InvalidData)
-                            })
+                            .map(|p| p.to_affine_checked().ok_or(SerializationError::InvalidData))
                             .collect::<Result<Vec<G1Affine>, SerializationError>>()
                     })
                 },
@@ -434,16 +450,13 @@ pub fn batch_decompress_g1(
         } else if let Some(raw) = ctx.metal.g1_decompress_batch(in_bytes) {
             return raw
                 .into_par_iter()
-                .map(|p| {
-                    p.to_affine_checked()
-                        .ok_or(SerializationError::InvalidData)
-                })
+                .map(|p| p.to_affine_checked().ok_or(SerializationError::InvalidData))
                 .collect();
         }
     }
 
     #[cfg(not(target_os = "macos"))]
-    let _ = backend;
+    let _ = (backend, count);
 
     batch_decompress_g1_cpu(in_bytes)
 }
@@ -459,6 +472,7 @@ fn batch_decompress_g2_cpu(in_bytes: &[u8]) -> Result<Vec<G2Affine>, Serializati
     }
     let count = in_bytes.len() / 64;
     let decode_one = |mut slot: &[u8]| -> Result<G2Affine, SerializationError> {
+        check_canonical_g2_infinity(slot)?;
         let pt = G2Affine::deserialize_compressed_unchecked(&mut slot)?;
         if !pt.is_on_curve() {
             return Err(SerializationError::InvalidData);
@@ -505,10 +519,7 @@ pub fn batch_decompress_g2(
                 || {
                     ctx.metal.g2_decompress_batch(gpu_bytes).map(|raw| {
                         raw.into_par_iter()
-                            .map(|p| {
-                                p.to_affine_checked()
-                                    .ok_or(SerializationError::InvalidData)
-                            })
+                            .map(|p| p.to_affine_checked().ok_or(SerializationError::InvalidData))
                             .collect::<Result<Vec<G2Affine>, SerializationError>>()
                     })
                 },
@@ -522,16 +533,13 @@ pub fn batch_decompress_g2(
         } else if let Some(raw) = ctx.metal.g2_decompress_batch(in_bytes) {
             return raw
                 .into_par_iter()
-                .map(|p| {
-                    p.to_affine_checked()
-                        .ok_or(SerializationError::InvalidData)
-                })
+                .map(|p| p.to_affine_checked().ok_or(SerializationError::InvalidData))
                 .collect();
         }
     }
 
     #[cfg(not(target_os = "macos"))]
-    let _ = backend;
+    let _ = (backend, count);
 
     batch_decompress_g2_cpu(in_bytes)
 }
@@ -588,7 +596,10 @@ mod tests {
         let (mut p1, mut z1) = (Vec::new(), Vec::new());
         batch_enc1_compressed_into(&gpu, &exps, &mut p1, &mut z1, &mut gpu_g1_bytes).unwrap();
         batch_enc1_compressed_into(&cpu, &exps, &mut p1, &mut z1, &mut cpu_g1_bytes).unwrap();
-        assert_eq!(gpu_g1_bytes, cpu_g1_bytes, "G1 GPU compressed bytes mismatch");
+        assert_eq!(
+            gpu_g1_bytes, cpu_g1_bytes,
+            "G1 GPU compressed bytes mismatch"
+        );
 
         // G2 compressed parity
         let mut gpu_g2_bytes = Vec::new();
@@ -596,7 +607,10 @@ mod tests {
         let (mut p2, mut z2) = (Vec::new(), Vec::new());
         batch_enc2_compressed_into(&gpu, &exps, &mut p2, &mut z2, &mut gpu_g2_bytes).unwrap();
         batch_enc2_compressed_into(&cpu, &exps, &mut p2, &mut z2, &mut cpu_g2_bytes).unwrap();
-        assert_eq!(gpu_g2_bytes, cpu_g2_bytes, "G2 GPU compressed bytes mismatch");
+        assert_eq!(
+            gpu_g2_bytes, cpu_g2_bytes,
+            "G2 GPU compressed bytes mismatch"
+        );
 
         // G1 hybrid GPU+CPU decompression parity
         let dec_gpu = batch_decompress_g1(&gpu, &gpu_g1_bytes).unwrap();
@@ -604,12 +618,24 @@ mod tests {
         assert_eq!(dec_gpu, dec_cpu, "G1 GPU decompression mismatch");
         assert_eq!(dec_gpu[0], G1Affine::identity());
         assert_eq!(dec_gpu[1], G1Affine::generator());
-        assert_eq!(dec_gpu[2], (-G1Affine::generator().into_group()).into_affine());
+        assert_eq!(
+            dec_gpu[2],
+            (-G1Affine::generator().into_group()).into_affine()
+        );
 
-        // Reject invalid off-curve / non-canonical / bad-infinity bytes
+        // Reject invalid off-curve / non-canonical / bad-infinity bytes (both CPU & GPU)
         let mut bad = gpu_g1_bytes[..512 * 32].to_vec();
         bad[31] = 0xc0; // infinity + y_neg flag set (invalid)
         assert!(batch_decompress_g1(&gpu, &bad).is_err());
+        assert!(batch_decompress_g1(&cpu, &bad).is_err());
+
+        // Non-canonical infinity with nonzero x payload must be rejected identically on CPU & GPU
+        let mut bad_inf_payload = gpu_g1_bytes[..512 * 32].to_vec();
+        bad_inf_payload[0..32].fill(0);
+        bad_inf_payload[0] = 1;
+        bad_inf_payload[31] = 0x40;
+        assert!(batch_decompress_g1(&gpu, &bad_inf_payload).is_err());
+        assert!(batch_decompress_g1(&cpu, &bad_inf_payload).is_err());
 
         let mut bad2 = gpu_g1_bytes[..512 * 32].to_vec();
         for b in &mut bad2[0..32] {
@@ -629,10 +655,18 @@ mod tests {
             (-G2Affine::generator().into_group()).into_affine()
         );
 
-        // Reject invalid G2 bad-infinity flag
+        // Reject invalid G2 bad-infinity flag and nonzero-payload infinity on BOTH CPU & GPU
         let mut bad_g2 = gpu_g2_bytes[..128 * 64].to_vec();
         bad_g2[63] = 0xc0;
         assert!(batch_decompress_g2(&gpu, &bad_g2).is_err());
+        assert!(batch_decompress_g2(&cpu, &bad_g2).is_err());
+
+        let mut bad_g2_payload = gpu_g2_bytes[..128 * 64].to_vec();
+        bad_g2_payload[0..64].fill(0);
+        bad_g2_payload[0] = 1;
+        bad_g2_payload[63] = 0x40;
+        assert!(batch_decompress_g2(&gpu, &bad_g2_payload).is_err());
+        assert!(batch_decompress_g2(&cpu, &bad_g2_payload).is_err());
 
         // Also check direct serialize_compressed on generator matches byte-for-byte
         let mut ref_gen = Vec::new();

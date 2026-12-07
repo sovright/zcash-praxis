@@ -368,6 +368,11 @@ pub fn decompress_g1_triples(records: &[u8]) -> Result<Vec<G1Affine>, Serializat
                     let rec = &rec_chunk[i * 96..(i + 1) * 96];
                     for j in 0..3 {
                         let mut slot = &rec[j * 32..(j + 1) * 32];
+                        if (slot[31] & 0x40) != 0
+                            && (slot[31] != 0x40 || slot[..31].iter().any(|&b| b != 0))
+                        {
+                            return Err(SerializationError::InvalidData);
+                        }
                         dst[j] = G1Affine::deserialize_compressed(&mut slot)?;
                     }
                     continue;
@@ -653,6 +658,11 @@ pub fn decompress_g2(
             for (i, prep_opt) in preps.into_iter().enumerate() {
                 let Some(p) = prep_opt else {
                     let mut slot = &rec_chunk[i * 64..(i + 1) * 64];
+                    if (slot[63] & 0x40) != 0
+                        && (slot[63] != 0x40 || slot[..63].iter().any(|&b| b != 0))
+                    {
+                        return Err(SerializationError::InvalidData);
+                    }
                     out_chunk[i] = if skip_subgroup_check {
                         let pt = G2Affine::deserialize_compressed_unchecked(&mut slot)?;
                         if !pt.is_on_curve() {
@@ -677,10 +687,8 @@ pub fn decompress_g2(
                 let r2 = p.a1 * inv_b1;
                 let x0 = r2 * t.square();
                 let y0 = x0 * t;
-                let pt = G2Affine::new_unchecked(
-                    Fq2::new(x0, p.alpha * x0),
-                    Fq2::new(y0, p.beta * y0),
-                );
+                let pt =
+                    G2Affine::new_unchecked(Fq2::new(x0, p.alpha * x0), Fq2::new(y0, p.beta * y0));
                 if !skip_subgroup_check && !pt.is_in_correct_subgroup_assuming_on_curve() {
                     return Err(SerializationError::InvalidData);
                 }

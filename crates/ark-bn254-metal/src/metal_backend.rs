@@ -646,8 +646,10 @@ impl MetalContext {
 
         let seeds_buf = new_shared_buffer_from_slice(&self.device, seeds)?;
         let coeffs_buf = new_shared_buffer_from_slice(&self.device, &[coeffs])?;
-        let out_fps_buf =
-            new_shared_buffer_len(&self.device, total_fps.checked_mul(std::mem::size_of::<u64>())?)?;
+        let out_fps_buf = new_shared_buffer_len(
+            &self.device,
+            total_fps.checked_mul(std::mem::size_of::<u64>())?,
+        )?;
         let bitmap_bytes = bitmap_words.checked_mul(std::mem::size_of::<u32>())?;
         let bitmap_buf = new_shared_buffer_len(&self.device, bitmap_bytes)?;
         // Zero-initialize bitmap in shared memory before GPU atomic ORs.
@@ -1055,7 +1057,11 @@ impl MetalContext {
         offsets: &[u32],
         num_buckets: usize,
     ) -> Option<Vec<GpuG1Proj>> {
-        if pts.is_empty() || entries.is_empty() || num_buckets == 0 || offsets.len() != num_buckets + 1 {
+        if pts.is_empty()
+            || entries.is_empty()
+            || num_buckets == 0
+            || offsets.len() != num_buckets + 1
+        {
             return None;
         }
         let pts_buf = new_shared_buffer_from_slice(&self.device, pts)?;
@@ -1084,7 +1090,10 @@ impl MetalContext {
 
     /// Batch-decompress 96-byte Koshelev BN254 `G1` triple records on Metal GPU in a single
     /// 3-pass command buffer (prep DM -> batch invert -> 1-thread-per-record sixth root).
-    pub(crate) fn g1_koshelev_decompress_batch(&self, in_records: &[u8]) -> Option<Vec<GpuG1Affine>> {
+    pub(crate) fn g1_koshelev_decompress_batch(
+        &self,
+        in_records: &[u8],
+    ) -> Option<Vec<GpuG1Affine>> {
         if in_records.is_empty() {
             return Some(Vec::new());
         }
@@ -1196,7 +1205,10 @@ impl MetalContext {
 
     /// Batch-decompress 64-byte Koshelev BN254 `G2` records on Metal GPU in a single
     /// 3-pass command buffer (prep D -> batch invert -> 1-thread-per-point sixth root).
-    pub(crate) fn g2_koshelev_decompress_batch(&self, in_records: &[u8]) -> Option<Vec<GpuG2Affine>> {
+    pub(crate) fn g2_koshelev_decompress_batch(
+        &self,
+        in_records: &[u8],
+    ) -> Option<Vec<GpuG2Affine>> {
         if in_records.is_empty() {
             return Some(Vec::new());
         }
@@ -1766,7 +1778,15 @@ impl MetalContext {
             cmd,
             out_buf,
             byte_len,
-            _keepalive: vec![scalars_buf, proj_buf, aff_buf, inv_buf, cnt_buf, nr_buf, inv_cnt_buf],
+            _keepalive: vec![
+                scalars_buf,
+                proj_buf,
+                aff_buf,
+                inv_buf,
+                cnt_buf,
+                nr_buf,
+                inv_cnt_buf,
+            ],
         })
     }
 
@@ -1854,7 +1874,14 @@ impl MetalContext {
             cmd,
             out_buf,
             byte_len,
-            _keepalive: vec![scalars_buf, proj_buf, aff_buf, inv_buf, cnt_buf, inv_cnt_buf],
+            _keepalive: vec![
+                scalars_buf,
+                proj_buf,
+                aff_buf,
+                inv_buf,
+                cnt_buf,
+                inv_cnt_buf,
+            ],
         })
     }
 }

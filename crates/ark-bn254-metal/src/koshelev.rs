@@ -330,7 +330,10 @@ pub fn koshelev_decompress_g1_triples_cpu(
                 let a_val = fq_sub_fast(fq_mul_fast(fq_sqr_fast(u3), u3), one);
                 let s2 = fq_sqr_fast(s);
                 let d = fq_sub_fast(a_val, fq_mul_fast(s2, b_val));
-                let nv = fq_sub_fast(fq_mul_fast(fq_sub_fast(fq_add_fast(s, s), s2), b_val), a_val);
+                let nv = fq_sub_fast(
+                    fq_mul_fast(fq_sub_fast(fq_add_fast(s, s), s2), b_val),
+                    a_val,
+                );
                 let rn = {
                     let t = fq_mul_fast(
                         fq_mul_fast(s, fq_sub_fast(one, s)),
@@ -367,6 +370,7 @@ pub fn koshelev_decompress_g1_triples_cpu(
                     let rec = &rec_chunk[i * 96..(i + 1) * 96];
                     for j in 0..3 {
                         let mut slot = &rec[j * 32..(j + 1) * 32];
+                        crate::enc::check_canonical_g1_infinity(slot)?;
                         dst[j] = G1Affine::deserialize_compressed(&mut slot)?;
                     }
                     continue;
@@ -378,8 +382,7 @@ pub fn koshelev_decompress_g1_triples_cpu(
                 let inv_m = fq_mul_fast(dm_inv, p.d);
 
                 let t_tilde6 = fq_mul_fast(three, inv_m);
-                let t_tilde =
-                    fq_sixth_root_cpu(t_tilde6).ok_or(SerializationError::InvalidData)?;
+                let t_tilde = fq_sixth_root_cpu(t_tilde6).ok_or(SerializationError::InvalidData)?;
                 let t0 = fq_mul_fast(t_tilde, p.d);
                 let t = select_sixth_root_by_rank(t0, p.k, z1, z2);
 
@@ -423,14 +426,15 @@ pub fn koshelev_decompress_g1_triples(
             let (gpu_bytes, cpu_bytes) = records.split_at(gpu_recs * 96);
             let (gpu_res, cpu_res) = rayon::join(
                 || {
-                    ctx.metal.g1_koshelev_decompress_batch(gpu_bytes).map(|raw| {
-                        raw.into_par_iter()
-                            .map(|p| {
-                                p.to_affine_checked()
-                                    .ok_or(SerializationError::InvalidData)
-                            })
-                            .collect::<Result<Vec<G1Affine>, SerializationError>>()
-                    })
+                    ctx.metal
+                        .g1_koshelev_decompress_batch(gpu_bytes)
+                        .map(|raw| {
+                            raw.into_par_iter()
+                                .map(|p| {
+                                    p.to_affine_checked().ok_or(SerializationError::InvalidData)
+                                })
+                                .collect::<Result<Vec<G1Affine>, SerializationError>>()
+                        })
                 },
                 || koshelev_decompress_g1_triples_cpu(cpu_bytes),
             );
@@ -442,10 +446,7 @@ pub fn koshelev_decompress_g1_triples(
         } else if let Some(raw) = ctx.metal.g1_koshelev_decompress_batch(records) {
             return raw
                 .into_par_iter()
-                .map(|p| {
-                    p.to_affine_checked()
-                        .ok_or(SerializationError::InvalidData)
-                })
+                .map(|p| p.to_affine_checked().ok_or(SerializationError::InvalidData))
                 .collect();
         }
     }
@@ -645,6 +646,7 @@ pub fn koshelev_decompress_g2_cpu(
             for (i, prep_opt) in preps.into_iter().enumerate() {
                 let Some(p) = prep_opt else {
                     let mut slot = &rec_chunk[i * 64..(i + 1) * 64];
+                    crate::enc::check_canonical_g2_infinity(slot)?;
                     out_chunk[i] = if skip_subgroup_check {
                         let pt = G2Affine::deserialize_compressed_unchecked(&mut slot)?;
                         if !pt.is_on_curve() {
@@ -702,22 +704,29 @@ pub fn koshelev_decompress_g2(
     if let GpuBackend::Device(ctx) = backend
         && count >= 128
     {
-        let convert = |raw: Vec<crate::fq_mont::GpuG2Affine>| -> Result<Vec<G2Affine>, SerializationError> {
-            raw.into_par_iter()
-                .map(|p| {
-                    let pt = p.to_affine_checked().ok_or(SerializationError::InvalidData)?;
-                    if !skip_subgroup_check && !pt.is_in_correct_subgroup_assuming_on_curve() {
-                        return Err(SerializationError::InvalidData);
-                    }
-                    Ok(pt)
-                })
-                .collect()
-        };
+        let convert =
+            |raw: Vec<crate::fq_mont::GpuG2Affine>| -> Result<Vec<G2Affine>, SerializationError> {
+                raw.into_par_iter()
+                    .map(|p| {
+                        let pt = p
+                            .to_affine_checked()
+                            .ok_or(SerializationError::InvalidData)?;
+                        if !skip_subgroup_check && !pt.is_in_correct_subgroup_assuming_on_curve() {
+                            return Err(SerializationError::InvalidData);
+                        }
+                        Ok(pt)
+                    })
+                    .collect()
+            };
         if count >= 1024 {
             let gpu_count = (count * 7) / 10;
             let (gpu_bytes, cpu_bytes) = records.split_at(gpu_count * 64);
             let (gpu_res, cpu_res) = rayon::join(
-                || ctx.metal.g2_koshelev_decompress_batch(gpu_bytes).map(convert),
+                || {
+                    ctx.metal
+                        .g2_koshelev_decompress_batch(gpu_bytes)
+                        .map(convert)
+                },
                 || koshelev_decompress_g2_cpu(cpu_bytes, skip_subgroup_check),
             );
             if let Some(g_res) = gpu_res {
@@ -870,7 +879,13 @@ mod tests {
         // including identity and duplicate points to test self-framing fallback!
         let n = 4500usize;
         let mut scalars: Vec<Fr> = (0..n)
-            .map(|i| Fr::from((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1)))
+            .map(|i| {
+                Fr::from(
+                    (i as u64)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        .wrapping_add(1),
+                )
+            })
             .collect();
         scalars[0] = Fr::from(0u64); // triple 0 has infinity -> fallback
         scalars[3] = Fr::from(7u64);
@@ -934,7 +949,13 @@ mod tests {
         // 1. Direct GPU+CPU batch_enc1_koshelev_into parity with CPU koshelev_compress_g1_triples
         let n1 = 3600usize;
         let mut s1: Vec<Fr> = (0..n1)
-            .map(|i| Fr::from((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1)))
+            .map(|i| {
+                Fr::from(
+                    (i as u64)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        .wrapping_add(1),
+                )
+            })
             .collect();
         s1[0] = Fr::from(0u64); // fallback triple
         s1[3] = Fr::from(42u64);
@@ -943,31 +964,53 @@ mod tests {
         batch_enc1_koshelev_into(&gpu, &s1, &mut g1_kosh_gpu).unwrap();
         let pts1 = batch_enc1_affine(&cpu, &s1);
         let g1_kosh_cpu = koshelev_compress_g1_triples(&pts1).unwrap();
-        assert_eq!(g1_kosh_gpu, g1_kosh_cpu, "GPU vs CPU Koshelev G1 bytes mismatch");
-        assert_eq!(koshelev_decompress_g1_triples(&gpu, &g1_kosh_gpu).unwrap(), pts1);
+        assert_eq!(
+            g1_kosh_gpu, g1_kosh_cpu,
+            "GPU vs CPU Koshelev G1 bytes mismatch"
+        );
+        assert_eq!(
+            koshelev_decompress_g1_triples(&gpu, &g1_kosh_gpu).unwrap(),
+            pts1
+        );
 
         // 2. Koshelev G2 64-byte sixth-root compress/decompress + GPU direct batch_enc2_koshelev_into
         let n2 = 2048usize;
         let mut s2: Vec<Fr> = (0..n2)
-            .map(|i| Fr::from((i as u64).wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(3)))
+            .map(|i| {
+                Fr::from(
+                    (i as u64)
+                        .wrapping_mul(0x517c_c1b7_2722_0a95)
+                        .wrapping_add(3),
+                )
+            })
             .collect();
         s2[0] = Fr::from(0u64); // identity -> fallback
         let pts2 = batch_enc2_affine(&cpu, &s2);
         let g2_kosh_cpu = koshelev_compress_g2(&pts2).unwrap();
         assert_eq!(g2_kosh_cpu.len(), n2 * 64);
         assert_eq!(g2_kosh_cpu[31] & 0x80, 0, "infinity must use fallback");
-        assert_ne!(g2_kosh_cpu[64 + 31] & 0x80, 0, "finite point should use Koshelev G2");
+        assert_ne!(
+            g2_kosh_cpu[64 + 31] & 0x80,
+            0,
+            "finite point should use Koshelev G2"
+        );
 
         let mut g2_kosh_gpu = Vec::new();
         batch_enc2_koshelev_into(&gpu, &s2, &mut g2_kosh_gpu).unwrap();
-        assert_eq!(g2_kosh_gpu, g2_kosh_cpu, "GPU vs CPU Koshelev G2 bytes mismatch");
+        assert_eq!(
+            g2_kosh_gpu, g2_kosh_cpu,
+            "GPU vs CPU Koshelev G2 bytes mismatch"
+        );
 
         let dec2_cpu = koshelev_decompress_g2(&cpu, &g2_kosh_cpu, false).unwrap();
         let dec2_gpu = koshelev_decompress_g2(&gpu, &g2_kosh_gpu, false).unwrap();
         let dec2_gpu_nosg = koshelev_decompress_g2(&gpu, &g2_kosh_gpu, true).unwrap();
         assert_eq!(dec2_cpu, pts2, "Koshelev G2 CPU decompress mismatch");
         assert_eq!(dec2_gpu, pts2, "Koshelev G2 GPU decompress mismatch");
-        assert_eq!(dec2_gpu_nosg, pts2, "Koshelev G2 GPU skip-subgroup mismatch");
+        assert_eq!(
+            dec2_gpu_nosg, pts2,
+            "Koshelev G2 GPU skip-subgroup mismatch"
+        );
 
         // Reject invalid rank k = 6 in Koshelev G2
         let mut bad2 = g2_kosh_cpu[64..64 + 128 * 64].to_vec();

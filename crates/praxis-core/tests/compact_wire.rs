@@ -482,7 +482,11 @@ fn zcpx_v5_koshelev_roundtrip_length_framing_and_tamper_rejection() {
         let mut x = vec![Fr::from(0u64); p.n_vars + 1];
         x[0] = Fr::one();
         for (i, slot) in x.iter_mut().enumerate().take(used_vars + 1).skip(1) {
-            *slot = if i % 2 == 1 { Fr::one() } else { Fr::from(0u64) };
+            *slot = if i % 2 == 1 {
+                Fr::one()
+            } else {
+                Fr::from(0u64)
+            };
         }
         // Simple satisfiable Boolean gate referencing column `used_vars`.
         let expected = x[used_vars];

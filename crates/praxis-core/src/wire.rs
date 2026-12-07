@@ -1039,6 +1039,14 @@ fn decode_point_chunk<const POINT_BYTES: usize, T: Send>(
 }
 
 fn decode_g1(slot: &[u8]) -> Result<G1Affine> {
+    if slot.len() == BN254_G1_COMPRESSED_BYTES
+        && (slot[31] & 0x40) != 0
+        && (slot[31] != 0x40 || slot[..31].iter().any(|&b| b != 0))
+    {
+        return Err(PraxisError::DecryptionError(
+            "G1 deserialize failed: non-canonical infinity encoding".into(),
+        ));
+    }
     G1Affine::deserialize_compressed(slot)
         .map_err(|e| PraxisError::DecryptionError(format!("G1 deserialize failed: {e}")))
 }
@@ -1048,6 +1056,14 @@ fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
 }
 
 fn decode_g2(slot: &[u8]) -> Result<G2Affine> {
+    if slot.len() == BN254_G2_COMPRESSED_BYTES
+        && (slot[63] & 0x40) != 0
+        && (slot[63] != 0x40 || slot[..63].iter().any(|&b| b != 0))
+    {
+        return Err(PraxisError::DecryptionError(
+            "G2 deserialize failed: non-canonical infinity encoding".into(),
+        ));
+    }
     G2Affine::deserialize_compressed_unchecked(slot)
         .map_err(|e| PraxisError::DecryptionError(format!("G2 deserialize failed: {e}")))
         .and_then(validate_g2_affine)
@@ -1061,13 +1077,6 @@ fn msm_g1(pts: &[G1Affine], scalars: &[Fr]) -> G1Projective {
     debug_assert_eq!(pts.len(), scalars.len());
     if pts.is_empty() {
         return G1Projective::zero();
-    }
-    #[cfg(feature = "gpu")]
-    if pts.len() >= 2048
-        && let Some(ctx) = crate::gpu::GpuContext::global()
-    {
-        let backend = crate::gpu::GpuBackend::Device(ctx.clone());
-        return crate::gpu::msm_g1(&backend, pts, scalars);
     }
     if pts.len() <= 4 {
         let mut acc = G1Projective::zero();
@@ -1391,9 +1400,10 @@ fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1P
                 }
                 if selected.len() >= 512 * BN254_G1_COMPRESSED_BYTES {
                     let backend = crate::gpu::GpuBackend::Device(ctx.clone());
-                    let pts = crate::gpu::batch_decompress_g1(&backend, &selected).map_err(
-                        |e| PraxisError::DecryptionError(format!("invalid G1 point: {e}")),
-                    )?;
+                    let pts =
+                        crate::gpu::batch_decompress_g1(&backend, &selected).map_err(|e| {
+                            PraxisError::DecryptionError(format!("invalid G1 point: {e}"))
+                        })?;
                     acc += pts
                         .par_iter()
                         .fold(G1Projective::zero, |mut sum, pt| {
@@ -1420,7 +1430,11 @@ fn fold_g1_row<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1P
 }
 
 /// Fold a `G1` row encoded as ZCPX v5 Koshelev 96-byte triples + 0..2 standard tail points.
-fn fold_g1_row_koshelev<R: Read>(r: &mut R, x: &[Fr], chunk_buf: &mut [u8]) -> Result<G1Projective> {
+fn fold_g1_row_koshelev<R: Read>(
+    r: &mut R,
+    x: &[Fr],
+    chunk_buf: &mut [u8],
+) -> Result<G1Projective> {
     debug_assert!(x.iter().all(|bit| bit.is_zero() || bit.is_one()));
     let mut acc = G1Projective::zero();
     let total_triples = x.len() / 3;
@@ -1581,8 +1595,9 @@ fn fold_g2_row<R: Read>(
                 }
             }
             if !selected.is_empty() {
-                let pts = crate::koshelev::decompress_g2(&selected, true)
-                    .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G2: {e}")))?;
+                let pts = crate::koshelev::decompress_g2(&selected, true).map_err(|e| {
+                    PraxisError::DecryptionError(format!("invalid Koshelev G2: {e}"))
+                })?;
                 if !skip_subgroup_check {
                     checker.record_slice(&pts);
                 }
@@ -2114,15 +2129,7 @@ pub fn decrypt_streaming_bn254_compact<R: Read, H: FormOracle, K: Kdf>(
     x: &[Fr],
 ) -> Result<Option<Msg>> {
     let rows = Bn254Rows::compact(&pp.params, &pp.relation)?;
-    decrypt_bn254_rows(
-        r,
-        pp,
-        form_oracle,
-        kdf,
-        x,
-        rows,
-        DecryptOptions::default(),
-    )
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows, DecryptOptions::default())
 }
 
 /// Streaming BN254 ZCPX v3 decryption with explicit `DecryptOptions`.
@@ -2147,15 +2154,7 @@ pub fn decrypt_streaming_bn254_koshelev<R: Read, H: FormOracle, K: Kdf>(
     x: &[Fr],
 ) -> Result<Option<Msg>> {
     let rows = Bn254Rows::koshelev(&pp.params, &pp.relation)?;
-    decrypt_bn254_rows(
-        r,
-        pp,
-        form_oracle,
-        kdf,
-        x,
-        rows,
-        DecryptOptions::default(),
-    )
+    decrypt_bn254_rows(r, pp, form_oracle, kdf, x, rows, DecryptOptions::default())
 }
 
 /// Streaming BN254 ZCPX v5 decryption with explicit `DecryptOptions`.

@@ -293,8 +293,8 @@ inline GpuU256 fq_dbl(GpuU256 a) {
 }
 
 // Native 8x32-bit CIOS Montgomery multiplication (unrolled for Apple GPU IMAD pipeline).
-// Because p < 2^254, for a, b < 2p we have (t + a*b[i] + m*p) / 2^32 < 2p < 2^255,
-// so no 9th carry limb is needed and a single conditional subtraction yields [0, p).
+// Because p < 2^254, for lazy inputs a, b < 2p we have (t + a*b[i] + m*p) / 2^32 < 3p < 2^256
+// and final output < 2p, so no 9th carry limb is needed and a single conditional subtraction yields [0, p).
 inline GpuU256 fq_mont_mul(GpuU256 a, GpuU256 b) {
     uint t[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     #pragma unroll
@@ -1566,6 +1566,17 @@ kernel void g1_koshelev_decompress_batch(
     u3_c.limbs[7] &= 0x3fffffffu;
     GpuU256 s_c = read_u256_le_bytes(rec + 64u);
     s_c.limbs[7] &= 0x3fffffffu;
+    if (fq_geq_p(u2_c) || fq_geq_p(u3_c) || fq_geq_p(s_c)) {
+        GpuG1Affine bad;
+        bad.x = fq_zero();
+        bad.y = fq_zero();
+        bad.infinity = 2u;
+        bad._pad = 0u;
+        dst[0] = bad;
+        dst[1] = bad;
+        dst[2] = bad;
+        return;
+    }
 
     GpuU256 one = fq_one();
     GpuU256 u2 = fq_to_mont(u2_c);
@@ -2030,6 +2041,15 @@ kernel void g2_koshelev_decompress_batch(
     alpha_c.limbs[7] &= 0x3fffffffu;
     GpuU256 beta_c = read_u256_le_bytes(rec + 32u);
     beta_c.limbs[7] &= 0x3fffffffu;
+    if (fq_geq_p(alpha_c) || fq_geq_p(beta_c)) {
+        GpuG2Affine bad;
+        bad.x = fq2_zero();
+        bad.y = fq2_zero();
+        bad.infinity = 2u;
+        bad._pad = 0u;
+        out_pts[gid] = bad;
+        return;
+    }
 
     GpuU256 one = fq_one();
     GpuU256 three = fq_add(fq_dbl(one), one);
