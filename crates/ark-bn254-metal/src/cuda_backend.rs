@@ -137,7 +137,10 @@ pub(crate) struct CudaBackend {
     window_merge_g2_fn: CudaFunction,
     g1_decompress_fn: CudaFunction,
     g2_decompress_fn: CudaFunction,
+    g1_koshelev_decompress_fn: CudaFunction,
+    g2_koshelev_decompress_fn: CudaFunction,
     g1_strip_sum_fn: CudaFunction,
+    g1_strip_sum_masked_fn: CudaFunction,
     g2_strip_sum_fn: CudaFunction,
     ntt_stage_fn: CudaFunction,
     ntt_bitrev_fn: CudaFunction,
@@ -498,7 +501,10 @@ impl CudaBackend {
             window_merge_g2_fn: module.load_function("window_merge_g2").ok()?,
             g1_decompress_fn: module.load_function("g1_decompress").ok()?,
             g2_decompress_fn: module.load_function("g2_decompress").ok()?,
+            g1_koshelev_decompress_fn: module.load_function("g1_koshelev_decompress").ok()?,
+            g2_koshelev_decompress_fn: module.load_function("g2_koshelev_decompress").ok()?,
             g1_strip_sum_fn: module.load_function("strip_sum_g1").ok()?,
+            g1_strip_sum_masked_fn: module.load_function("strip_sum_g1_masked").ok()?,
             g2_strip_sum_fn: module.load_function("strip_sum_g2").ok()?,
             ntt_stage_fn: module.load_function("fr_ntt_stage").ok()?,
             ntt_bitrev_fn: module.load_function("fr_bitrev").ok()?,
@@ -881,6 +887,38 @@ impl CudaBackend {
             e3.sub_with_borrow(&ark_ff::BigInt::<4>::from(1u64));
             // The limbs of `R mod p` read as an integer and put in Montgomery form: `R^2`.
             let r2 = Fq::from_bigint(Fq::one().0)?;
+            let mut p_minus_2 = Fq::MODULUS;
+            p_minus_2.sub_with_borrow(&ark_ff::BigInt::<4>::from(2u64));
+            let sixth_exp: [u64; 4] = [
+                0x8069_cd98_c2e9_5794,
+                0x0962_6f99_b1df_5799,
+                0x43ca_d3d1_ee4a_ba9c,
+                0x023d_885f_647f_ed57,
+            ];
+            let eta9 = Fq::from_bigint(ark_ff::BigInt([
+                0xf814_a485_8404_5d1b,
+                0x6c5b_bc0a_82ef_e67e,
+                0xbd1b_1670_0b09_8668,
+                0x1cdb_58ce_0c8d_774a,
+            ]))?;
+            let eta9_sq = Fq::from_bigint(ark_ff::BigInt([
+                0xc76a_943b_e21e_5919,
+                0x685a_d354_a538_4d15,
+                0x5374_25ab_7226_92d3,
+                0x1408_9413_642a_493f,
+            ]))?;
+            let zeta6_1 = Fq::from_bigint(ark_ff::BigInt([
+                0xe4bd_44e5_607c_fd49,
+                0xc28f_069f_bb96_6e3d,
+                0x5e6d_d9e7_e0ac_ccb0,
+                0x3064_4e72_e131_a029,
+            ]))?;
+            let zeta6_2 = Fq::from_bigint(ark_ff::BigInt([
+                0xe4bd_44e5_607c_fd48,
+                0xc28f_069f_bb96_6e3d,
+                0x5e6d_d9e7_e0ac_ccb0,
+                0x3064_4e72_e131_a029,
+            ]))?;
             let c: Vec<u64> = [
                 three.0.0,
                 b2.c0.0.0,
@@ -890,6 +928,13 @@ impl CudaBackend {
                 e3.0,
                 r2.0.0,
                 Fq::MODULUS_MINUS_ONE_DIV_TWO.0,
+                Fq::one().0.0,
+                p_minus_2.0,
+                sixth_exp,
+                eta9.0.0,
+                eta9_sq.0.0,
+                zeta6_1.0.0,
+                zeta6_2.0.0,
             ]
             .concat();
             *slot = Some(self.upload(&c)?);
@@ -910,9 +955,21 @@ impl CudaBackend {
         g2: bool,
         msm: Option<MsmRequest<'_>>,
     ) -> Option<FoldOutput> {
+        self.fold_groups_as(slots, groups, group_len, g2, false, msm)
+    }
+
+    pub(crate) fn fold_groups_as(
+        &self,
+        slots: &[u64],
+        groups: usize,
+        group_len: usize,
+        g2: bool,
+        koshelev: bool,
+        msm: Option<MsmRequest<'_>>,
+    ) -> Option<FoldOutput> {
         let fq = if g2 { 2 } else { 1 };
         let n = groups.checked_mul(group_len)?;
-        if n == 0 || slots.len() != n.checked_mul(4 * fq)? {
+        if n == 0 || slots.len() != n.checked_mul(4 * fq)? || (koshelev && !g2) {
             return None;
         }
         let (n32, len32) = (dim(n)?, dim(group_len)?);
@@ -922,7 +979,11 @@ impl CudaBackend {
         self.on_device(|| {
             let s = &self.fold_stream;
             let d_one = Self::upload_one(s, g2)?;
-            let (pts, rejected) = self.decompress_on_device(s, slots, n32, g2)?;
+            let (pts, rejected) = if koshelev {
+                self.decompress_koshelev_g2_on_device(s, slots, n32)?
+            } else {
+                self.decompress_on_device(s, slots, n32, g2)?
+            };
             // SAFETY: the kernel writes every one of the `strips` sums and statuses.
             let mut out = unsafe { s.alloc::<u64>(strips.checked_mul(12 * fq)?) }.ok()?;
             // SAFETY: as above.
@@ -961,6 +1022,143 @@ impl CudaBackend {
                 msm,
             })
         })
+    }
+
+    /// Folds `groups` G1 rows encoded as active Koshelev 96-byte triples (`12` `u64` words each)
+    /// with a 3-bit mask per triple (`masks[t]` selects points of triple `t`).
+    pub(crate) fn fold_groups_koshelev_g1(
+        &self,
+        recs: &[u64],
+        masks: &[u32],
+        groups: usize,
+        group_triples: usize,
+    ) -> Option<FoldOutput> {
+        let n_rec = groups.checked_mul(group_triples)?;
+        if n_rec == 0 || recs.len() != n_rec.checked_mul(12)? || masks.len() != n_rec {
+            return None;
+        }
+        let group_len = group_triples.checked_mul(3)?;
+        let n_pts = n_rec.checked_mul(3)?;
+        let (n_rec32, n_pts32, len32) = (dim(n_rec)?, dim(n_pts)?, dim(group_len)?);
+        let per_group = group_len.div_ceil(FOLD_STRIP as usize);
+        let strips = groups.checked_mul(per_group)?;
+        let strips32 = dim(strips)?;
+        self.on_device(|| {
+            let s = &self.fold_stream;
+            let d_one = Self::upload_one(s, false)?;
+            let (pts, rejected) = self.decompress_koshelev_g1_on_device(s, recs, n_rec32)?;
+            let d_masks = Self::upload_on(s, masks)?;
+            // SAFETY: the kernel writes every one of the `strips` sums and statuses.
+            let mut out = unsafe { s.alloc::<u64>(strips.checked_mul(12)?) }.ok()?;
+            // SAFETY: as above.
+            let mut status = unsafe { s.alloc::<u32>(strips) }.ok()?;
+            let cfg = LaunchConfig {
+                grid_dim: (strips32.div_ceil(MSM_BLOCK_DIM), 1, 1),
+                block_dim: (MSM_BLOCK_DIM, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut l = s.launch_builder(&self.g1_strip_sum_masked_fn);
+            l.arg(&pts)
+                .arg(&rejected)
+                .arg(&d_masks)
+                .arg(&d_one)
+                .arg(&mut out)
+                .arg(&mut status)
+                .arg(&n_pts32)
+                .arg(&len32)
+                .arg(&FOLD_STRIP);
+            // SAFETY: matches `strip_sum_g1_masked` in cuda/fold.cu.
+            unsafe { l.launch(cfg) }.ok()?;
+            Some(FoldOutput {
+                sums: Self::download_on(s, &out)?,
+                status: Self::download_on(s, &status)?,
+                per_group,
+                msm: None,
+            })
+        })
+    }
+
+    pub(crate) fn decompress_koshelev_g1(&self, recs: &[u64]) -> Option<(Vec<u64>, Vec<u32>)> {
+        if recs.is_empty() || !recs.len().is_multiple_of(12) {
+            return None;
+        }
+        let n_rec32 = dim(recs.len() / 12)?;
+        self.on_device(|| {
+            let s = &self.fold_stream;
+            let (pts, status) = self.decompress_koshelev_g1_on_device(s, recs, n_rec32)?;
+            Some((Self::download_on(s, &pts)?, Self::download_on(s, &status)?))
+        })
+    }
+
+    pub(crate) fn decompress_koshelev_g2(&self, slots: &[u64]) -> Option<(Vec<u64>, Vec<u32>)> {
+        if slots.is_empty() || !slots.len().is_multiple_of(8) {
+            return None;
+        }
+        let n32 = dim(slots.len() / 8)?;
+        self.on_device(|| {
+            let s = &self.fold_stream;
+            let (pts, status) = self.decompress_koshelev_g2_on_device(s, slots, n32)?;
+            Some((Self::download_on(s, &pts)?, Self::download_on(s, &status)?))
+        })
+    }
+
+    fn decompress_koshelev_g1_on_device(
+        &self,
+        s: &Arc<CudaStream>,
+        recs: &[u64],
+        n_rec: u32,
+    ) -> Option<(CudaSlice<u64>, CudaSlice<u32>)> {
+        let mut guard = self.curve_consts.lock().ok()?;
+        let consts = self.curve_consts(&mut guard)?;
+        let d_recs = Self::upload_on(s, recs)?;
+        let n_pts = (n_rec as usize).checked_mul(3)?;
+        // SAFETY: `g1_koshelev_decompress` writes all `3 * n_rec` points and statuses.
+        let mut pts = unsafe { s.alloc::<u64>(n_pts.checked_mul(8)?) }.ok()?;
+        let mut status = unsafe { s.alloc::<u32>(n_pts) }.ok()?;
+        const KOSH_BLOCK: u32 = 128;
+        let cfg = LaunchConfig {
+            grid_dim: (n_rec.div_ceil(KOSH_BLOCK), 1, 1),
+            block_dim: (KOSH_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut l = s.launch_builder(&self.g1_koshelev_decompress_fn);
+        l.arg(&d_recs)
+            .arg(consts)
+            .arg(&mut pts)
+            .arg(&mut status)
+            .arg(&n_rec);
+        // SAFETY: matches `g1_koshelev_decompress` in cuda/fold.cu (`blockDim.x == 128`).
+        unsafe { l.launch(cfg) }.ok()?;
+        Some((pts, status))
+    }
+
+    fn decompress_koshelev_g2_on_device(
+        &self,
+        s: &Arc<CudaStream>,
+        slots: &[u64],
+        n: u32,
+    ) -> Option<(CudaSlice<u64>, CudaSlice<u32>)> {
+        let mut guard = self.curve_consts.lock().ok()?;
+        let consts = self.curve_consts(&mut guard)?;
+        let d_slots = Self::upload_on(s, slots)?;
+        // SAFETY: `g2_koshelev_decompress` writes all `n` points and statuses.
+        let mut pts = unsafe { s.alloc::<u64>((n as usize).checked_mul(16)?) }.ok()?;
+        let mut status = unsafe { s.alloc::<u32>(n as usize) }.ok()?;
+        const KOSH_BLOCK: u32 = 128;
+        let cfg = LaunchConfig {
+            grid_dim: (n.div_ceil(KOSH_BLOCK), 1, 1),
+            block_dim: (KOSH_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut l = s.launch_builder(&self.g2_koshelev_decompress_fn);
+        l.arg(&d_slots)
+            .arg(consts)
+            .arg(&mut pts)
+            .arg(&mut status)
+            .arg(&n);
+        // SAFETY: matches `g2_koshelev_decompress` in cuda/fold.cu (`blockDim.x == 128`).
+        unsafe { l.launch(cfg) }.ok()?;
+        Some((pts, status))
     }
 
     /// Decompresses `slots` (as for [`Self::fold_groups`]) on the device: affine Montgomery
@@ -2584,6 +2782,107 @@ mod tests {
                 assert_eq!(eval(&pa, x), wa[idx] * others, "a n={n_pts} idx={idx}");
                 assert_eq!(eval(&pb, x), wb[idx] * others, "b n={n_pts} idx={idx}");
             }
+        }
+    }
+
+    #[test]
+    fn koshelev_decompress_and_fold_match_cpu() {
+        use ark_bn254::{G1Affine, G1Projective, G2Affine, G2Projective};
+        use ark_ec::CurveGroup;
+        let Some(dev) = device() else { return };
+        let n_triples = 300usize;
+        let g1_pts: Vec<G1Affine> = (1..=(n_triples * 3) as u64)
+            .map(|i| (G1Projective::generator() * Fr::from(i * 19 + 7)).into_affine())
+            .collect();
+        let g1_bytes = crate::koshelev::koshelev_compress_g1_triples(&g1_pts).expect("enc g1");
+        let g1_words: Vec<u64> = g1_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
+            .collect();
+        let (raw_g1, st_g1) = dev.decompress_koshelev_g1(&g1_words).expect("gpu kosh g1");
+        assert!(st_g1.iter().all(|&s| s == 0));
+        let fq = |c: &[u64]| Fq::new_unchecked(BigInt([c[0], c[1], c[2], c[3]]));
+        for (i, want) in g1_pts.iter().enumerate() {
+            let got = G1Affine::new_unchecked(
+                fq(&raw_g1[i * 8..i * 8 + 4]),
+                fq(&raw_g1[i * 8 + 4..i * 8 + 8]),
+            );
+            assert_eq!(got, *want, "g1 idx {i}");
+        }
+        // Masked fold over 3 groups of 100 triples each.
+        let masks: Vec<u32> = (0..n_triples).map(|i| ((i % 7) + 1) as u32).collect();
+        let out_g1 = dev
+            .fold_groups_koshelev_g1(&g1_words, &masks, 3, 100)
+            .expect("fold kosh g1");
+        assert!(out_g1.status.iter().all(|&s| s == 0));
+        for g in 0..3 {
+            let mut got = G1Projective::ZERO;
+            for s in 0..out_g1.per_group {
+                let off = (g * out_g1.per_group + s) * 12;
+                let p = G1Projective {
+                    x: fq(&out_g1.sums[off..off + 4]),
+                    y: fq(&out_g1.sums[off + 4..off + 8]),
+                    z: fq(&out_g1.sums[off + 8..off + 12]),
+                };
+                if !p.z.is_zero() {
+                    got += p;
+                }
+            }
+            let mut want = G1Projective::ZERO;
+            for t in 0..100 {
+                let m = masks[g * 100 + t];
+                for j in 0..3 {
+                    if (m >> j) & 1 != 0 {
+                        want += g1_pts[(g * 100 + t) * 3 + j];
+                    }
+                }
+            }
+            assert_eq!(got.into_affine(), want.into_affine(), "g1 fold group {g}");
+        }
+
+        // Koshelev G2 1-point sixth-root decompression and fold.
+        let n_g2 = 260usize;
+        let g2_pts: Vec<G2Affine> = (1..=n_g2 as u64)
+            .map(|i| (G2Projective::generator() * Fr::from(i * 23 + 11)).into_affine())
+            .collect();
+        let g2_bytes = crate::koshelev::koshelev_compress_g2(&g2_pts).expect("enc g2");
+        let g2_words: Vec<u64> = g2_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
+            .collect();
+        let (raw_g2, st_g2) = dev.decompress_koshelev_g2(&g2_words).expect("gpu kosh g2");
+        assert!(st_g2.iter().all(|&s| s == 0));
+        let fq2 = |c: &[u64]| Fq2::new(fq(&c[0..4]), fq(&c[4..8]));
+        for (i, want) in g2_pts.iter().enumerate() {
+            let got = G2Affine::new_unchecked(
+                fq2(&raw_g2[i * 16..i * 16 + 8]),
+                fq2(&raw_g2[i * 16 + 8..i * 16 + 16]),
+            );
+            assert_eq!(got, *want, "g2 idx {i}");
+        }
+        let out_g2 = dev
+            .fold_groups_as(&g2_words, 2, 130, true, true, None)
+            .expect("fold kosh g2");
+        assert!(out_g2.status.iter().all(|&s| s == 0));
+        for g in 0..2 {
+            let mut got = G2Projective::ZERO;
+            for s in 0..out_g2.per_group {
+                let off = (g * out_g2.per_group + s) * 24;
+                let p = G2Projective {
+                    x: fq2(&out_g2.sums[off..off + 8]),
+                    y: fq2(&out_g2.sums[off + 8..off + 16]),
+                    z: fq2(&out_g2.sums[off + 16..off + 24]),
+                };
+                if !p.z.is_zero() {
+                    got += p;
+                }
+            }
+            let want: G2Projective = g2_pts[g * 130..(g + 1) * 130].iter().copied().sum();
+            assert_eq!(got.into_affine(), want.into_affine(), "g2 fold group {g}");
         }
     }
 

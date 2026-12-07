@@ -2397,6 +2397,25 @@ fn fold_g1_rows_as<R: Read>(
     koshelev: bool,
 ) -> Result<Vec<G1Projective>> {
     if koshelev {
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        if x.len() <= DEVICE_FOLD_CHUNK_COLS
+            && let Some(ctx) = crate::gpu::GpuContext::global()
+        {
+            return fold_rows_device(
+                r,
+                x,
+                rows,
+                BN254_G1_COMPRESSED_BYTES,
+                gather_koshelev_g1_triples,
+                |prepared, groups| fold_g1_koshelev_groups_device(ctx, prepared, groups),
+                finish_g1_koshelev_fold,
+                |raw, bits| {
+                    let mut cur = raw;
+                    let mut buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES];
+                    fold_g1_row_koshelev(&mut cur, bits, &mut buf).map(drop)
+                },
+            );
+        }
         return (0..rows)
             .map(|_| fold_g1_row_koshelev(r, x, chunk_buf))
             .collect();
@@ -2492,8 +2511,44 @@ fn deser_g1_koshelev_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
     let n_triples = n_pts / 3;
     let triples_bytes = n_triples * 96;
     let mut pts = if n_triples > 0 {
-        crate::koshelev::decompress_g1_triples(&raw[..triples_bytes])
-            .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G1: {e}")))?
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        let dev_pts = if n_triples >= 512
+            && let Some(ctx) = crate::gpu::GpuContext::global()
+        {
+            let _s = prof::span("dec.decode.device");
+            let words: Vec<u64> = raw[..triples_bytes]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
+                .collect();
+            crate::gpu::cuda_decompress_koshelev_g1(ctx, &words)
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        let dev_pts: Option<Vec<Option<G1Affine>>> = None;
+
+        if let Some(opts) = dev_pts {
+            let mut out = Vec::with_capacity(n_pts);
+            for (t, chunk) in opts.chunks_exact(3).enumerate() {
+                if let (Some(a), Some(b), Some(c)) = (chunk[0], chunk[1], chunk[2]) {
+                    out.push(a);
+                    out.push(b);
+                    out.push(c);
+                } else {
+                    let fb = crate::koshelev::decompress_g1_triples(&raw[t * 96..(t + 1) * 96])
+                        .map_err(|e| {
+                            PraxisError::DecryptionError(format!("invalid Koshelev G1: {e}"))
+                        })?;
+                    out.extend_from_slice(&fb);
+                }
+            }
+            out
+        } else {
+            crate::koshelev::decompress_g1_triples(&raw[..triples_bytes])
+                .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G1: {e}")))?
+        }
     } else {
         Vec::with_capacity(n_pts)
     };
@@ -2582,22 +2637,36 @@ fn fold_g2_rows<R: Read>(
     skip_subgroup_check: bool,
     koshelev: bool,
 ) -> Result<Vec<G2Projective>> {
-    // A device folds plain compressed rows; Koshelev rows are decompressed on the host.
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-    if !koshelev && let Some(ctx) = crate::gpu::GpuContext::global() {
+    if let Some(ctx) = crate::gpu::GpuContext::global() {
         return fold_rows_device(
             r,
             x,
             rows,
             BN254_G2_COMPRESSED_BYTES,
             |raw, bits, groups| plan_g2_fold(raw, bits, groups, !skip_subgroup_check),
-            |planned, groups| fold_g2_groups_device(ctx, planned, groups),
+            |planned, groups| fold_g2_groups_device(ctx, planned, groups, koshelev),
             |folded, raw, bits, groups| {
-                finish_g2_fold(folded, raw, bits, groups, checker, skip_subgroup_check)
+                finish_g2_fold(
+                    folded,
+                    raw,
+                    bits,
+                    groups,
+                    checker,
+                    skip_subgroup_check,
+                    koshelev,
+                )
             },
             |raw, bits| {
-                fold_checked_slots(raw, bits, BN254_G2_COMPRESSED_BYTES, decode_g2, |_| {})
-                    .map(drop)
+                if koshelev {
+                    let mut cur = raw;
+                    let mut buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES];
+                    let mut tmp = G2SubgroupChecker::new();
+                    fold_g2_row(&mut cur, bits, &mut buf, &mut tmp, true, true).map(drop)
+                } else {
+                    fold_checked_slots(raw, bits, BN254_G2_COMPRESSED_BYTES, decode_g2, |_| {})
+                        .map(drop)
+                }
             },
         );
     }
@@ -2902,6 +2971,92 @@ type G2DeviceSums = (
     Option<PlannedMsm<ark_bn254::g2::Config>>,
 );
 
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn gather_koshelev_g1_triples(
+    raw: &[u8],
+    bits: &[Fr],
+    groups: usize,
+) -> Option<(Vec<u64>, Vec<u32>, usize)> {
+    let total_triples = bits.len() / 3;
+    let active: Vec<(usize, u32)> = (0..total_triples)
+        .filter_map(|t| {
+            let b = t * 3;
+            let m = u32::from(!bits[b].is_zero())
+                | (u32::from(!bits[b + 1].is_zero()) << 1)
+                | (u32::from(!bits[b + 2].is_zero()) << 2);
+            (m != 0).then_some((t, m))
+        })
+        .collect();
+    if active.is_empty() || groups * active.len() * 3 < DEVICE_FOLD_MIN_PTS {
+        return None;
+    }
+    let _s = prof::span("dec.fold.gather");
+    let n_active = active.len();
+    let row_bytes = bits.len() * BN254_G1_COMPRESSED_BYTES;
+    let mut recs = vec![0u64; groups * n_active * 12];
+    let mut masks = vec![0u32; groups * n_active];
+    recs.par_chunks_mut(n_active * 12)
+        .zip(masks.par_chunks_mut(n_active))
+        .zip(raw.par_chunks(row_bytes))
+        .for_each(|((dst_r, dst_m), row)| {
+            for ((dst, m_out), &(t, m)) in dst_r
+                .chunks_exact_mut(12)
+                .zip(dst_m.iter_mut())
+                .zip(&active)
+            {
+                let rec = &row[t * 96..(t + 1) * 96];
+                for (w, bytes) in dst.iter_mut().zip(rec.as_chunks::<8>().0) {
+                    *w = u64::from_le_bytes(*bytes);
+                }
+                *m_out = m;
+            }
+        });
+    Some((recs, masks, n_active))
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn fold_g1_koshelev_groups_device(
+    ctx: &crate::gpu::GpuContext,
+    prepared: Option<(Vec<u64>, Vec<u32>, usize)>,
+    groups: usize,
+) -> Option<Vec<Option<G1Projective>>> {
+    prepared.and_then(|(recs, masks, n_active)| {
+        let _s = prof::span("dec.fold.device");
+        crate::gpu::cuda_fold_g1_koshelev(ctx, &recs, &masks, groups, n_active)
+    })
+}
+
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+fn finish_g1_koshelev_fold(
+    device: Option<Vec<Option<G1Projective>>>,
+    raw: &[u8],
+    bits: &[Fr],
+    groups: usize,
+) -> Result<Vec<G1Projective>> {
+    let row_bytes = bits.len() * BN254_G1_COMPRESSED_BYTES;
+    let tail_start = (bits.len() / 3) * 3;
+    let tail_byte_off = tail_start * BN254_G1_COMPRESSED_BYTES;
+    debug_assert_eq!(raw.len(), groups * row_bytes);
+    (0..groups)
+        .map(|g| {
+            let row = &raw[g * row_bytes..(g + 1) * row_bytes];
+            if let Some(mut sum) = device.as_ref().and_then(|sums| sums[g]) {
+                for (j, bit) in bits[tail_start..].iter().enumerate() {
+                    if !bit.is_zero() {
+                        let off = tail_byte_off + j * BN254_G1_COMPRESSED_BYTES;
+                        sum += decode_g1(&row[off..off + BN254_G1_COMPRESSED_BYTES])?;
+                    }
+                }
+                Ok(sum)
+            } else {
+                let mut cur = row;
+                let mut buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES];
+                fold_g1_row_koshelev(&mut cur, bits, &mut buf)
+            }
+        })
+        .collect()
+}
+
 /// Folds `groups` G2 rows on the device as [`fold_g1_groups_device`] does. With a subgroup
 /// check planned, the device also runs its random linear combination over the points while
 /// it holds them.
@@ -2910,6 +3065,7 @@ fn fold_g2_groups_device(
     ctx: &crate::gpu::GpuContext,
     planned: Option<G2FoldPlan>,
     groups: usize,
+    koshelev: bool,
 ) -> Option<G2Folded> {
     let (slots, selected, coeffs) = planned?;
     let _s = prof::span("dec.fold.device");
@@ -2925,7 +3081,7 @@ fn fold_g2_groups_device(
         });
         (&coeffs[..], (1, c as u32, n_win as u32), layout)
     });
-    let folded = crate::gpu::cuda_fold_g2(ctx, &slots, groups, selected, msm)
+    let folded = crate::gpu::cuda_fold_g2_as(ctx, &slots, groups, selected, koshelev, msm)
         .map(|(sums, msm)| (sums, msm.map(PlannedMsm::from)));
     Some((folded, plan))
 }
@@ -2942,6 +3098,7 @@ fn finish_g2_fold(
     groups: usize,
     checker: &mut G2SubgroupChecker,
     skip_subgroup_check: bool,
+    koshelev: bool,
 ) -> Result<Vec<G2Projective>> {
     let row_bytes = bits.len() * BN254_G2_COMPRESSED_BYTES;
     debug_assert_eq!(raw.len(), groups * row_bytes);
@@ -2963,6 +3120,15 @@ fn finish_g2_fold(
             }
             _ => {}
         }
+    }
+    if koshelev {
+        let mut buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES];
+        return (0..groups)
+            .map(|g| {
+                let mut cur = &raw[g * row_bytes..(g + 1) * row_bytes];
+                fold_g2_row(&mut cur, bits, &mut buf, checker, skip_subgroup_check, true)
+            })
+            .collect();
     }
     (0..groups)
         .map(|g| {
@@ -3003,6 +3169,32 @@ fn fold_checked_row<P: SWCurveConfig>(
 
 fn deser_g2_chunk_mode(raw: &[u8], koshelev: bool) -> Result<Vec<G2Affine>> {
     if koshelev {
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        if raw.len() >= 1024 * BN254_G2_COMPRESSED_BYTES
+            && let Some(ctx) = crate::gpu::GpuContext::global()
+        {
+            let _s = prof::span("dec.decode.device");
+            let words: Vec<u64> = raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
+                .collect();
+            if let Some(opts) = crate::gpu::cuda_decompress_koshelev_g2(ctx, &words) {
+                return opts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, opt)| match opt {
+                        Some(pt) => Ok(pt),
+                        None => crate::koshelev::decompress_g2(&raw[i * 64..(i + 1) * 64], true)
+                            .map(|mut v| v.pop().expect("one point"))
+                            .map_err(|e| {
+                                PraxisError::DecryptionError(format!("invalid Koshelev G2: {e}"))
+                            }),
+                    })
+                    .collect();
+            }
+        }
         crate::koshelev::decompress_g2(raw, true)
             .map_err(|e| PraxisError::DecryptionError(format!("invalid Koshelev G2: {e}")))
     } else {

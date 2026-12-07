@@ -405,6 +405,69 @@ pub fn cuda_fold_g1(
     }))
 }
 
+/// [`cuda_fold_g1`] for ZCPX v5 Koshelev 96-byte G1 triples (`12` words per triple) with a
+/// 3-bit selection mask per triple.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub fn cuda_fold_g1_koshelev(
+    ctx: &GpuContext,
+    recs: &[u64],
+    masks: &[u32],
+    groups: usize,
+    group_triples: usize,
+) -> Option<Vec<Option<ark_bn254::G1Projective>>> {
+    use ark_bn254::Fq;
+    let out = ctx
+        .cuda
+        .fold_groups_koshelev_g1(recs, masks, groups, group_triples)?;
+    let f = |c: &[u64]| Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
+    Some(fold_sums(&out, 12, |c| ark_bn254::G1Projective {
+        x: f(&c[0..4]),
+        y: f(&c[4..8]),
+        z: f(&c[8..12]),
+    }))
+}
+
+/// CUDA Koshelev decompression of 96-byte G1 triple records (`12` little-endian words each).
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub fn cuda_decompress_koshelev_g1(
+    ctx: &GpuContext,
+    recs: &[u64],
+) -> Option<Vec<Option<ark_bn254::G1Affine>>> {
+    use ark_bn254::Fq;
+    use rayon::prelude::*;
+    let (pts, status) = ctx.cuda.decompress_koshelev_g1(recs)?;
+    let f = |c: &[u64]| Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
+    Some(
+        pts.par_chunks_exact(8)
+            .zip(status.par_iter())
+            .map(|(c, &st)| {
+                (st == 0).then(|| ark_bn254::G1Affine::new_unchecked(f(&c[0..4]), f(&c[4..8])))
+            })
+            .collect(),
+    )
+}
+
+/// CUDA Koshelev decompression of 64-byte G2 records (`8` little-endian words each).
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+pub fn cuda_decompress_koshelev_g2(
+    ctx: &GpuContext,
+    slots: &[u64],
+) -> Option<Vec<Option<ark_bn254::G2Affine>>> {
+    use ark_bn254::{Fq, Fq2};
+    use rayon::prelude::*;
+    let (pts, status) = ctx.cuda.decompress_koshelev_g2(slots)?;
+    let f = |c: &[u64]| Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
+    let f2 = |c: &[u64]| Fq2::new(f(&c[0..4]), f(&c[4..8]));
+    Some(
+        pts.par_chunks_exact(16)
+            .zip(status.par_iter())
+            .map(|(c, &st)| {
+                (st == 0).then(|| ark_bn254::G2Affine::new_unchecked(f2(&c[0..8]), f2(&c[8..16])))
+            })
+            .collect(),
+    )
+}
+
 /// CUDA decompression of the compressed G1 points in `slots` (four little-endian words each,
 /// as for [`cuda_fold_g1`]): each point, or `None` for a slot that holds anything but a finite
 /// point with canonical coordinates on the curve, which the caller decodes itself. Returns
@@ -467,13 +530,32 @@ pub fn cuda_fold_g2(
     Vec<Option<ark_bn254::G2Projective>>,
     Option<PlannedBuckets<ark_bn254::G2Projective>>,
 )> {
+    cuda_fold_g2_as(ctx, slots, groups, group_len, false, msm)
+}
+
+/// [`cuda_fold_g2`] with selectable ZCPX v5 Koshelev 64-byte G2 decoding when `koshelev` is true.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[allow(clippy::type_complexity)]
+pub fn cuda_fold_g2_as(
+    ctx: &GpuContext,
+    slots: &[u64],
+    groups: usize,
+    group_len: usize,
+    koshelev: bool,
+    msm: Option<(&[[u64; 4]], (usize, u32, u32), MsmLayout<'_>)>,
+) -> Option<(
+    Vec<Option<ark_bn254::G2Projective>>,
+    Option<PlannedBuckets<ark_bn254::G2Projective>>,
+)> {
     let asked = msm.is_some();
     let msm = msm.map(|(scalars, shape, layout)| cuda_backend::MsmRequest {
         scalars: scalars.as_flattened(),
         shape,
         layout,
     });
-    let mut out = ctx.cuda.fold_groups(slots, groups, group_len, true, msm)?;
+    let mut out = ctx
+        .cuda
+        .fold_groups_as(slots, groups, group_len, true, koshelev, msm)?;
     let planned = match out.msm.take() {
         Some(m) => Some(planned_buckets(m, 24, jacobian_g2)),
         None if asked => return None,
