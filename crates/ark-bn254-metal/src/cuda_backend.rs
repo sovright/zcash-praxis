@@ -536,9 +536,29 @@ impl CudaBackend {
         );
         #[cfg(feature = "hip")]
         let (ctx, module) = {
-            let ctx = CudaContext::new(0).ok()?;
-            let module = ctx.compile(KANGAROO_SRC, &["-O3"]).ok()?;
-            (ctx, module)
+            let devices = CudaContext::device_count().ok()?;
+            let debug_hip = std::env::var_os("PRAXIS_CUDA_DEBUG").is_some();
+            // Prefer the device with the most total VRAM (e.g. a discrete RX GPU over an iGPU),
+            // falling back across all reported HIP devices if compilation fails.
+            let mut candidates: Vec<(usize, usize, Arc<CudaContext>)> = (0..devices)
+                .filter_map(|ordinal| {
+                    let ctx = CudaContext::new(ordinal).ok()?;
+                    let total_mem = ctx.mem_get_info().map(|(_, total)| total).unwrap_or(0);
+                    Some((total_mem, ordinal, ctx))
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            candidates.into_iter().find_map(|(_, ordinal, ctx)| {
+                match ctx.compile(KANGAROO_SRC, &["-O3"]) {
+                    Ok(module) => Some((ctx, module)),
+                    Err(e) => {
+                        if debug_hip {
+                            eprintln!("praxis-hip: compile failed on device {ordinal}: {e}");
+                        }
+                        None
+                    }
+                }
+            })?
         };
         #[cfg(feature = "hip")]
         let kangaroo_walkers = KANGAROO_WALKERS;
@@ -1376,6 +1396,10 @@ impl CudaBackend {
         // SAFETY: as above.
         let mut status = unsafe { s.alloc::<u32>(nb) }.ok()?;
         let bd = MSM_BLOCK_DIM;
+        debug_assert!(
+            !g2 || bd <= 64,
+            "bucket_sum_g2 has __launch_bounds__(64, 1) on HIP"
+        );
         let cfg = LaunchConfig {
             grid_dim: (nb32.div_ceil(bd), 1, 1),
             block_dim: (bd, 1, 1),
@@ -1694,6 +1718,10 @@ impl CudaBackend {
 
     fn trace_launch(&self, sess: &mut TraceSession) -> Option<()> {
         self.on_device(|| {
+            debug_assert!(
+                self.block_dim <= 128,
+                "trace_keys has __launch_bounds__(128, 1) on HIP"
+            );
             let cfg = LaunchConfig {
                 grid_dim: (sess.n.div_ceil(self.block_dim), 1, 1),
                 block_dim: (self.block_dim, 1, 1),

@@ -99,7 +99,13 @@ __device__ __forceinline__ Fq29 fq29_sqr(Fq29 x) {
     return r;
 }
 
-// Handles the four BN254 exponents passed by the kernels:
+__device__ __forceinline__ bool u256_eq4(U256 a, u64 l0, u64 l1, u64 l2, u64 l3) {
+    return ((a.l[0] ^ l0) | (a.l[1] ^ l1) | (a.l[2] ^ l2) | (a.l[3] ^ l3)) == 0ull;
+}
+
+// Fast zero-spill addition-chain exponentiation for the four BN254 exponents used by the
+// kernels (`a` must be reduced, a < p; falls back to zero-scratch binary square-and-multiply
+// for any other exponent e >= 1):
 //   (p - 3) / 4 -> mode 0, (p + 1) / 4 -> mode 1, p - 2 -> mode 2,
 //   SIXTH_ROOT_EXP = 6^-1 mod ((p - 1) / 18) -> mode 3.
 __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
@@ -114,14 +120,39 @@ __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
         19,  9, 17, 17, 13, 27, 19,  9, 18, 19,  4, 17, 17, 41,  8, 23, 17, 13, 17,
         21, 30,  9,  8, 22, 18, 15, 22
     };
-    int mode = (e.l[0] == 0x4f082305b61f3f51ull) ? 0
-             : (e.l[0] == 0x4f082305b61f3f52ull) ? 1
-             : (e.l[0] == 0x8069cd98c2e95794ull) ? 3 : 2;
+    int mode =
+        u256_eq4(e, 0x4f082305b61f3f51ull, 0x65e05aa45a1c72a3ull,
+                    0x6e14116da0605617ull, 0x0c19139cb84c680aull) ? 0 :
+        u256_eq4(e, 0x4f082305b61f3f52ull, 0x65e05aa45a1c72a3ull,
+                    0x6e14116da0605617ull, 0x0c19139cb84c680aull) ? 1 :
+        u256_eq4(e, 0x3c208c16d87cfd45ull, 0x97816a916871ca8dull,
+                    0xb85045b68181585dull, 0x30644e72e131a029ull) ? 2 :
+        u256_eq4(e, 0x8069cd98c2e95794ull, 0x09626f99b1df5799ull,
+                    0x43cad3d1ee4aba9cull, 0x023d885f647fed57ull) ? 3 : -1;
     Fq29 a256 = fq29_unpack(a);
     U256 a261 = a;
 #pragma unroll
     for (int k = 0; k < 5; ++k) a261 = fq_dbl(a261);
     Fq29 a1 = fq29_unpack(a261);
+    if (mode < 0) {
+        Fq29 r = a1;
+        bool started = false;
+#pragma nounroll
+        for (int i = 253; i >= 0; --i) {
+            bool bit = ((e.l[i >> 6] >> (i & 63)) & 1ull) != 0ull;
+            if (started) {
+                r = fq29_sqr(r);
+                if (bit) r = fq29_mul(r, a1);
+            } else if (bit) {
+                started = true;
+            }
+        }
+        Fq29 one256;
+        one256.l[0] = 0x58f0d9du;  one256.l[1] = 0x1aea1c6eu; one256.l[2] = 0x11c2cf74u;
+        one256.l[3] = 0x11d651ebu; one256.l[4] = 0x1462c0a7u; one256.l[5] = 0x11b7bc3cu;
+        one256.l[6] = 0x1cbd99bau; one256.l[7] = 0x183340fbu; one256.l[8] = 0xe0a77u;
+        return fq29_pack(fq29_mul(r, one256));
+    }
     Fq29 a2 = fq29_sqr(a1);
     Fq29 a3 = fq29_mul(a2, a1);
     Fq29 a5 = fq29_mul(a3, a2);

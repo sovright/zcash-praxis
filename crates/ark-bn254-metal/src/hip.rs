@@ -14,7 +14,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
 
@@ -23,8 +23,10 @@ use libloading::Library;
 pub(crate) enum HipError {
     /// A shared library or one of its symbols is missing.
     Load(String),
-    /// A runtime call returned this non-zero `hipError_t` or `hiprtcResult`.
+    /// A HIP runtime call returned this non-zero `hipError_t`.
     Code(i32),
+    /// A HIPRTC compiler call returned this non-zero `hiprtcResult`.
+    Rtc(i32),
     /// The kernel source did not compile; the compiler's log.
     Compile(String),
     /// A request the bindings reject before calling the runtime.
@@ -36,6 +38,7 @@ impl std::fmt::Display for HipError {
         match self {
             Self::Load(what) => write!(f, "HIP runtime not available: {what}"),
             Self::Code(code) => write!(f, "HIP error {code}"),
+            Self::Rtc(code) => write!(f, "HIPRTC error {code}"),
             Self::Compile(log) => write!(f, "kernel compilation failed: {log}"),
             Self::Invalid(what) => write!(f, "invalid request: {what}"),
         }
@@ -138,6 +141,21 @@ macro_rules! sym {
 }
 
 impl Api {
+    /// Loads `libamdhip64`/`libhiprtc` and calls `hipInit(0)` at most once per process.
+    /// The loaded libraries are intentionally leaked for the process lifetime because
+    /// unloading `libamdhip64` via `dlclose` after `hipInit` is unsupported by ROCm and can
+    /// crash or hang on exit.
+    fn global() -> HipResult<&'static Self> {
+        static API: OnceLock<HipResult<&'static Api>> = OnceLock::new();
+        API.get_or_init(|| {
+            let api = Self::load()?;
+            // SAFETY: plain runtime initialization called once per process.
+            check(unsafe { (api.init)(0) })?;
+            Ok(Box::leak(Box::new(api)))
+        })
+        .clone()
+    }
+
     fn load() -> HipResult<Self> {
         let hip = open(&["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"])?;
         let rtc = open(&["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"])?;
@@ -182,6 +200,14 @@ fn check(code: c_int) -> HipResult<()> {
         Ok(())
     } else {
         Err(HipError::Code(code))
+    }
+}
+
+fn check_rtc(code: c_int) -> HipResult<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(HipError::Rtc(code))
     }
 }
 
@@ -242,7 +268,7 @@ fn device_arch(api: &Api, ordinal: c_int) -> Option<String> {
 
 /// One HIP device.
 pub(crate) struct HipContext {
-    api: Api,
+    api: &'static Api,
     ordinal: c_int,
     name: String,
     arch: Option<String>,
@@ -273,14 +299,22 @@ impl std::fmt::Debug for HipContext {
 }
 
 impl HipContext {
+    /// Number of HIP devices reported by the runtime.
+    pub(crate) fn device_count() -> HipResult<usize> {
+        let api = Api::global()?;
+        let mut count: c_int = 0;
+        // SAFETY: plain runtime call with a valid out-pointer.
+        unsafe { check((api.get_device_count)(&mut count))? };
+        usize::try_from(count).map_err(|_| HipError::Invalid("negative device count"))
+    }
+
     /// Loads the runtime and selects device `ordinal`.
     pub(crate) fn new(ordinal: usize) -> HipResult<Arc<Self>> {
-        let api = Api::load()?;
+        let api = Api::global()?;
         let ordinal = c_int::try_from(ordinal).map_err(|_| HipError::Invalid("device ordinal"))?;
         let mut count: c_int = 0;
-        // SAFETY: plain runtime calls with valid out-pointers.
+        // SAFETY: plain runtime call with a valid out-pointer.
         unsafe {
-            check((api.init)(0))?;
             check((api.get_device_count)(&mut count))?;
         }
         if ordinal >= count {
@@ -300,10 +334,10 @@ impl HipContext {
         let name = unsafe { CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
             .into_owned();
-        let arch = device_arch(&api, ordinal);
+        let arch = device_arch(api, ordinal);
         let mut stream: Ptr = std::ptr::null_mut();
         {
-            let _device = bind_device(&api, ordinal)?;
+            let _device = bind_device(api, ordinal)?;
             // A scheduling hint: without it the waits only cost more host time.
             // SAFETY: plain flags for the device just selected.
             let _ = unsafe { (api.set_device_flags)(HIP_DEVICE_SCHEDULE_BLOCKING_SYNC) };
@@ -341,7 +375,7 @@ impl HipContext {
 
     /// Selects this device for the calling thread until the result is dropped.
     fn bind(&self) -> HipResult<DeviceGuard<'_>> {
-        bind_device(&self.api, self.ordinal)
+        bind_device(self.api, self.ordinal)
     }
 
     /// Compiles HIP C++ `src` for this device and loads the result.
@@ -368,11 +402,11 @@ impl HipContext {
             .map(|o| CString::new(o).map_err(|_| HipError::Invalid("NUL in compile option")))
             .collect::<HipResult<_>>()?;
         let option_ptrs: Vec<*const c_char> = options.iter().map(|o| o.as_ptr()).collect();
-        let api = &self.api;
+        let api = self.api;
         let mut prog: Ptr = std::ptr::null_mut();
         // SAFETY: the strings outlive the calls; `prog` is destroyed on every path below.
         unsafe {
-            check((api.rtc_create_program)(
+            check_rtc((api.rtc_create_program)(
                 &mut prog,
                 src.as_ptr(),
                 name.as_ptr(),
@@ -402,9 +436,9 @@ impl HipContext {
                     return Err(HipError::Compile(format!("hiprtc error {compiled}: {log}")));
                 }
                 let mut len = 0usize;
-                check((api.rtc_get_code_size)(prog, &mut len))?;
+                check_rtc((api.rtc_get_code_size)(prog, &mut len))?;
                 let mut code = vec![0u8; len];
-                check((api.rtc_get_code)(prog, code.as_mut_ptr().cast()))?;
+                check_rtc((api.rtc_get_code)(prog, code.as_mut_ptr().cast()))?;
                 let mut module: Ptr = std::ptr::null_mut();
                 check((api.module_load_data)(&mut module, code.as_ptr().cast()))?;
                 Ok(module)
@@ -504,8 +538,9 @@ impl<T> HipSlice<T> {
         };
         assert!(start <= end && end <= self.len, "device slice out of range");
         HipView {
-            // SAFETY: `start <= len`, so the offset stays inside (or one past) the buffer.
-            ptr: unsafe { self.ptr.cast::<T>().add(start) }.cast(),
+            // Use `wrapping_add` rather than `add` because device pointers are not Rust host
+            // allocations.
+            ptr: self.ptr.cast::<T>().wrapping_add(start).cast(),
             len: end - start,
             _buffer: PhantomData,
         }

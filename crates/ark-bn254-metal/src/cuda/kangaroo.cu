@@ -581,6 +581,8 @@ __device__ __forceinline__ u64 trace_step(U256 *w, const U256 *k, int j) {
 // HIP (AMD): keep the window in registers and pre-shifted recurrence coefficients in LDS,
 // accumulating all six 9 x 29-bit products into one 17-limb sum before a single Montgomery
 // reduction (567 multiply-adds per step instead of 6 * 162 = 972, with no call overhead).
+// Worst-case column sum is ~0.797 * 2^64 (up to 7 products fit before u64 overflow); inputs
+// must be reduced (< p).
 extern "C" __global__ __launch_bounds__(128, 1) void trace_keys(
     U256 *state, const U256 *coeffs, u32 n, u32 steps, u64 *keys)
 {
