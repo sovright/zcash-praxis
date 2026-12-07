@@ -5,12 +5,16 @@
 //! (e.g., non-macOS hosts, sandboxed environments without IOKit GPU access, or when
 //! `PRAXIS_DISABLE_GPU` is set).
 
+pub mod aarch64_fq;
 pub mod booth;
 pub mod enc;
 pub mod fq_mont;
 pub mod kangaroo;
+pub mod koshelev;
 #[cfg(target_os = "macos")]
 mod metal_backend;
+pub mod msm;
+pub mod xtr_bsgs;
 
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
@@ -23,9 +27,16 @@ use ark_ff::Field;
 use self::fq_mont::{GpuFq2, GpuU256};
 
 pub use enc::{
-    batch_enc1_affine, batch_enc1_compressed_into, batch_enc2_affine, batch_enc2_compressed_into,
+    batch_decompress_g1, batch_decompress_g2, batch_enc1_affine, batch_enc1_compressed_into,
+    batch_enc2_affine, batch_enc2_compressed_into,
 };
 pub use kangaroo::find_t_kangaroo_parallel;
+pub use koshelev::{
+    batch_enc1_koshelev_into, batch_enc2_koshelev_into, koshelev_compress_g1_triples,
+    koshelev_compress_g2, koshelev_decompress_g1_triples, koshelev_decompress_g2,
+};
+pub use msm::msm_g1;
+pub use xtr_bsgs::{XtrBabyPrecomp, find_t_xtr_bsgs};
 
 fn gpu_disabled_by_env() -> bool {
     std::env::var("PRAXIS_DISABLE_GPU")

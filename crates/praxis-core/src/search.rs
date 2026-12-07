@@ -615,6 +615,32 @@ where
 
     let sigma_t = honest_t_sigma(n_vars, g);
     let stage0_f = (2.0 * sigma_t).ceil();
+    let stage1_f = (6.0 * sigma_t).ceil();
+
+    // Collect progressive bounds so GPU XTR BSGS builds the baby-step table ONCE and reuses
+    // it across Stage 0 (±2σ_t), Stage 1 (±6σ_t), and Stage 2 (±t_bound).
+    let mut gpu_bounds = Vec::with_capacity(3);
+    if stage0_f.is_finite() && stage0_f > 0.0 && stage0_f < (t_bound as f64) {
+        let b0 = (stage0_f as u128).max(1);
+        if b0 > (1u128 << 20) && b0 < t_bound {
+            gpu_bounds.push(b0);
+        }
+    }
+    if stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
+        let b1 = (stage1_f as u128).max(1);
+        if b1 > (1u128 << 20) && b1 < t_bound && gpu_bounds.last().copied() != Some(b1) {
+            gpu_bounds.push(b1);
+        }
+    }
+    if t_bound > (1u128 << 20) {
+        gpu_bounds.push(t_bound);
+    }
+    if !gpu_bounds.is_empty()
+        && let Some(res) = B::try_gpu_windowed_dlog(target, base, &gpu_bounds)
+    {
+        return res;
+    }
+
     if stage0_f.is_finite() && stage0_f > 0.0 && stage0_f < (t_bound as f64) {
         let stage0_bound = (stage0_f as u128).max(1);
         if stage0_bound > (1u128 << 20)
@@ -631,7 +657,6 @@ where
         }
     }
 
-    let stage1_f = (6.0 * sigma_t).ceil();
     if stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
         let stage1_bound = (stage1_f as u128).max(1);
         if stage1_bound < t_bound {
