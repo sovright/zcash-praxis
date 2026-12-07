@@ -503,9 +503,8 @@ mod ed25519_impl {
         type ScalarField = Ed25519Fr;
 
         const COFACTOR: &'static [u64] = &[8];
-        const COFACTOR_INV: Ed25519Fr = MontFp!(
-            "2713877091499598330239944961141122840321418634767465352250731601857045344121"
-        );
+        const COFACTOR_INV: Ed25519Fr =
+            MontFp!("2713877091499598330239944961141122840321418634767465352250731601857045344121");
     }
 
     impl MontCurveConfig for Ed25519Config {
@@ -541,9 +540,7 @@ mod ed25519_impl {
     pub type Ed25519Projective = twisted_edwards::Projective<Ed25519Config>;
 }
 
-pub use ed25519_impl::{
-    Ed25519Affine, Ed25519Config, Ed25519Fq, Ed25519Fr, Ed25519Projective,
-};
+pub use ed25519_impl::{Ed25519Affine, Ed25519Config, Ed25519Fq, Ed25519Fr, Ed25519Projective};
 
 /// Encode a non-identity prime-order `Ed25519Projective` point in canonical RFC 8032 32-byte format.
 pub fn ed25519_to_rfc8032_compressed(pt: &Ed25519Projective) -> Result<[u8; 32], String> {
@@ -5924,7 +5921,8 @@ pub fn create_zkpoce_stream_with_curve_and_kdf<
             ),
         }
         .map_err(|e| format!("ZCPX streaming encrypt failed: {e}"))?;
-        tee.flush().map_err(|e| format!("ct_scratch flush failed: {e}"))?;
+        tee.flush()
+            .map_err(|e| format!("ct_scratch flush failed: {e}"))?;
         (tee.written, tee.header_buf, tee.gt_buf, tee.hasher)
     };
     if written != expected_ct_len {

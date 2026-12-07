@@ -1,5 +1,6 @@
 use ark_bn254::Fr;
 use ark_ff::{FftField, Field, PrimeField};
+use ark_poly::{EvaluationDomain, Radix2EvaluationDomain};
 
 use crate::forms::{FormOracle, Seed};
 use crate::params::Params;
@@ -7,7 +8,7 @@ use crate::params::Params;
 /// Element of the Kummer extension `F_q[X] / (X^n - c0)`, mirroring `Praxis.KPoly`.
 pub type KPoly<F = Fr> = Vec<F>;
 
-/// Raw polynomial product of two `KPoly`s of length `n` (output length `2*n - 1`).
+/// Raw polynomial product of two length-`n` `KPoly`s, padded to `2*n` coefficients.
 /// Mirrors `Praxis.rawMul` (`Praxis/Kummer.lean`).
 pub fn raw_mul<F: Field>(a: &[F], b: &[F]) -> Vec<F> {
     let n = a.len();
@@ -23,6 +24,43 @@ pub fn raw_mul<F: Field>(a: &[F], b: &[F]) -> Vec<F> {
         }
     }
     out
+}
+
+/// Ordinary convolution padded to the same length as `raw_mul`. The transform
+/// covers the full product before Kummer reduction or quotient extraction.
+pub(crate) fn raw_mul_fast<F: FftField>(a: &[F], b: &[F]) -> Vec<F> {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    if n < 128 {
+        return raw_mul(a, b);
+    }
+    // The schoolbook loop skips zero coefficients in its left operand.
+    // Sparse witnesses (in particular constant forms) can beat a transform.
+    const MIN_FFT_TERMS: usize = 8;
+    let sparse = |poly: &[F]| {
+        poly.iter()
+            .filter(|c| !c.is_zero())
+            .take(MIN_FFT_TERMS)
+            .count()
+            < MIN_FFT_TERMS
+    };
+    if sparse(a) {
+        return raw_mul(a, b);
+    }
+    if sparse(b) {
+        return raw_mul(b, a);
+    }
+    let Some(domain) = Radix2EvaluationDomain::<F>::new(2 * n - 1) else {
+        return raw_mul(a, b);
+    };
+    let mut product = domain.fft(a);
+    let rhs = domain.fft(b);
+    for (value, factor) in product.iter_mut().zip(rhs) {
+        *value *= factor;
+    }
+    domain.ifft_in_place(&mut product);
+    product.resize(2 * n, F::zero());
+    product
 }
 
 /// Reduce modulo `X^n - c0`, mirroring `Praxis.reduceP` (`Praxis/Kummer.lean`).
@@ -72,7 +110,7 @@ pub fn sigma_vecs<F: Field>(beta: F, s: usize, a: &[Vec<F>]) -> Vec<Vec<F>> {
 
 /// Multiplication in the Kummer field `F_q[X] / (X^n - c0)`, mirroring `Praxis.kmul`.
 pub fn kmul<F: PrimeField>(params: &Params, a: &[F], b: &[F]) -> KPoly<F> {
-    reduce_p(params.n, params.c0_field::<F>(), &raw_mul(a, b))
+    reduce_p(params.n, params.c0_field::<F>(), &raw_mul_fast(a, b))
 }
 
 /// `zOf v x : Fin n -> F_q` given by `e -> dot(v[e], x)`, mirroring `Praxis.zOf`.
@@ -144,5 +182,31 @@ impl<F: PrimeField + FftField> HonestWeights<F> {
     /// `wKey v x = Uw v x 0`.
     pub fn w_key(&self) -> F {
         self.uw(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ff::{AdditiveGroup, UniformRand};
+    use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn raw_fast_product_preserves_padding_and_coefficients() {
+        let mut rng = StdRng::seed_from_u64(0xFA57);
+        for n in [0, 8, 128, 192] {
+            let a: Vec<_> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+            let mut b: Vec<_> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+            assert_eq!(raw_mul_fast(&a, &b), raw_mul(&a, &b));
+            b.fill(Fr::ZERO);
+            assert_eq!(raw_mul_fast(&a, &b), vec![Fr::ZERO; 2 * n]);
+            if n > 0 {
+                b[n - 1] = Fr::ONE;
+                assert_eq!(raw_mul_fast(&a, &b), raw_mul(&a, &b));
+            }
+        }
+        // BN254's base field has two-adicity one and must use the fallback.
+        let a: Vec<_> = (0..192).map(|_| ark_bn254::Fq::rand(&mut rng)).collect();
+        assert_eq!(raw_mul_fast(&a, &a), raw_mul(&a, &a));
     }
 }

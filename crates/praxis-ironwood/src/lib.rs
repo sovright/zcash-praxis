@@ -48,11 +48,17 @@ pub use arch_a_we::{
     build_arch_a_pairing_relation, decrypt_arch_a_pairing_we, encrypt_arch_a_pairing_we,
     sample_arch_a_pairing_statement,
 };
+pub use bls12_381::{
+    Bls12_381, Bls12_381Config, Bls12_381Fq, Bls12_381Fq2, Bls12_381Fq12, Bls12_381Fr,
+    Bls12_381G1Affine, Bls12_381G1Projective, Bls12_381G2Affine, Bls12_381G2Projective,
+    bls12_381_aggregate_pks, bls12_381_aggregate_sigs, bls12_381_hash_to_g2,
+    bls12_381_keygen_from_seed, bls12_381_sign, bls12_381_verify_aggregate,
+};
 pub use bn254_verifier::{
     Bn254G1Var, Bn254G2Var, Groth16RelationSummary, NonNativeFq2Var, NonNativeFqVar,
     compile_groth16_proof_curve_checks,
 };
-pub use compiler::{BitVar, BooleanRelationBuilder};
+pub use compiler::{BitVar, BooleanRelationBuilder, MillerLoopLayout};
 pub use eagen_groth16::{
     CurvePolyFq2, EAGEN_MACRO_STEPS, EagenDivisorWitness, EagenGroth16Metrics,
     EagenMacroStepWitness, compile_eagen_groth16_verifier_in_params, derive_eagen_challenge_point,
@@ -81,8 +87,8 @@ pub use groth16_bridge::{
     prove_full_ironwood_action_groth16, prove_ironwood_action_groth16,
 };
 pub use groth16_fused::{
-    SymFq, compile_fused_groth16_pairing_verifier, compile_fused_groth16_pairing_verifier_in_params,
-    compile_fused_groth16_relation_from_vk,
+    SymFq, compile_fused_groth16_pairing_verifier,
+    compile_fused_groth16_pairing_verifier_in_params, compile_fused_groth16_relation_from_vk,
 };
 pub use groth16_pairing::{
     FullGroth16VerifierMetrics, Groth16PairingWitness, NonNativeFq12Var, affine_miller_loop,
@@ -161,6 +167,32 @@ pub use sinsemilla::{
     merkle_chunks, merkle_crh, note_commit, note_commit_chunks, sinsemilla_hash,
     sinsemilla_hash_to_point, sinsemilla_s, sinsemilla_step,
 };
+pub use solana_alpenglow::{
+    ALPENGLOW_COMMITTEE_SIZE, ALPENGLOW_MERKLE_DEPTH, AlpenglowEpochValset,
+    AlpenglowFinalityCircuit, AlpenglowFinalityStatement, AlpenglowFinalityWitness,
+    AlpenglowGroth16Proof, AlpenglowQuorumMode, AlpenglowValidator, Frost2of2KeyPackage,
+    RedPallasAdaptorPreSig, RedPallasSignature, SolanaAlpenglowDemoReport, SolanaEscrowClaimSig,
+    SolanaEscrowPda, SolanaEscrowState, SolanaFlowALock, SolanaFlowBLock, ZcashRefundTxPlan,
+    alpenglow_cert_digests, alpenglow_proof_to_groth16_package, build_alpenglow_arch_a_statement,
+    compile_alpenglow_fused_groth16_verifier, complete_redpallas_adaptor_sig,
+    create_redpallas_adaptor_presig, frost_2of2_adaptor_presign, frost_2of2_keygen,
+    frost_2of2_sign_refund_tx, initialize_solana_escrow, prove_alpenglow_finality_groth16,
+    refund_solana_escrow, run_solana_alpenglow_demo, sign_solana_escrow_claim, solana_flow_a_claim,
+    solana_flow_a_lock, solana_flow_a_verify_before_paying, solana_flow_b_claim,
+    solana_flow_b_lock, solana_flow_b_verify_before_paying, solana_merkle_root,
+    solana_transfer_leaf, verify_alpenglow_finality_groth16, verify_and_claim_solana_escrow,
+    verify_redpallas_adaptor_presig, verify_redpallas_sig,
+};
+#[cfg(feature = "solana-rpc")]
+pub use solana_rpc::live_client::{
+    SolanaLiveClient, build_claim_escrow_ix, build_initialize_escrow_ix, build_refund_escrow_ix,
+    derive_escrow_pda,
+};
+pub use solana_rpc::{
+    ALPENGLOW_VOTOR_DOMAIN, AlpenglowRpcCertificateBundle, MockSolanaAlpenglowRpcServer,
+    SolanaAlpenglowRpcClient, bls_g1_from_hex, bls_g1_to_hex, bls_g2_from_hex, bls_g2_to_hex,
+    votor_vote_message,
+};
 pub use trustless_circuit::{
     TrustlessIronwoodPayCircuit, TrustlessIronwoodSwapCircuit, finalized_block_header_digest,
     merchant_pallas_addr_digest, poseidon_bn254_hash_2, poseidon_bn254_hash_4,
@@ -187,38 +219,6 @@ pub use vwe_swap::{
     sample_vwe_arch_a_statement, verify_vwe_bundle_before_paying, vwe_arch_a_praxis_params,
     write_vwe_bundle,
 };
-pub use bls12_381::{
-    Bls12_381, Bls12_381Config, Bls12_381Fq, Bls12_381Fq2, Bls12_381Fq12, Bls12_381Fr,
-    Bls12_381G1Affine, Bls12_381G1Projective, Bls12_381G2Affine, Bls12_381G2Projective,
-    bls12_381_aggregate_pks, bls12_381_aggregate_sigs, bls12_381_hash_to_g2,
-    bls12_381_keygen_from_seed, bls12_381_sign, bls12_381_verify_aggregate,
-};
-pub use solana_alpenglow::{
-    ALPENGLOW_COMMITTEE_SIZE, ALPENGLOW_MERKLE_DEPTH, AlpenglowEpochValset,
-    AlpenglowFinalityCircuit, AlpenglowFinalityStatement, AlpenglowFinalityWitness,
-    AlpenglowGroth16Proof, AlpenglowQuorumMode, AlpenglowValidator, Frost2of2KeyPackage,
-    RedPallasAdaptorPreSig, RedPallasSignature, SolanaAlpenglowDemoReport, SolanaEscrowClaimSig,
-    SolanaEscrowPda, SolanaEscrowState, SolanaFlowALock, SolanaFlowBLock, ZcashRefundTxPlan,
-    alpenglow_cert_digests, alpenglow_proof_to_groth16_package, build_alpenglow_arch_a_statement,
-    compile_alpenglow_fused_groth16_verifier, complete_redpallas_adaptor_sig,
-    create_redpallas_adaptor_presig, frost_2of2_adaptor_presign, frost_2of2_keygen,
-    frost_2of2_sign_refund_tx, initialize_solana_escrow, prove_alpenglow_finality_groth16,
-    refund_solana_escrow, run_solana_alpenglow_demo, sign_solana_escrow_claim,
-    solana_flow_a_claim, solana_flow_a_lock, solana_flow_a_verify_before_paying,
-    solana_flow_b_claim, solana_flow_b_lock, solana_flow_b_verify_before_paying,
-    solana_merkle_root, solana_transfer_leaf, verify_alpenglow_finality_groth16,
-    verify_and_claim_solana_escrow, verify_redpallas_adaptor_presig, verify_redpallas_sig,
-};
-pub use solana_rpc::{
-    ALPENGLOW_VOTOR_DOMAIN, AlpenglowRpcCertificateBundle, MockSolanaAlpenglowRpcServer,
-    SolanaAlpenglowRpcClient, bls_g1_from_hex, bls_g1_to_hex, bls_g2_from_hex, bls_g2_to_hex,
-    votor_vote_message,
-};
-#[cfg(feature = "solana-rpc")]
-pub use solana_rpc::live_client::{
-    SolanaLiveClient, build_claim_escrow_ix, build_initialize_escrow_ix, build_refund_escrow_ix,
-    derive_escrow_pda,
-};
 pub use zk_poce::{
     AdaptorCurve, AdaptorCurveId, Ed25519Affine, Ed25519Curve, Ed25519Fq, Ed25519Fr,
     Ed25519Projective, FactoredExponents, MAX_ZKPOCE_BENCHMARK_ROUNDS, MAX_ZVP2_CT_BYTES,
@@ -229,11 +229,12 @@ pub use zk_poce::{
     ZkPoceVerificationReport, claim_zkpoce_adaptor_secret, claim_zkpoce_adaptor_secret_with_curve,
     claim_zkpoce_stream_with_curve, compute_factored_exponents_native, create_zkpoce_bundle,
     create_zkpoce_bundle_with_curve, create_zkpoce_bundle_with_curve_and_kdf,
-    create_zkpoce_stream_with_curve_and_kdf, ed25519_from_rfc8032_compressed, ed25519_to_rfc8032_compressed, read_zkpoce_bundle,
-    secp256k1_from_evm_uncompressed, secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed,
-    secp256k1_to_sec1_compressed, setup_zkpoce_params, setup_zkpoce_params_with_kdf,
-    verify_zkpoce_bundle, verify_zkpoce_bundle_with_curve, verify_zkpoce_stream_with_curve,
-    write_zkpoce_bundle, zkpoce_benchmark_report, zkpoce_benchmark_report_with_kdf,
+    create_zkpoce_stream_with_curve_and_kdf, ed25519_from_rfc8032_compressed,
+    ed25519_to_rfc8032_compressed, read_zkpoce_bundle, secp256k1_from_evm_uncompressed,
+    secp256k1_from_sec1_compressed, secp256k1_to_evm_uncompressed, secp256k1_to_sec1_compressed,
+    setup_zkpoce_params, setup_zkpoce_params_with_kdf, verify_zkpoce_bundle,
+    verify_zkpoce_bundle_with_curve, verify_zkpoce_stream_with_curve, write_zkpoce_bundle,
+    zkpoce_benchmark_report, zkpoce_benchmark_report_with_kdf,
 };
 
 #[cfg(test)]

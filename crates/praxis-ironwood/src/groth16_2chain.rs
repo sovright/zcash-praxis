@@ -39,11 +39,11 @@ use ark_ec::{
     AffineRepr, CurveGroup,
     pairing::{MillerLoopOutput, Pairing, PairingOutput},
 };
-use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, BigInteger, Field, MontFp, One, PrimeField, Zero};
 use ark_groth16::{Proof, VerifyingKey};
 use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
-use crate::compiler::{BitVar, BooleanRelationBuilder};
+use crate::compiler::{BitVar, BooleanRelationBuilder, MillerLoopLayout};
 use crate::k6_curve::{
     CP6_ATE_C0, CP6_ATE_C1, CP6_TWIST_FROB_X, CP6_U_BN, Cp6, Fp, Fp3, Fp6, G1Affine, G1Projective,
     G2Affine,
@@ -186,6 +186,18 @@ pub struct TwoChainGroth16Metrics {
 // Preserved native-Fr algebraic benchmark in Params::main_bn254()
 // ---------------------------------------------------------------------------
 
+const NATIVE_FR6_CURVE_B: Fr = MontFp!("22");
+
+// Public M pinned by the original Fr6 fixture, in Fr6::to_coords order.
+const NATIVE_FR6_TERMINAL: [Fr; 6] = [
+    MontFp!("7924709831219145843760691075401010527844963257974096610325995856733435153577"),
+    MontFp!("3623804385932677290574852455943977034548703014139474428799107503916272034096"),
+    MontFp!("382636755780016160799842430635930562574295890439406527399700163367938254068"),
+    MontFp!("5779512254850662704927874122258593785899884317861953086372576925612626006533"),
+    MontFp!("20760370670252086021563992220808685770794706286411627005624215442978232949489"),
+    MontFp!("4458403323409071179414788773462295125564958026273213855720897785967718663989"),
+];
+
 #[derive(Clone, Debug)]
 struct NativeSymFr {
     form: Vec<(usize, Fr)>,
@@ -319,162 +331,120 @@ impl NativeSymFr6 {
         }
     }
 
+    // Coefficients of the product in the Fr6 tower basis used by Fr6::mul_el.
+    const PRODUCTS: [&'static [(u64, usize, usize)]; 6] = [
+        &[
+            (1, 0, 0),
+            (5, 1, 1),
+            (1, 2, 4),
+            (5, 3, 5),
+            (1, 4, 2),
+            (5, 5, 3),
+            (5, 2, 5),
+            (5, 3, 4),
+            (5, 4, 3),
+            (5, 5, 2),
+        ],
+        &[
+            (1, 0, 1),
+            (1, 1, 0),
+            (1, 2, 4),
+            (5, 3, 5),
+            (1, 4, 2),
+            (5, 5, 3),
+            (1, 2, 5),
+            (1, 3, 4),
+            (1, 4, 3),
+            (1, 5, 2),
+        ],
+        &[
+            (1, 0, 2),
+            (5, 1, 3),
+            (1, 2, 0),
+            (5, 3, 1),
+            (1, 4, 4),
+            (5, 5, 5),
+            (5, 4, 5),
+            (5, 5, 4),
+        ],
+        &[
+            (1, 0, 3),
+            (1, 1, 2),
+            (1, 2, 1),
+            (1, 3, 0),
+            (1, 4, 4),
+            (5, 5, 5),
+            (1, 4, 5),
+            (1, 5, 4),
+        ],
+        &[
+            (1, 0, 4),
+            (5, 1, 5),
+            (1, 4, 0),
+            (5, 5, 1),
+            (1, 2, 2),
+            (5, 3, 3),
+        ],
+        &[
+            (1, 0, 5),
+            (1, 1, 4),
+            (1, 4, 1),
+            (1, 5, 0),
+            (1, 2, 3),
+            (1, 3, 2),
+        ],
+    ];
+
+    fn products(
+        &self,
+        rhs: &Self,
+        coord: usize,
+    ) -> impl Iterator<Item = (Fr, NativeSymFr, NativeSymFr)> {
+        Self::PRODUCTS[coord]
+            .iter()
+            .map(move |&(coefficient, i, j)| {
+                (Fr::from(coefficient), self.c[i].clone(), rhs.c[j].clone())
+            })
+    }
+
     fn mul(b: &mut BooleanRelationBuilder, a: &Self, y: &Self) -> Self {
         let val = a.val.mul_el(y.val);
-        let one = Fr::one();
-        let five = Fr::from(5u64);
         let zero = NativeSymFr::from_const(Fr::zero());
-
-        let pairs: [Vec<(Fr, usize, usize)>; 6] = [
-            vec![
-                (one, 0, 0),
-                (five, 1, 1),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (five, 2, 5),
-                (five, 3, 4),
-                (five, 4, 3),
-                (five, 5, 2),
-            ],
-            vec![
-                (one, 0, 1),
-                (one, 1, 0),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (one, 2, 5),
-                (one, 3, 4),
-                (one, 4, 3),
-                (one, 5, 2),
-            ],
-            vec![
-                (one, 0, 2),
-                (five, 1, 3),
-                (one, 2, 0),
-                (five, 3, 1),
-                (one, 4, 4),
-                (five, 5, 5),
-                (five, 4, 5),
-                (five, 5, 4),
-            ],
-            vec![
-                (one, 0, 3),
-                (one, 1, 2),
-                (one, 2, 1),
-                (one, 3, 0),
-                (one, 4, 4),
-                (five, 5, 5),
-                (one, 4, 5),
-                (one, 5, 4),
-            ],
-            vec![
-                (one, 0, 4),
-                (five, 1, 5),
-                (one, 4, 0),
-                (five, 5, 1),
-                (one, 2, 2),
-                (five, 3, 3),
-            ],
-            vec![
-                (one, 0, 5),
-                (one, 1, 4),
-                (one, 4, 1),
-                (one, 5, 0),
-                (one, 2, 3),
-                (one, 3, 2),
-            ],
-        ];
-
-        let c = std::array::from_fn(|k| {
-            let prods: Vec<(Fr, NativeSymFr, NativeSymFr)> = pairs[k]
-                .iter()
-                .map(|&(alpha, u, v)| (alpha, a.c[u].clone(), y.c[v].clone()))
-                .collect();
-            let out = native_enforce_bilinear(b, &prods, &zero, true, Fr::zero()).unwrap();
-            debug_assert_eq!(out.val, val.to_coords()[k]);
+        let c = std::array::from_fn(|i| {
+            let products: Vec<_> = a.products(y, i).collect();
+            let out = native_enforce_bilinear(b, &products, &zero, true, Fr::zero()).unwrap();
+            debug_assert_eq!(out.val, val.to_coords()[i]);
             out
         });
         Self { c, val }
     }
 
     fn enforce_mul_eq_const(b: &mut BooleanRelationBuilder, a: &Self, y: &Self, target: Fr6) {
-        let target_c = target.to_coords();
-        let one = Fr::one();
-        let five = Fr::from(5u64);
         let zero = NativeSymFr::from_const(Fr::zero());
+        for (i, t) in target.to_coords().into_iter().enumerate() {
+            let products: Vec<_> = a.products(y, i).collect();
+            native_enforce_bilinear(b, &products, &zero, false, t);
+        }
+    }
 
-        let pairs: [Vec<(Fr, usize, usize)>; 6] = [
-            vec![
-                (one, 0, 0),
-                (five, 1, 1),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (five, 2, 5),
-                (five, 3, 4),
-                (five, 4, 3),
-                (five, 5, 2),
-            ],
-            vec![
-                (one, 0, 1),
-                (one, 1, 0),
-                (one, 2, 4),
-                (five, 3, 5),
-                (one, 4, 2),
-                (five, 5, 3),
-                (one, 2, 5),
-                (one, 3, 4),
-                (one, 4, 3),
-                (one, 5, 2),
-            ],
-            vec![
-                (one, 0, 2),
-                (five, 1, 3),
-                (one, 2, 0),
-                (five, 3, 1),
-                (one, 4, 4),
-                (five, 5, 5),
-                (five, 4, 5),
-                (five, 5, 4),
-            ],
-            vec![
-                (one, 0, 3),
-                (one, 1, 2),
-                (one, 2, 1),
-                (one, 3, 0),
-                (one, 4, 4),
-                (five, 5, 5),
-                (one, 4, 5),
-                (one, 5, 4),
-            ],
-            vec![
-                (one, 0, 4),
-                (five, 1, 5),
-                (one, 4, 0),
-                (five, 5, 1),
-                (one, 2, 2),
-                (five, 3, 3),
-            ],
-            vec![
-                (one, 0, 5),
-                (one, 1, 4),
-                (one, 4, 1),
-                (one, 5, 0),
-                (one, 2, 3),
-                (one, 3, 2),
-            ],
-        ];
+    // h = 1/f, so h_next * line = h². Since h starts at the unit c, this
+    // equality forces both factors on the left to remain units.
+    fn square_div_line(b: &mut BooleanRelationBuilder, h: &Self, line: &Self) -> Result<Self> {
+        let inv = line
+            .val
+            .inv()
+            .ok_or_else(|| PraxisError::InvalidWitness("noninvertible Fr6 Miller line".into()))?;
+        let next = Self::alloc(b, h.val.mul_el(h.val).mul_el(inv));
+        Self::enforce_square_div_line(b, &next, h, line);
+        Ok(next)
+    }
 
-        for (k, &tk) in target_c.iter().enumerate() {
-            let prods: Vec<(Fr, NativeSymFr, NativeSymFr)> = pairs[k]
-                .iter()
-                .map(|&(alpha, u, v)| (alpha, a.c[u].clone(), y.c[v].clone()))
-                .collect();
-            native_enforce_bilinear(b, &prods, &zero, false, tk);
+    fn enforce_square_div_line(b: &mut BooleanRelationBuilder, next: &Self, h: &Self, line: &Self) {
+        let zero = NativeSymFr::from_const(Fr::zero());
+        for i in 0..6 {
+            let minus_square = h.products(h, i).map(|(coeff, a, b)| (-coeff, a, b));
+            let equality: Vec<_> = next.products(line, i).chain(minus_square).collect();
+            native_enforce_bilinear(b, &equality, &zero, false, Fr::zero());
         }
     }
 }
@@ -487,6 +457,21 @@ impl NativeSymFr6 {
 /// [`compile_cp6_2chain_groth16_verifier`] for genuine `Cp6` `ark_groth16::Proof<Cp6>` verification.
 pub fn compile_native_2chain_groth16_in_params_main()
 -> Result<(Relation<Fr>, Vec<Fr>, TwoChainGroth16Metrics)> {
+    MillerLoopLayout::Forward.compile_native_2chain_in_params_main()
+}
+
+impl MillerLoopLayout {
+    /// Compile the native Fr6 benchmark with the original public parameter dimensions.
+    pub fn compile_native_2chain_in_params_main(
+        self,
+    ) -> Result<(Relation<Fr>, Vec<Fr>, TwoChainGroth16Metrics)> {
+        compile_native_2chain(self)
+    }
+}
+
+fn compile_native_2chain(
+    layout: MillerLoopLayout,
+) -> Result<(Relation<Fr>, Vec<Fr>, TwoChainGroth16Metrics)> {
     let params = Params::main_bn254();
     let mut b = BooleanRelationBuilder::new();
     let zero = NativeSymFr::from_const(Fr::zero());
@@ -501,7 +486,6 @@ pub fn compile_native_2chain_groth16_in_params_main()
         Fr::zero(),
     )
     .unwrap();
-    let b_g1 = ay.val.square() - ax.val.square() * ax.val;
     native_enforce_bilinear(
         &mut b,
         &[
@@ -510,7 +494,7 @@ pub fn compile_native_2chain_groth16_in_params_main()
         ],
         &zero,
         false,
-        b_g1,
+        NATIVE_FR6_CURVE_B,
     );
 
     let c_val = Fr6::new(
@@ -525,12 +509,23 @@ pub fn compile_native_2chain_groth16_in_params_main()
 
     let miller_steps = 64usize;
     let naf_ones: [usize; 10] = [2, 9, 15, 22, 28, 35, 41, 48, 55, 61];
-    let mut f_var = c_inv_var.clone();
+    let addition = match layout {
+        MillerLoopLayout::Forward => &c_inv_var,
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => &c_var,
+    };
+    let mut accumulator = addition.clone();
+    let terminal = NativeSymFr6::from_const(Fr6::from_coords(NATIVE_FR6_TERMINAL));
 
-    let mut tx = NativeSymFr::alloc(&mut b, Fr::from(31u64));
-    let mut ty = NativeSymFr::alloc(&mut b, Fr::from(37u64));
+    // A_y² − A_x³ = 22 and 22 is a nonsquare, so a = A_x is invertible.
+    // (X, Y, L) = (a² x, a³ y, a λ) preserves doubling and makes the line term −L.
+    let compact = layout == MillerLoopLayout::CompactReciprocal;
+    let scale = if compact { ax.val } else { Fr::one() };
+    let scale2 = scale.square();
+    let mut tx = NativeSymFr::alloc(&mut b, Fr::from(31u64) * scale2);
+    let mut ty = NativeSymFr::alloc(&mut b, Fr::from(37u64) * scale2 * scale);
 
     for step in 0..miller_steps {
+        let last_compact_step = compact && step + 1 == miller_steps;
         let lam_val = (Fr::from(3u64) * tx.val.square()) * (ty.val.double()).inverse().unwrap();
         let lam = NativeSymFr::alloc(&mut b, lam_val);
         native_enforce_bilinear(
@@ -543,36 +538,42 @@ pub fn compile_native_2chain_groth16_in_params_main()
             false,
             Fr::zero(),
         );
-        let neg_2tx = tx.scale(-Fr::from(2u64));
-        let x3 = native_enforce_bilinear(
-            &mut b,
-            &[(Fr::one(), lam.clone(), lam.clone())],
-            &neg_2tx,
-            true,
-            Fr::zero(),
-        )
-        .unwrap();
-        let dx = tx.sub(&x3);
-        let neg_ty = ty.scale(-Fr::one());
-        let y3 = native_enforce_bilinear(
-            &mut b,
-            &[(Fr::one(), lam.clone(), dx)],
-            &neg_ty,
-            true,
-            Fr::zero(),
-        )
-        .unwrap();
-        tx = x3;
-        ty = y3;
+        if !last_compact_step {
+            let neg_2tx = tx.scale(-Fr::from(2u64));
+            let x3 = native_enforce_bilinear(
+                &mut b,
+                &[(Fr::one(), lam.clone(), lam.clone())],
+                &neg_2tx,
+                true,
+                Fr::zero(),
+            )
+            .unwrap();
+            let dx = tx.sub(&x3);
+            let neg_ty = ty.scale(-Fr::one());
+            let y3 = native_enforce_bilinear(
+                &mut b,
+                &[(Fr::one(), lam.clone(), dx)],
+                &neg_ty,
+                true,
+                Fr::zero(),
+            )
+            .unwrap();
+            tx = x3;
+            ty = y3;
+        }
 
-        let neg_lam_ax = native_enforce_bilinear(
-            &mut b,
-            &[(-Fr::one(), lam, ax.clone())],
-            &zero,
-            true,
-            Fr::zero(),
-        )
-        .unwrap();
+        let neg_lam_ax = if compact {
+            lam.scale(-Fr::one())
+        } else {
+            native_enforce_bilinear(
+                &mut b,
+                &[(-Fr::one(), lam, ax.clone())],
+                &zero,
+                true,
+                Fr::zero(),
+            )
+            .unwrap()
+        };
         let d_const = Fr::from((step as u64) + 101);
         let line_val = Fr6::from_coords([
             ay.val,
@@ -594,17 +595,39 @@ pub fn compile_native_2chain_groth16_in_params_main()
             val: line_val,
         };
 
-        let f2 = NativeSymFr6::mul(&mut b, &f_var, &f_var);
-        f_var = NativeSymFr6::mul(&mut b, &f2, &line_var);
-
+        if last_compact_step {
+            // The last digit is a doubling. Substitute its public result into M · line = h².
+            assert!(!naf_ones.contains(&step));
+            NativeSymFr6::enforce_square_div_line(&mut b, &terminal, &accumulator, &line_var);
+            break;
+        }
+        accumulator = match layout {
+            MillerLoopLayout::Forward => {
+                let square = NativeSymFr6::mul(&mut b, &accumulator, &accumulator);
+                NativeSymFr6::mul(&mut b, &square, &line_var)
+            }
+            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                NativeSymFr6::square_div_line(&mut b, &accumulator, &line_var)?
+            }
+        };
         if naf_ones.contains(&step) {
-            f_var = NativeSymFr6::mul(&mut b, &f_var, &c_inv_var);
+            accumulator = NativeSymFr6::mul(&mut b, &accumulator, addition);
         }
     }
 
-    let m_const_val = f_var.val.inv().expect("final Miller value invertible");
-    let m_const = NativeSymFr6::from_const(m_const_val);
-    NativeSymFr6::enforce_mul_eq_const(&mut b, &f_var, &m_const, Fr6::ONE);
+    match layout {
+        MillerLoopLayout::Forward => {
+            NativeSymFr6::enforce_mul_eq_const(&mut b, &accumulator, &terminal, Fr6::ONE);
+        }
+        MillerLoopLayout::Reciprocal => {
+            for (coord, value) in accumulator.c.iter().zip(&terminal.c) {
+                let mut gate = Gate::empty();
+                gate.linear = coord.sub(value).form;
+                b.push_gate(gate);
+            }
+        }
+        MillerLoopLayout::CompactReciprocal => {}
+    }
 
     let num_vars = b.num_vars();
     let num_gates = b.num_gates();
@@ -2644,6 +2667,105 @@ mod tests {
         let mut bad = wit;
         bad[1] = Fr::one() - bad[1];
         assert!(!rel.is_witness(&bad));
+    }
+
+    #[test]
+    fn reciprocal_fr6_step_is_the_inverse_of_the_forward_step() {
+        let h = Fr6::from_coords([2u64, 3, 5, 7, 11, 13].map(Fr::from));
+        let line = Fr6::from_coords([17u64, 19, 23, 29, 31, 37].map(Fr::from));
+        let mut b = BooleanRelationBuilder::new();
+        let h_var = NativeSymFr6::alloc(&mut b, h);
+        let line_var = NativeSymFr6::alloc(&mut b, line);
+        let next = NativeSymFr6::square_div_line(&mut b, &h_var, &line_var).unwrap();
+        let forward = h.inv().unwrap().square().mul_el(line);
+        assert_eq!(next.val.mul_el(forward), Fr6::ONE);
+        let zero = NativeSymFr6::from_const(Fr6::from_coords([Fr::zero(); 6]));
+        assert!(NativeSymFr6::square_div_line(&mut b, &h_var, &zero).is_err());
+        let (rel, mut wit) = b.build_unpadded();
+        assert!(rel.is_witness(&wit));
+        let output_bit = next.c[0].form[0].0;
+        wit[output_bit] = Fr::one() - wit[output_bit];
+        assert!(!rel.is_witness(&wit));
+    }
+
+    #[test]
+    fn reciprocal_fr6_fits_in_half_the_original_ciphertext_at_main_params() {
+        // Both layouts allocate six little-endian field coordinates immediately
+        // before checking the public terminal value, then pad the witness.
+        fn terminal(witness: &[Fr], last: usize) -> Fr6 {
+            let width = Fr::MODULUS_BIT_SIZE as usize;
+            let start = last + 1 - 6 * width;
+            Fr6::from_coords(std::array::from_fn(|i| {
+                let bits = &witness[start + i * width..start + (i + 1) * width];
+                bits.iter()
+                    .rev()
+                    .fold(Fr::zero(), |v, bit| v.double() + bit)
+            }))
+        }
+        let p = Params::main_bn254();
+        let (rel, wit, metrics) = MillerLoopLayout::Reciprocal
+            .compile_native_2chain_in_params_main()
+            .unwrap();
+        assert!(rel.is_witness(&wit));
+        assert!(metrics.fits_params_main);
+        assert_eq!((metrics.num_vars, metrics.num_gates), (182_118, 714));
+        assert_eq!(
+            praxis_core::wire_byte_len_bn254_compact(&p, &rel).unwrap(),
+            3_970_591_910
+        );
+        let public_m = Fr6::from_coords(NATIVE_FR6_TERMINAL);
+        assert_eq!(terminal(&wit, metrics.num_vars), public_m);
+        let (_, forward, original) = compile_native_2chain_groth16_in_params_main().unwrap();
+        assert_eq!(
+            public_m.mul_el(terminal(&forward, original.num_vars)),
+            Fr6::ONE
+        );
+    }
+
+    #[test]
+    fn compact_fr6_uses_the_public_terminal_and_scaled_slope() {
+        fn set_ax(witness: &mut [Fr], x: Fr) {
+            let width = Fr::MODULUS_BIT_SIZE as usize;
+            // A_x, A_y and A_x² occupy the first three field coordinates.
+            for (start, value) in [(1, x), (1 + 2 * width, x.square())] {
+                let bits = value.into_bigint();
+                for (i, bit) in witness[start..start + width].iter_mut().enumerate() {
+                    *bit = Fr::from(bits.get_bit(i));
+                }
+            }
+        }
+
+        let params = Params::main_bn254();
+        let (rel, mut witness, metrics) = MillerLoopLayout::CompactReciprocal
+            .compile_native_2chain_in_params_main()
+            .unwrap();
+        assert!(metrics.fits_params_main);
+        assert_eq!((metrics.num_vars, metrics.num_gates), (163_830, 642));
+        assert_eq!(metrics.max_products_per_gate, 17);
+        assert_eq!(
+            praxis_core::wire_byte_len_bn254_compact(&params, &rel).unwrap(),
+            3_576_741_542
+        );
+        assert!(rel.is_witness(&witness));
+
+        // A different cube root of A_x³ keeps the same A_y and scaled Miller trace.
+        let omega = ((-Fr::from(3u64)).sqrt().unwrap() - Fr::one()) / Fr::from(2u64);
+        assert_ne!(omega, Fr::one());
+        assert_eq!(omega.square() * omega, Fr::one());
+        set_ax(&mut witness, Fr::from(3u64) * omega);
+        assert!(rel.is_witness(&witness));
+        assert!(NATIVE_FR6_CURVE_B.legendre().is_qnr());
+        set_ax(&mut witness, Fr::zero());
+        assert!(!rel.is_witness(&witness));
+
+        set_ax(&mut witness, Fr::from(3u64));
+        // The last witness coordinate is the slope. The six terminal gates must detect a change.
+        witness[metrics.num_vars] = Fr::one() - witness[metrics.num_vars];
+        assert!(
+            rel.gates[metrics.num_gates - 6..metrics.num_gates]
+                .iter()
+                .any(|gate| !gate.eval_residual(&witness).is_zero())
+        );
     }
 
     #[test]

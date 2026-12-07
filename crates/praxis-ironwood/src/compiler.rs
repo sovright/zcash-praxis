@@ -2,6 +2,21 @@ use ark_bn254::Fr;
 use ark_ff::PrimeField;
 use praxis_core::{Gate, Params, PraxisError, Relation, Result};
 
+/// Choice of witness coordinates for a Groth16 Miller loop. Encryption and
+/// decryption must agree on the relation and witness ordering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MillerLoopLayout {
+    /// Store the successive Miller products.
+    #[default]
+    Forward,
+    /// Store their reciprocals to combine a squaring and a line multiplication
+    /// in the same quadratic equations.
+    Reciprocal,
+    /// Use reciprocal coordinates and omit redundant intermediates in the
+    /// native Fr6 and BLS12-377 verifiers.
+    CompactReciprocal,
+}
+
 /// Index of a Boolean witness wire (`1..=N`); wire `0` is the fixed constant `1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BitVar(pub usize);

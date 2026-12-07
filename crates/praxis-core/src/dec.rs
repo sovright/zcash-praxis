@@ -7,7 +7,7 @@ use crate::forms::FormOracle;
 use crate::grid::{Cell, cell_list, leg_list};
 use crate::groups::BilinearGroups;
 use crate::keys::{Kdf, Msg};
-use crate::kummer::HonestWeights;
+use crate::kummer::{HonestWeights, raw_mul_fast, sigma};
 use crate::params::{Params, i128_to_field};
 use crate::published::{CrossIdx, Sector};
 use crate::qap::{HonestQuotient, poly_coeff};
@@ -25,81 +25,53 @@ pub fn honest_cross_scalars<F: PrimeField + FftField>(
     weights: &HonestWeights<F>,
 ) -> [Vec<F>; 5] {
     let n = params.n;
-    let out_len = 2 * n - 1;
-    let mut out: [Vec<F>; 5] = std::array::from_fn(|_| vec![F::zero(); out_len]);
-
-    let cells = cell_list(params);
-    let neg_one = -F::one();
-    let neg_beta = -beta;
-    let beta_mm1 = beta.pow([(params.m - 1) as u64]);
-
-    let add_shift = |dst: &mut [F], scale: F, a: F, k: usize| {
-        if scale.is_zero() {
-            return;
-        }
-        let mut a_pow = F::one();
-        for d in 0..n {
-            let e = k + d;
-            if e < out_len {
-                dst[e] += scale * a_pow * weights.z[d];
+    // Collect the coefficient of X^k from each cell first. Summing all shifted
+    // copies of z(aX) is then an ordinary polynomial product.
+    let mut u_theta = vec![F::zero(); n];
+    let mut v_theta = vec![F::zero(); n];
+    let mut u_div = vec![F::zero(); n];
+    let leg_powers: Vec<_> = leg_list(params)
+        .into_iter()
+        .map(|leg| (leg, (-beta).pow([leg.exp(params) as u64])))
+        .collect();
+    let theta_step = beta.square();
+    let mut theta = F::one();
+    for k1 in 0..params.k1 {
+        for &(leg, beta_leg) in &leg_powers {
+            let cell = Cell { k1, leg };
+            let k = cell.exp(params);
+            let weight = cell.weight(params, weights);
+            if cell.is_u_cell() {
+                u_theta[k] = theta * weight;
+                u_div[k] = -beta_leg * weight;
+            } else {
+                v_theta[k] = theta * weight;
             }
-            a_pow *= a;
         }
-    };
-
-    for cell in cells {
-        let w_c = cell.weight(params, weights);
-        if w_c.is_zero() {
-            continue;
-        }
-        let k = cell.exp(params);
-        let theta_c = beta.pow([(2 * cell.k1) as u64]);
-        let beta_leg_c = neg_beta.pow([cell.leg.exp(params) as u64]);
-
-        if cell.is_u_cell() {
-            // c1eps: + theta_c * shiftLam(-1, k)
-            add_shift(&mut out[CrossIdx::C1Eps.index()], theta_c * w_c, neg_one, k);
-            // c2eps: + theta_c * shiftLam(-beta, k)
-            add_shift(
-                &mut out[CrossIdx::C2Eps.index()],
-                theta_c * w_c,
-                neg_beta,
-                k,
-            );
-            // c2div: - beta_leg_c * shiftLam(beta^(m-1), k)
-            add_shift(
-                &mut out[CrossIdx::C2Div.index()],
-                -(beta_leg_c * w_c),
-                beta_mm1,
-                k,
-            );
-            // c3div: - beta_leg_c * shiftLam(-1, k)
-            add_shift(
-                &mut out[CrossIdx::C3Div.index()],
-                -(beta_leg_c * w_c),
-                neg_one,
-                k,
-            );
-        } else {
-            // vCell:
-            // c1eps: - theta_c * shiftLam(beta^(m-1), k)
-            add_shift(
-                &mut out[CrossIdx::C1Eps.index()],
-                -(theta_c * w_c),
-                beta_mm1,
-                k,
-            );
-            // c3eps: + theta_c * shiftLam(-beta, k)
-            add_shift(
-                &mut out[CrossIdx::C3Eps.index()],
-                theta_c * w_c,
-                neg_beta,
-                k,
-            );
-        }
+        theta *= theta_step;
     }
 
-    out
+    let z = &weights.z[..n];
+    let z_neg = sigma(-F::one(), 1, z);
+    let z_neg_beta = sigma(-beta, 1, z);
+    let z_mm1 = sigma(beta, params.m - 1, z);
+    CrossIdx::ALL.map(|index| {
+        let mut poly = match index {
+            CrossIdx::C1Eps => {
+                let mut poly = raw_mul_fast(&u_theta, &z_neg);
+                for (value, v) in poly.iter_mut().zip(raw_mul_fast(&v_theta, &z_mm1)) {
+                    *value -= v;
+                }
+                poly
+            }
+            CrossIdx::C2Eps => raw_mul_fast(&u_theta, &z_neg_beta),
+            CrossIdx::C3Eps => raw_mul_fast(&v_theta, &z_neg_beta),
+            CrossIdx::C2Div => raw_mul_fast(&u_div, &z_mm1),
+            CrossIdx::C3Div => raw_mul_fast(&u_div, &z_neg),
+        };
+        poly.truncate(2 * n - 1);
+        poly
+    })
 }
 
 /// Helper: compute subset/linear sum `∑_i x[i] * pts[i]` in `G1`.
@@ -560,6 +532,40 @@ mod tests {
     use ark_bn254::Fr;
     use ark_ff::One;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn cross_convolutions_match_cell_shifts_at_each_coefficient() {
+        use crate::published::CrossIdx::*;
+        use ark_ff::UniformRand;
+
+        let p = Params::for_bn254_circuit(4, 4, 4, 192, 2, 12, 8, 2, 2, 5).unwrap();
+        let beta = p.beta_fr().unwrap();
+        let mut rng = StdRng::seed_from_u64(0xC2055);
+        let z = (0..p.n).map(|_| Fr::rand(&mut rng)).collect();
+        let weights = HonestWeights::compute_from_z(&p, beta, z);
+        let mut expected: [Vec<Fr>; 5] = std::array::from_fn(|_| vec![Fr::zero(); 2 * p.n - 1]);
+        for cell in cell_list(&p) {
+            let w = cell.weight(&p, &weights);
+            let theta = beta.pow([(2 * cell.k1) as u64]);
+            let leg_scale = (-beta).pow([cell.leg.exp(&p) as u64]);
+            for (d, &z) in weights.z.iter().enumerate() {
+                let e = cell.exp(&p) + d;
+                let at_neg_one = (-Fr::one()).pow([d as u64]) * z * w;
+                let at_neg_beta = (-beta).pow([d as u64]) * z * w;
+                let at_mm1 = beta.pow([((p.m - 1) * d) as u64]) * z * w;
+                if cell.is_u_cell() {
+                    expected[C1Eps.index()][e] += theta * at_neg_one;
+                    expected[C2Eps.index()][e] += theta * at_neg_beta;
+                    expected[C2Div.index()][e] -= leg_scale * at_mm1;
+                    expected[C3Div.index()][e] -= leg_scale * at_neg_one;
+                } else {
+                    expected[C1Eps.index()][e] -= theta * at_mm1;
+                    expected[C3Eps.index()][e] += theta * at_neg_beta;
+                }
+            }
+        }
+        assert_eq!(honest_cross_scalars(&p, beta, &weights), expected);
+    }
 
     #[test]
     fn factored_eval_comb_matches_literal_lean_definition() {

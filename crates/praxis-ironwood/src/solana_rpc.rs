@@ -47,8 +47,8 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16)
-            .map_err(|e| format!("invalid hex at {i}: {e}"))?;
+        let byte =
+            u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| format!("invalid hex at {i}: {e}"))?;
         out.push(byte);
     }
     Ok(out)
@@ -85,7 +85,12 @@ pub fn bls_g2_from_hex(s: &str) -> Result<Bls12_381G2Affine, String> {
 }
 
 /// Canonical Votor vote message signed by validators in BLS12-381 `G2`.
-pub fn votor_vote_message(epoch: u64, slot: u64, bank_hash: Fr, mode: AlpenglowQuorumMode) -> Vec<u8> {
+pub fn votor_vote_message(
+    epoch: u64,
+    slot: u64,
+    bank_hash: Fr,
+    mode: AlpenglowQuorumMode,
+) -> Vec<u8> {
     let mut msg = Vec::with_capacity(8 + 8 + 32 + 1);
     msg.extend_from_slice(&epoch.to_le_bytes());
     msg.extend_from_slice(&slot.to_le_bytes());
@@ -137,7 +142,13 @@ impl AlpenglowRpcCertificateBundle {
             Fr::from_le_bytes_mod_order(h.finalize().as_bytes())
         });
         let merkle_index: u8 = 0b0101_0011;
-        let leaf = solana_transfer_leaf(&alice_sol_addr, &mint, transfer_amount, slot, &tx_sig_digest);
+        let leaf = solana_transfer_leaf(
+            &alice_sol_addr,
+            &mint,
+            transfer_amount,
+            slot,
+            &tx_sig_digest,
+        );
         let bank_hash = solana_merkle_root(leaf, &merkle_siblings, merkle_index);
 
         let vote_msg = votor_vote_message(epoch, slot, bank_hash, quorum_mode);
@@ -224,7 +235,9 @@ impl AlpenglowRpcCertificateBundle {
             });
         }
 
-        if signed_stake.saturating_mul(5) < total_stake.saturating_mul(self.quorum_mode.numerator_over_5()) {
+        if signed_stake.saturating_mul(5)
+            < total_stake.saturating_mul(self.quorum_mode.numerator_over_5())
+        {
             return Err(format!(
                 "Alpenglow RPC certificate failed Votor quorum ({signed_stake}/{total_stake})"
             ));
@@ -302,9 +315,9 @@ pub struct SolanaAlpenglowRpcClient {
 
 impl SolanaAlpenglowRpcClient {
     pub fn new(url: &str) -> Result<Self, String> {
-        let rest = url
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("only plaintext http:// supported in zero-dep RPC client: {url}"))?;
+        let rest = url.strip_prefix("http://").ok_or_else(|| {
+            format!("only plaintext http:// supported in zero-dep RPC client: {url}")
+        })?;
         let (host_port, path) = match rest.find('/') {
             Some(idx) => (rest[..idx].to_string(), rest[idx..].to_string()),
             None => (rest.to_string(), "/".to_string()),
@@ -398,7 +411,9 @@ impl MockSolanaAlpenglowRpcServer {
                             if line == "\r\n" || line == "\n" {
                                 break;
                             }
-                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
                                 content_len = v.trim().parse().unwrap_or(0);
                             }
                             line.clear();
@@ -678,7 +693,9 @@ mod tests {
 
         let server = MockSolanaAlpenglowRpcServer::spawn(cert.clone()).expect("spawn");
         let client = SolanaAlpenglowRpcClient::new(&server.url()).expect("client");
-        let fetched = client.fetch_finality_certificate(320_000_005).expect("fetch");
+        let fetched = client
+            .fetch_finality_certificate(320_000_005)
+            .expect("fetch");
 
         let wit = fetched
             .verify_bls12_381_and_build_witness(&stmt)
@@ -686,8 +703,11 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xB151_2381);
         let proof = prove_alpenglow_finality_groth16(&wit, &mut rng).expect("prove");
         assert!(
-            verify_alpenglow_finality_groth16(&proof, stmt.public_input_digest(valset.valset_root()))
-                .expect("verify")
+            verify_alpenglow_finality_groth16(
+                &proof,
+                stmt.public_input_digest(valset.valset_root())
+            )
+            .expect("verify")
         );
 
         // Tampering the BLS12-381 aggregate signature must fail pairing verification

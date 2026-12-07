@@ -103,24 +103,36 @@ pub enum G2Idx {
 
 /// Exact number of `G1` elements in a ciphertext, matching `Praxis.countG1`.
 pub const fn count_g1(params: &Params) -> usize {
-    2 * params.k1 * (params.n_vars + 1)
-        + 2 * params.k1
-        + params.e1
-        + (params.u - 1) * params.e1p
-        + (params.n_vars + 1)
+    let count = count_g1_for_columns(params, params.n_vars as u64 + 1);
+    debug_assert!(count <= usize::MAX as u64);
+    count as usize
+}
+
+pub(crate) const fn count_g1_for_columns(params: &Params, columns: u64) -> u64 {
+    2 * params.k1 as u64 * columns
+        + 2 * params.k1 as u64
+        + params.e1 as u64
+        + (params.u as u64 - 1) * params.e1p as u64
+        + columns
 }
 
 /// Exact number of `G2` elements in a ciphertext, matching `Praxis.countG2`.
 pub const fn count_g2(params: &Params) -> usize {
-    let legs = 3 * params.k2;
-    let cells = params.k1 * legs;
-    2 * 2 * legs * (params.n_vars + 1)
+    let count = count_g2_for_columns(params, params.n_vars as u64 + 1);
+    debug_assert!(count <= usize::MAX as u64);
+    count as usize
+}
+
+pub(crate) const fn count_g2_for_columns(params: &Params, columns: u64) -> u64 {
+    let legs = 3 * params.k2 as u64;
+    let cells = params.k1 as u64 * legs;
+    2 * 2 * legs * columns
         + 2 * 2 * legs
-        + 2 * cells * params.mq
-        + 2 * cells * params.wr
+        + 2 * cells * params.mq as u64
+        + 2 * cells * params.wr as u64
         + 2 * legs
-        + 2 * 5 * (2 * params.n - 1)
-        + 2 * 3 * (params.n - 1)
+        + 2 * 5 * (2 * params.n as u64 - 1)
+        + 2 * 3 * (params.n as u64 - 1)
 }
 
 /// Canonical deterministic order of `G1Idx`, matching `Praxis.g1Order` (`Praxis/Published.lean`).

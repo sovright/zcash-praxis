@@ -414,8 +414,8 @@ fn enforce_fq_mul_gate(
     // Low-limb CRT check: a_0 * c_0 - out_0 - carry_0 * 2^88 == 0
     let a0 = a.into_bigint().0[0] as u128 | (((a.into_bigint().0[1] & 0xFF_FFFF) as u128) << 64);
     let c0 = c.into_bigint().0[0] as u128 | (((c.into_bigint().0[1] & 0xFF_FFFF) as u128) << 64);
-    let p_lo = prod.into_bigint().0[0] as u128
-        | (((prod.into_bigint().0[1] & 0xFF_FFFF) as u128) << 64);
+    let p_lo =
+        prod.into_bigint().0[0] as u128 | (((prod.into_bigint().0[1] & 0xFF_FFFF) as u128) << 64);
     let a0_fr = Fr::from(a0);
     let c0_fr = Fr::from(c0);
     let p_lo_fr = Fr::from(p_lo);
@@ -596,12 +596,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xEA6E_0326);
         let valset = AlpenglowEpochValset::sample(742);
         let stmt = AlpenglowFinalityStatement::new(
-            &valset,
-            [1u8; 32],
-            [2u8; 32],
-            500_000,
-            10_000,
-            [3u8; 32],
+            &valset, [1u8; 32], [2u8; 32], 500_000, 10_000, [3u8; 32],
         );
         let wit = AlpenglowFinalityWitness::sample(
             valset,

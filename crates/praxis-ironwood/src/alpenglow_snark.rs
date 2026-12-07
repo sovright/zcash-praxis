@@ -232,10 +232,7 @@ pub fn sha256_compress_var(
             &u32_shr_var(&w[i - 15], 3)?,
         )?;
         let s1 = u32_xor_var(
-            &u32_xor_var(
-                &u32_rotr_var(&w[i - 2], 17)?,
-                &u32_rotr_var(&w[i - 2], 19)?,
-            )?,
+            &u32_xor_var(&u32_rotr_var(&w[i - 2], 17)?, &u32_rotr_var(&w[i - 2], 19)?)?,
             &u32_shr_var(&w[i - 2], 10)?,
         )?;
         let next = UInt32::wrapping_add_many(&[w[i - 16].clone(), s0, w[i - 7].clone(), s1])?;
@@ -248,10 +245,7 @@ pub fn sha256_compress_var(
             &u32_xor_var(&u32_rotr_var(&e, 6)?, &u32_rotr_var(&e, 11)?)?,
             &u32_rotr_var(&e, 25)?,
         )?;
-        let ch = u32_xor_var(
-            &u32_and_var(&e, &f)?,
-            &u32_and_var(&u32_not_var(&e)?, &g)?,
-        )?;
+        let ch = u32_xor_var(&u32_and_var(&e, &f)?, &u32_and_var(&u32_not_var(&e)?, &g)?)?;
         let temp1 = UInt32::wrapping_add_many(&[
             h.clone(),
             s1,
@@ -648,13 +642,28 @@ impl BlsFq6Var {
         let v1 = self.c1.mul(&o.c1)?;
         let v2 = self.c2.mul(&o.c2)?;
 
-        let t0 = self.c1.add(&self.c2).mul(&o.c1.add(&o.c2))?.sub(&v1).sub(&v2);
+        let t0 = self
+            .c1
+            .add(&self.c2)
+            .mul(&o.c1.add(&o.c2))?
+            .sub(&v1)
+            .sub(&v2);
         let c0 = v0.add(&t0.mul_by_nonresidue());
 
-        let t1 = self.c0.add(&self.c1).mul(&o.c0.add(&o.c1))?.sub(&v0).sub(&v1);
+        let t1 = self
+            .c0
+            .add(&self.c1)
+            .mul(&o.c0.add(&o.c1))?
+            .sub(&v0)
+            .sub(&v1);
         let c1 = t1.add(&v2.mul_by_nonresidue());
 
-        let t2 = self.c0.add(&self.c2).mul(&o.c0.add(&o.c2))?.sub(&v0).sub(&v2);
+        let t2 = self
+            .c0
+            .add(&self.c2)
+            .mul(&o.c0.add(&o.c2))?
+            .sub(&v0)
+            .sub(&v2);
         let c2 = t2.add(&v1);
 
         Ok(Self { c0, c1, c2 })
@@ -665,9 +674,21 @@ impl BlsFq6Var {
         type Cfg = <crate::bls12_381::Bls12_381Config as ark_ec::bls12::Bls12Config>::Fp6Config;
         let p_mod = power % 6;
         let odd = (power & 1) == 1;
-        let mut c0 = if odd { self.c0.conjugate()? } else { self.c0.clone() };
-        let mut c1 = if odd { self.c1.conjugate()? } else { self.c1.clone() };
-        let mut c2 = if odd { self.c2.conjugate()? } else { self.c2.clone() };
+        let mut c0 = if odd {
+            self.c0.conjugate()?
+        } else {
+            self.c0.clone()
+        };
+        let mut c1 = if odd {
+            self.c1.conjugate()?
+        } else {
+            self.c1.clone()
+        };
+        let mut c2 = if odd {
+            self.c2.conjugate()?
+        } else {
+            self.c2.clone()
+        };
         let _ = &mut c0;
         c1 = c1.mul(&BlsFq2Var::constant(Cfg::FROBENIUS_COEFF_FP6_C1[p_mod]))?;
         c2 = c2.mul(&BlsFq2Var::constant(Cfg::FROBENIUS_COEFF_FP6_C2[p_mod]))?;
@@ -766,7 +787,12 @@ impl BlsFq12Var {
         let v0 = self.c0.mul(&o.c0)?;
         let v1 = self.c1.mul(&o.c1)?;
         let c0 = v0.add(&v1.mul_by_v());
-        let c1 = self.c0.add(&self.c1).mul(&o.c0.add(&o.c1))?.sub(&v0).sub(&v1);
+        let c1 = self
+            .c0
+            .add(&self.c1)
+            .mul(&o.c0.add(&o.c1))?
+            .sub(&v0)
+            .sub(&v1);
         Self { c0, c1 }.normalize()
     }
 
@@ -789,7 +815,9 @@ impl BlsFq12Var {
         let c1 = self
             .c1
             .frobenius_map(power)?
-            .mul_by_fp2(&BlsFq2Var::constant(Cfg::FROBENIUS_COEFF_FP12_C1[power % 12]))?;
+            .mul_by_fp2(&BlsFq2Var::constant(
+                Cfg::FROBENIUS_COEFF_FP12_C1[power % 12],
+            ))?;
         Ok(Self { c0, c1 })
     }
 
@@ -1010,8 +1038,10 @@ impl ConstraintSynthesizer<Fr> for AlpenglowBlsSha256Circuit {
 
         // 1. Real FIPS 180-4 SHA-256 Solana transfer leaf + depth-4 SHA-256 Merkle inclusion
         let alice_bytes: [UInt8<Fr>; 32] = std::array::from_fn(|i| {
-            UInt8::new_witness(cs.clone(), || Ok(w.map(|x| x.alice_sol_addr[i]).unwrap_or(0)))
-                .unwrap()
+            UInt8::new_witness(cs.clone(), || {
+                Ok(w.map(|x| x.alice_sol_addr[i]).unwrap_or(0))
+            })
+            .unwrap()
         });
         let mint_bytes: [UInt8<Fr>; 32] = std::array::from_fn(|i| {
             UInt8::new_witness(cs.clone(), || Ok(w.map(|x| x.mint[i]).unwrap_or(0))).unwrap()
@@ -1020,12 +1050,10 @@ impl ConstraintSynthesizer<Fr> for AlpenglowBlsSha256Circuit {
         let slot_u64 = w.map(|x| x.slot).unwrap_or(0);
         let amount_le = amount_u64.to_le_bytes();
         let slot_le = slot_u64.to_le_bytes();
-        let amount_bytes: [UInt8<Fr>; 8] = std::array::from_fn(|i| {
-            UInt8::new_witness(cs.clone(), || Ok(amount_le[i])).unwrap()
-        });
-        let slot_bytes: [UInt8<Fr>; 8] = std::array::from_fn(|i| {
-            UInt8::new_witness(cs.clone(), || Ok(slot_le[i])).unwrap()
-        });
+        let amount_bytes: [UInt8<Fr>; 8] =
+            std::array::from_fn(|i| UInt8::new_witness(cs.clone(), || Ok(amount_le[i])).unwrap());
+        let slot_bytes: [UInt8<Fr>; 8] =
+            std::array::from_fn(|i| UInt8::new_witness(cs.clone(), || Ok(slot_le[i])).unwrap());
         let tx_sig_bytes: [UInt8<Fr>; 32] = std::array::from_fn(|i| {
             UInt8::new_witness(cs.clone(), || Ok(w.map(|x| x.tx_sig[i]).unwrap_or(0))).unwrap()
         });
@@ -1079,7 +1107,13 @@ impl ConstraintSynthesizer<Fr> for AlpenglowBlsSha256Circuit {
         let min_slot_u64 = w.map(|x| x.min_slot).unwrap_or(0);
         let min_amount_var = FpVar::<Fr>::new_witness(cs.clone(), || Ok(Fr::from(min_amount_u64)))?;
         let min_slot_var = FpVar::<Fr>::new_witness(cs.clone(), || Ok(Fr::from(min_slot_u64)))?;
-        enforce_u64_ge_var(cs.clone(), &amount_fp, &min_amount_var, amount_u64, min_amount_u64)?;
+        enforce_u64_ge_var(
+            cs.clone(),
+            &amount_fp,
+            &min_amount_var,
+            amount_u64,
+            min_amount_u64,
+        )?;
         enforce_u64_ge_var(cs.clone(), &slot_fp, &min_slot_var, slot_u64, min_slot_u64)?;
 
         // Bind L = 1 public statement digest
@@ -1092,7 +1126,8 @@ impl ConstraintSynthesizer<Fr> for AlpenglowBlsSha256Circuit {
             Ok(w.map(|x| bytes32_to_fr(&x.swap_id)).unwrap_or_default())
         })?;
         let h1 = poseidon_bn254_hash_4_var(&epoch_var, &bank_hash_fr, &alice_fr, &mint_fr)?;
-        let computed = poseidon_bn254_hash_4_var(&h1, &min_amount_var, &min_slot_var, &swap_id_var)?;
+        let computed =
+            poseidon_bn254_hash_4_var(&h1, &min_amount_var, &min_slot_var, &swap_id_var)?;
         computed.enforce_equal(&pub_digest)?;
 
         // 2. Real non-native BLS12-381 G1 pubkey aggregation + Votor stake quorum
@@ -1322,12 +1357,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x9900_F001);
         let valset = AlpenglowEpochValset::sample(742);
         let stmt = AlpenglowFinalityStatement::new(
-            &valset,
-            [1u8; 32],
-            [2u8; 32],
-            500_000,
-            10_000,
-            [3u8; 32],
+            &valset, [1u8; 32], [2u8; 32], 500_000, 10_000, [3u8; 32],
         );
         let wit = AlpenglowFinalityWitness::sample(
             valset.clone(),
@@ -1376,7 +1406,8 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x579E_AA01);
         let action = FullIronwoodActionWitness::sample(0x501A, 120_000_000, 45_000_000, true);
         let action_pub = action.derive_public(true, true).unwrap();
-        let (manifest, arch_a_wit) = sample_vwe_arch_a_statement(&action_pub, "streaming ZVP2 test");
+        let (manifest, arch_a_wit) =
+            sample_vwe_arch_a_statement(&action_pub, "streaming ZVP2 test");
         let secret_s = Ed25519Curve::random_scalar(&mut rng);
         let expected_y = Ed25519Curve::generator_mul(&secret_s);
 

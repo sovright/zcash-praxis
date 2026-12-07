@@ -403,6 +403,30 @@ fn bw6_demo_and_groth16_bls12_377_alias_pinned_dynamic_and_zcpx_v2() {
     assert_eq!(u16::from_le_bytes([zcpx_bytes[4], zcpx_bytes[5]]), 2);
     assert_eq!(zcpx_bytes[6], 2); // CurveId::Bw6761
 
+    for (flag, layout, vars, bytes) in [
+        (
+            "--inverse-miller",
+            "reciprocal",
+            1_078_726,
+            56_983_104_295u64,
+        ),
+        (
+            "--compact-miller",
+            "compact-reciprocal",
+            1_074_202,
+            56_746_356_871,
+        ),
+    ] {
+        let run = run_cli(&["bw6-demo", flag, "--json"]);
+        assert_success(&run, flag);
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(report["inverse_miller"], true);
+        assert_eq!(report["miller_layout"], layout);
+        assert_eq!(report["num_vars"], vars);
+        assert_eq!(report["full_params_wire_bytes_v2"], bytes);
+        assert_eq!(report["tamper_checks_passed"], 3);
+    }
+
     // Alias groth16-bls12-377 in dynamic mode with --json
     let out_dyn = run_cli(&[
         "groth16-bls12-377",

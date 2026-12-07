@@ -1,7 +1,7 @@
 use ark_ff::{FftField, PrimeField};
 
 use crate::grid::TieIdx;
-use crate::kummer::{HonestWeights, quot_p, raw_mul, reduce_p, sigma};
+use crate::kummer::{HonestWeights, quot_p, raw_mul_fast, reduce_p, sigma};
 use crate::params::Params;
 
 /// Scalar tie polynomials for an honest rank-1 stack `honestStack v x`.
@@ -40,14 +40,20 @@ pub fn honest_tie_scalars<F: PrimeField + FftField>(
         |a: Vec<F>, b: Vec<F>| -> Vec<F> { a.into_iter().zip(b).map(|(x, y)| x - y).collect() };
 
     // t1: polyU * sigma_m(z) - polyV * sigma_{m-1}(z)
-    let t1 = sub_vecs(raw_mul(&poly_u, &sig_z_m), raw_mul(&poly_v, &sig_z_mm1));
+    let t1 = sub_vecs(
+        raw_mul_fast(&poly_u, &sig_z_m),
+        raw_mul_fast(&poly_v, &sig_z_mm1),
+    );
     // t2: polyU * sigma_{m+1}(z) - sigma_{m+1}(polyU) * sigma_{m-1}(z)
     let t2 = sub_vecs(
-        raw_mul(&poly_u, &sig_z_mp1),
-        raw_mul(&sig_u_mp1, &sig_z_mm1),
+        raw_mul_fast(&poly_u, &sig_z_mp1),
+        raw_mul_fast(&sig_u_mp1, &sig_z_mm1),
     );
     // t3: polyV * sigma_{m+1}(z) - sigma_{m+1}(polyU) * sigma_m(z)
-    let t3 = sub_vecs(raw_mul(&poly_v, &sig_z_mp1), raw_mul(&sig_u_mp1, &sig_z_m));
+    let t3 = sub_vecs(
+        raw_mul_fast(&poly_v, &sig_z_mp1),
+        raw_mul_fast(&sig_u_mp1, &sig_z_m),
+    );
 
     // Sanity check: Ties condition (`reduceP n c0 (tiePoly s) == 0`) must hold identically.
     let c0 = params.c0_field::<F>();

@@ -1,7 +1,10 @@
 //! Native `BLS12-377` Groth16 optimal Ate pairing verifier compiled into `Relation<ark_bw6_761::Fr>`.
 //!
 //! Exploits the 2-chain identity `Fq_BLS12_377 == Fr_BW6_761` for **zero CRT overhead**
-//! (`1` `FqVar` = `377` contiguous Boolean wires, `max_products_per_gate <= 12`, `0` carries):
+//! (one `FqVar` occupies 377 contiguous Boolean wires). Forward Miller gates use
+//! at most 12 products. Reciprocal Miller gates use at most 24 and omit one `Fq12`
+//! witness per doubling or addition. The compact reciprocal layout also omits
+//! the terminal inverse. All layouts use zero carries.
 //! - **Full cryptographic soundness**:
 //!   - `x[0] == 1` & Booleanity (enforced natively by `Relation<Bw6Fr>::is_witness`).
 //!   - On-curve & non-identity checks for proof points `A, C ∈ E(Fq)` (`y^2 = x^3 + 1`) and
@@ -13,8 +16,8 @@
 //!     loop (`0` extra doublings/variables) with `dx_inv` guards on every `Fq2` addition.
 //!   - Unit-`c0` `034 × 034` sparse line pairing (`l_B'(A)` and linear `l_delta'(C)`).
 //!   - `w0`-free witness-assisted final exponentiation (`c * c_inv == 1`, `c_inv` fused into
-//!     the Miller loop with `M_const` at the LSB `1`-bit, `u = f_end * c^q`, `u * u_inv == 1`,
-//!     `(u^(q^2) * u).c1 == 0`).
+//!     the Miller loop with `M_const` at the LSB `1`-bit, `u = f_end * c^q`,
+//!     `(u^(q^2) * u).c1 == 0` with `u` a unit).
 //!   - `1`-gate `< r_BLS12_377` canonical range check on every public input `x_i`.
 //! - Supports both `PublicInputMode::Pinned` (pinned-statement WE, `~3,688` gates / `~1.39M` vars
 //!   for `L = 1`) and `PublicInputMode::Dynamic` (`w = 4` offset-point windowed MSM in `G1` +
@@ -44,7 +47,7 @@ use praxis_core::{
 };
 use rand::Rng;
 
-use crate::compiler::{BitVar, BooleanRelationBuilder};
+use crate::compiler::{BitVar, BooleanRelationBuilder, MillerLoopLayout};
 
 /// Scalar field of `BW6-761` (`== Fq_BLS12_377`, `377`-bit prime).
 pub type Bw6Fr = ark_bw6_761::Fr;
@@ -165,64 +168,83 @@ pub fn overwrite_public_input_bits_in_witness(
 /// `ring_d = 64`, `k1 = 128`, `k2 = 24`, `mq = 11`, `wr = 11`, `g = 1_736_375_024_658_487`)
 /// sized for `BLS12-377` Groth16 verification with `num_public_inputs` and `mode`.
 pub fn bls12_377_groth16_params(num_public_inputs: usize, mode: PublicInputMode) -> Result<Params> {
-    let (n_vars, gates_max) = match mode {
-        PublicInputMode::Pinned => {
-            let input_vars = num_public_inputs
-                .checked_mul(PUBLIC_INPUT_STRIDE)
-                .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
-            let vars = 1_390_376usize
-                .checked_add(input_vars)
-                .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
-            let input_gates = num_public_inputs
-                .checked_mul(2)
-                .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
-            let gates = 3_686usize
-                .checked_add(input_gates)
-                .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
-            let gates_rounded = gates
-                .checked_next_multiple_of(11)
-                .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
-            (vars.max(1_400_000), gates_rounded.max(3_740))
-        }
-        PublicInputMode::Dynamic => {
-            if num_public_inputs == 0 {
-                (1_400_000, 3_740)
-            } else {
-                let per_input_vars = PUBLIC_INPUT_STRIDE + 63 * 2 + 382 * FQ_BITS; // 144_646
-                let per_input_gates = 1 + 63 * 8 + 4; // 509
+    MillerLoopLayout::Forward.bls12_377_params(num_public_inputs, mode)
+}
+
+impl MillerLoopLayout {
+    /// Size the BW6-761 profile for this circuit layout, preserving its spare capacity.
+    pub fn bls12_377_params(
+        self,
+        num_public_inputs: usize,
+        mode: PublicInputMode,
+    ) -> Result<Params> {
+        let (n_vars, gates_max) = match mode {
+            PublicInputMode::Pinned => {
                 let input_vars = num_public_inputs
-                    .checked_mul(per_input_vars)
+                    .checked_mul(PUBLIC_INPUT_STRIDE)
                     .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
                 let vars = 1_390_376usize
                     .checked_add(input_vars)
-                    .and_then(|v| v.checked_add(2 * FQ_BITS + 828 * FQ_BITS + 8_192))
                     .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
                 let input_gates = num_public_inputs
-                    .checked_mul(per_input_gates)
+                    .checked_mul(2)
                     .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
                 let gates = 3_686usize
                     .checked_add(input_gates)
-                    .and_then(|g| g.checked_add(2 + 828 + 22))
                     .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
                 let gates_rounded = gates
                     .checked_next_multiple_of(11)
                     .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
-                (vars, gates_rounded)
+                (vars.max(1_400_000), gates_rounded.max(3_740))
             }
-        }
-    };
-    Params::for_bw6_761_circuit(
-        n_vars,
-        gates_max,
-        64,
-        6_144,
-        64,
-        128,
-        24,
-        11,
-        11,
-        1_736_375_024_658_487,
-    )
+            PublicInputMode::Dynamic => {
+                if num_public_inputs == 0 {
+                    (1_400_000, 3_740)
+                } else {
+                    let per_input_vars = PUBLIC_INPUT_STRIDE + 63 * 2 + 382 * FQ_BITS; // 144_646
+                    let per_input_gates = 1 + 63 * 8 + 4; // 509
+                    let input_vars = num_public_inputs
+                        .checked_mul(per_input_vars)
+                        .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
+                    let vars = 1_390_376usize
+                        .checked_add(input_vars)
+                        .and_then(|v| v.checked_add(2 * FQ_BITS + 828 * FQ_BITS + 8_192))
+                        .ok_or_else(|| PraxisError::InvalidParams("n_vars overflow".into()))?;
+                    let input_gates = num_public_inputs
+                        .checked_mul(per_input_gates)
+                        .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+                    let gates = 3_686usize
+                        .checked_add(input_gates)
+                        .and_then(|g| g.checked_add(2 + 828 + 22))
+                        .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+                    let gates_rounded = gates
+                        .checked_next_multiple_of(11)
+                        .ok_or_else(|| PraxisError::InvalidParams("gates_max overflow".into()))?;
+                    (vars, gates_rounded)
+                }
+            }
+        };
+        // Preserve the forward profile's spare capacity and keep wr | gates_max.
+        let miller_updates = BLS12_377_MILLER_STEPS + BLS12_377_ATE_X.count_ones() as usize - 1;
+        let removed_fq12 = match self {
+            Self::Forward => 0,
+            Self::Reciprocal => miller_updates,
+            Self::CompactReciprocal => miller_updates + 1,
+        };
+        let removed = 12 * removed_fq12;
+        Params::for_bw6_761_circuit(
+            n_vars - FQ_BITS * removed,
+            (gates_max - removed).next_multiple_of(11),
+            64,
+            6_144,
+            64,
+            128,
+            24,
+            11,
+            11,
+            1_736_375_024_658_487,
+        )
+    }
 }
 
 /// Compact `ForBw6761Circuit` parameters (`u = 64, n = 8, ring_d = 2, k1 = 2, k2 = 2, mq = 2, wr = 2, g = 5`)
@@ -702,6 +724,71 @@ struct SymFq12 {
     c1: SymFq6,
 }
 
+#[derive(Clone, Copy)]
+enum MillerProduct<'a> {
+    Square(&'a SymFq12),
+    Mul(&'a SymFq12, &'a SymFq12),
+}
+
+impl<'a> MillerProduct<'a> {
+    fn factors(self) -> (&'a SymFq12, &'a SymFq12) {
+        match self {
+            Self::Square(x) => (x, x),
+            Self::Mul(x, y) => (x, y),
+        }
+    }
+
+    fn add_to(self, gates: &mut [Gate<Bw6Fr>; 12], sign: Bw6Fr) {
+        let (x, y) = self.factors();
+        let a = x.power_basis();
+        let b = y.power_basis().map(SymFq::to_sparse_form);
+        let neg_five = -Bw6Fr::from(5u64);
+        let square = matches!(self, Self::Square(_));
+        for (i, left) in a.into_iter().enumerate() {
+            for (j, right) in b.iter().enumerate().skip(if square { i } else { 0 }) {
+                let degree = i + j;
+                let mut coeff = if degree >= 12 { sign * neg_five } else { sign };
+                if square && i != j {
+                    coeff.double_in_place();
+                }
+                if !right.is_empty() {
+                    let left_form = left.scale(coeff).to_sparse_form();
+                    if !left_form.is_empty() {
+                        gates[degree % 12].add_product(left_form, right.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // c * c_inv = 1 makes the numerator a unit at every step, so out * line = product fixes out.
+    fn div_by_line(
+        self,
+        b: &mut BooleanRelationBuilder<Bw6Fr>,
+        line: &SymFq12,
+        strict: bool,
+    ) -> Result<SymFq12> {
+        let (x, y) = self.factors();
+        let value = match line.value().inverse() {
+            Some(inv) => x.value() * y.value() * inv,
+            None if strict => {
+                return Err(PraxisError::InvalidWitness(
+                    "zero Miller line product".into(),
+                ));
+            }
+            None => Fq12::zero(),
+        };
+        let out = SymFq12::alloc(b, value);
+        let mut gates = std::array::from_fn(|_| Gate::empty());
+        MillerProduct::Mul(&out, line).add_to(&mut gates, Bw6Fr::one());
+        self.add_to(&mut gates, -Bw6Fr::one());
+        for gate in gates {
+            b.push_gate(gate);
+        }
+        Ok(out)
+    }
+}
+
 impl SymFq12 {
     fn alloc(b: &mut BooleanRelationBuilder<Bw6Fr>, v: Fq12) -> Self {
         Self {
@@ -741,6 +828,22 @@ impl SymFq12 {
                 c2: c1f.c2.scale_fq(f1.c0),
             },
         }
+    }
+
+    // In the BLS12-377 tower w² = v, v³ = u and u² = -5.
+    // These are the coefficients of the degree-11 polynomial in w.
+    fn power_basis(&self) -> [&SymFq; 12] {
+        let [a, b, c, d, e, f] = [
+            &self.c0.c0,
+            &self.c1.c0,
+            &self.c0.c1,
+            &self.c1.c1,
+            &self.c0.c2,
+            &self.c1.c2,
+        ];
+        [
+            &a.c0, &b.c0, &c.c0, &d.c0, &e.c0, &f.c0, &a.c1, &b.c1, &c.c1, &d.c1, &e.c1, &f.c1,
+        ]
     }
 
     /// Full `Fq12` multiplication (`<= 12` `Fq` products per output coordinate -> `12` gates, `12` `FqVar`s).
@@ -1759,6 +1862,7 @@ fn synthesize_bls12_377_groth16(
     proof: &Proof<Bls12_377>,
     claimed_inputs: &[BlsFr],
     mode: PublicInputMode,
+    layout: MillerLoopLayout,
     strict: bool,
 ) -> Result<(BooleanRelationBuilder<Bw6Fr>, Bls12_377Groth16Metrics)> {
     validate_vk(vk, claimed_inputs.len())?;
@@ -1979,17 +2083,21 @@ fn synthesize_bls12_377_groth16(
     enforce_g1_subgroup(&mut b, &a_sym, strict)?;
     enforce_g1_subgroup(&mut b, &c_sym, strict)?;
 
-    // 5. Witness-assisted final exp setup: c, c_inv, c * c_inv == 1, c_inv2 = c_inv^2.
+    // 5. Witness-assisted final exp setup: c, c_inv, c * c_inv == 1.
     let c_sym_fq12 = SymFq12::alloc(&mut b, sol.c);
     let c_inv_sym_fq12 = SymFq12::alloc(&mut b, sol.c_inv);
     c_sym_fq12.enforce_mul_eq_one(&mut b, &c_inv_sym_fq12);
-    let c_inv2_sym_fq12 = c_inv_sym_fq12.square(&mut b);
+    // The forward circuit allocates its initial square before the first line;
+    // retaining this order preserves the witness for existing ciphertexts.
+    let mut accumulator = match layout {
+        MillerLoopLayout::Forward => c_inv_sym_fq12.square(&mut b),
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => c_sym_fq12.clone(),
+    };
 
     // 6. Optimal Ate Miller loop (63 doublings, 6 additions) with c_inv fused & G2 [X]B == psi(B).
     let inv_ya_val = inv_ya_sym.value;
 
     let mut t_b = b_sym.clone();
-    let mut f_sym: Option<SymFq12> = None;
     let mut add_idx = 0usize;
 
     for (step_idx, bit) in BitIteratorBE::without_leading_zeros(&[BLS12_377_ATE_X])
@@ -2022,15 +2130,15 @@ fn synthesize_bls12_377_groth16(
             l_pair = l_pair.mul_by_unit_034(&mut b, &g3, &g4);
         }
 
-        let f_dbl = match f_sym.take() {
-            None => c_inv2_sym_fq12.mul(&mut b, &l_pair),
-            Some(f_prev) => {
-                let f_sq = f_prev.square(&mut b);
-                f_sq.mul(&mut b, &l_pair)
+        accumulator = match layout {
+            MillerLoopLayout::Forward if step_idx == 0 => accumulator.mul(&mut b, &l_pair),
+            MillerLoopLayout::Forward => accumulator.square(&mut b).mul(&mut b, &l_pair),
+            MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                MillerProduct::Square(&accumulator).div_by_line(&mut b, &l_pair, strict)?
             }
         };
 
-        f_sym = Some(if bit {
+        if bit {
             let (t_b3, lam_b_add) = g2_add(&mut b, &t_b, &b_sym, strict)?;
             let (a3_a, a4_a) = eval_witness_line_unit034(
                 &mut b,
@@ -2061,16 +2169,30 @@ fn synthesize_bls12_377_groth16(
             add_idx += 1;
 
             let is_last_step = step_idx + 1 == BLS12_377_MILLER_STEPS;
-            let rhs_mul = if is_last_step {
-                c_inv_sym_fq12.scale_const(sol.m_const)
-            } else {
-                c_inv_sym_fq12.clone()
+            accumulator = match layout {
+                MillerLoopLayout::Forward => {
+                    let factor = if is_last_step {
+                        c_inv_sym_fq12.scale_const(sol.m_const)
+                    } else {
+                        c_inv_sym_fq12.clone()
+                    };
+                    let prod = l_pair_add.mul(&mut b, &factor);
+                    accumulator.mul(&mut b, &prod)
+                }
+                MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => {
+                    // f' = f * line * c_inv (* M_const at the last bit).
+                    // Therefore h' * line (* M_const) = h * c.
+                    if is_last_step {
+                        l_pair_add = l_pair_add.scale_const(sol.m_const);
+                    }
+                    MillerProduct::Mul(&accumulator, &c_sym_fq12).div_by_line(
+                        &mut b,
+                        &l_pair_add,
+                        strict,
+                    )?
+                }
             };
-            let prod = l_pair_add.mul(&mut b, &rhs_mul);
-            f_dbl.mul(&mut b, &prod)
-        } else {
-            f_dbl
-        });
+        }
     }
 
     // 7. G2 prime-order subgroup check: T_end == psi(B) (4 linear gates, 0 vars).
@@ -2079,26 +2201,38 @@ fn synthesize_bls12_377_groth16(
     SymFq2::enforce_eq_zero(&mut b, &t_b.x.sub(&psi_b_x));
     SymFq2::enforce_eq_zero(&mut b, &t_b.y.sub(&psi_b_y));
 
-    // 8. Final exponentiation: u = f_end * c^q, u * u_inv == 1, (u^(q^2) * u).c1 == 0.
-    let f_end = f_sym.expect("Miller loop non-empty");
-    let c_frob_q = c_sym_fq12.frobenius(1);
-    let u_sym = f_end.mul(&mut b, &c_frob_q);
-    let u_inv_val = match u_sym.value().inverse() {
-        Some(inv) => inv,
-        None => {
-            if strict {
-                return Err(PraxisError::InvalidWitness(
-                    "final-exp witness u is not invertible".into(),
-                ));
+    // 8. Final exponentiation: u = f_end * c^q, (u^(q^2) * u).c1 == 0.
+    let final_factor = match layout {
+        MillerLoopLayout::Forward => &c_sym_fq12,
+        MillerLoopLayout::Reciprocal | MillerLoopLayout::CompactReciprocal => &c_inv_sym_fq12,
+    };
+    let final_product = accumulator.mul(&mut b, &final_factor.frobenius(1));
+    let checked = match layout {
+        MillerLoopLayout::CompactReciprocal => {
+            // c*c_inv = 1 and out*line = a*b keep every reciprocal accumulator a unit.
+            // For v = u^-1, Frob²(v)*v is in Fq6× exactly when its inverse is.
+            final_product
+        }
+        MillerLoopLayout::Forward | MillerLoopLayout::Reciprocal => {
+            let inverse_val = match final_product.value().inverse() {
+                Some(inv) => inv,
+                None if strict => {
+                    return Err(PraxisError::InvalidWitness(
+                        "final-exp witness u is not invertible".into(),
+                    ));
+                }
+                None => Fq12::one(),
+            };
+            let inverse_product = SymFq12::alloc(&mut b, inverse_val);
+            final_product.enforce_mul_eq_one(&mut b, &inverse_product);
+            if layout == MillerLoopLayout::Forward {
+                final_product
+            } else {
+                inverse_product
             }
-            Fq12::one()
         }
     };
-    let u_inv_sym = SymFq12::alloc(&mut b, u_inv_val);
-    u_sym.enforce_mul_eq_one(&mut b, &u_inv_sym);
-
-    let u_frob_q2 = u_sym.frobenius(2);
-    u_frob_q2.enforce_mul_c1_zero(&mut b, &u_sym);
+    checked.frobenius(2).enforce_mul_c1_zero(&mut b, &checked);
 
     let max_products_per_gate = b.gates().iter().map(Gate::products).max().unwrap_or(0);
     let metrics = Bls12_377Groth16Metrics {
@@ -2221,14 +2355,7 @@ pub fn compile_bls12_377_groth16_verifier_with_mode(
     mode: PublicInputMode,
     params: Option<&Params>,
 ) -> Result<(Relation<Bw6Fr>, Vec<Bw6Fr>, Bls12_377Groth16Metrics)> {
-    let (builder, metrics) =
-        synthesize_bls12_377_groth16(vk, public_inputs, proof, public_inputs, mode, true)?;
-    let (rel, wit) = match params {
-        Some(p) => builder.build(p)?,
-        None => builder.build_unpadded(),
-    };
-    debug_assert!(rel.is_witness(&wit));
-    Ok((rel, wit, metrics))
+    MillerLoopLayout::Forward.compile_bls12_377(proof, vk, public_inputs, mode, params)
 }
 
 /// Strictly assign a `Relation<Bw6Fr>` witness for `(vk, pinned_inputs, mode)` from a prover's
@@ -2242,13 +2369,68 @@ pub fn assign_bls12_377_groth16_witness_for_vk(
     mode: PublicInputMode,
     params: Option<&Params>,
 ) -> Result<Vec<Bw6Fr>> {
-    let (builder, _) =
-        synthesize_bls12_377_groth16(vk, pinned_inputs, proof, claimed_inputs, mode, true)?;
-    let (_rel, wit) = match params {
-        Some(p) => builder.build(p)?,
-        None => builder.build_unpadded(),
-    };
-    Ok(wit)
+    MillerLoopLayout::Forward.assign_bls12_377_witness(
+        vk,
+        pinned_inputs,
+        proof,
+        claimed_inputs,
+        mode,
+        params,
+    )
+}
+
+impl MillerLoopLayout {
+    /// Compile the BLS12-377 relation and assign its witness in the selected layout.
+    pub fn compile_bls12_377(
+        self,
+        proof: &Proof<Bls12_377>,
+        vk: &VerifyingKey<Bls12_377>,
+        public_inputs: &[BlsFr],
+        mode: PublicInputMode,
+        params: Option<&Params>,
+    ) -> Result<(Relation<Bw6Fr>, Vec<Bw6Fr>, Bls12_377Groth16Metrics)> {
+        let (builder, metrics) = synthesize_bls12_377_groth16(
+            vk,
+            public_inputs,
+            proof,
+            public_inputs,
+            mode,
+            self,
+            true,
+        )?;
+        let (rel, wit) = match params {
+            Some(p) => builder.build(p)?,
+            None => builder.build_unpadded(),
+        };
+        debug_assert!(rel.is_witness(&wit));
+        Ok((rel, wit, metrics))
+    }
+
+    /// Assign a fresh proof to an existing relation compiled with this layout.
+    pub fn assign_bls12_377_witness(
+        self,
+        vk: &VerifyingKey<Bls12_377>,
+        pinned_inputs: &[BlsFr],
+        proof: &Proof<Bls12_377>,
+        claimed_inputs: &[BlsFr],
+        mode: PublicInputMode,
+        params: Option<&Params>,
+    ) -> Result<Vec<Bw6Fr>> {
+        let (builder, _) = synthesize_bls12_377_groth16(
+            vk,
+            pinned_inputs,
+            proof,
+            claimed_inputs,
+            mode,
+            self,
+            true,
+        )?;
+        let (_, witness) = match params {
+            Some(p) => builder.build(p)?,
+            None => builder.build_unpadded(),
+        };
+        Ok(witness)
+    }
 }
 
 /// Unchecked witness builder for **adversarial soundness testing** only: computes the exact
@@ -2262,8 +2444,15 @@ pub fn assign_bls12_377_groth16_witness_for_vk_unchecked(
     mode: PublicInputMode,
     params: Option<&Params>,
 ) -> Result<Vec<Bw6Fr>> {
-    let (builder, _) =
-        synthesize_bls12_377_groth16(vk, pinned_inputs, proof, claimed_inputs, mode, false)?;
+    let (builder, _) = synthesize_bls12_377_groth16(
+        vk,
+        pinned_inputs,
+        proof,
+        claimed_inputs,
+        mode,
+        MillerLoopLayout::Forward,
+        false,
+    )?;
     let (_rel, wit) = match params {
         Some(p) => builder.build(p)?,
         None => builder.build_unpadded(),
@@ -2331,6 +2520,104 @@ mod tests {
         let z_sym = SymFq12::alloc(&mut b, z);
         for p in 1..=3 {
             assert_eq!(z_sym.frobenius(p).value(), z.frobenius_map(p));
+        }
+    }
+
+    #[test]
+    fn reciprocal_miller_step_constrains_each_coordinate_and_zero_divisors() {
+        let mut rng = StdRng::seed_from_u64(0xb153_7701);
+        let mut builder = BooleanRelationBuilder::<Bw6Fr>::new_for_field();
+        let a = SymFq12::alloc(&mut builder, Fq12::rand(&mut rng));
+        let c = SymFq12::alloc(&mut builder, Fq12::rand(&mut rng));
+        let line = SymFq12::alloc(&mut builder, Fq12::rand(&mut rng));
+        let first_output = builder.num_vars() + 1;
+        let square = MillerProduct::Square(&a)
+            .div_by_line(&mut builder, &line, true)
+            .unwrap();
+        let product = MillerProduct::Mul(&square, &c)
+            .div_by_line(&mut builder, &line, true)
+            .unwrap();
+        assert_eq!(square.value() * line.value(), a.value().square());
+        assert_eq!(product.value() * line.value(), square.value() * c.value());
+        let (relation, mut witness) = builder.build_unpadded();
+        assert!(relation.is_witness(&witness));
+        for coordinate in 0..24 {
+            let i = first_output + coordinate * FQ_BITS;
+            witness[i] = Bw6Fr::one() - witness[i];
+            assert!(!relation.is_witness(&witness));
+            witness[i] = Bw6Fr::one() - witness[i];
+        }
+
+        let mut builder = BooleanRelationBuilder::<Bw6Fr>::new_for_field();
+        let a = SymFq12::alloc(&mut builder, Fq12::one());
+        let zero = SymFq12::alloc(&mut builder, Fq12::zero());
+        assert!(
+            MillerProduct::Square(&a)
+                .div_by_line(&mut builder, &zero, true)
+                .is_err()
+        );
+        MillerProduct::Square(&a)
+            .div_by_line(&mut builder, &zero, false)
+            .unwrap();
+        let (relation, witness) = builder.build_unpadded();
+        assert!(!relation.is_witness(&witness));
+    }
+
+    #[test]
+    fn reciprocal_miller_circuit_rejects_an_invalid_pairing_without_host_verification() {
+        use ark_relations::{
+            lc,
+            r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError},
+        };
+
+        #[derive(Clone, Copy)]
+        struct Square(BlsFr);
+        impl ConstraintSynthesizer<BlsFr> for Square {
+            fn generate_constraints(
+                self,
+                cs: ConstraintSystemRef<BlsFr>,
+            ) -> std::result::Result<(), SynthesisError> {
+                let a = cs.new_witness_variable(|| Ok(self.0))?;
+                let out = cs.new_input_variable(|| Ok(self.0.square()))?;
+                cs.enforce_constraint(lc!() + a, lc!() + a, lc!() + out)
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(0xb153_7704);
+        let circuit = Square(BlsFr::from(3u64));
+        let pk = Groth16::<Bls12_377>::generate_random_parameters_with_reduction(circuit, &mut rng)
+            .unwrap();
+        let proof =
+            Groth16::<Bls12_377>::create_random_proof_with_reduction(circuit, &pk, &mut rng)
+                .unwrap();
+        let pvk = prepare_verifying_key(&pk.vk);
+        let input = circuit.0.square();
+        let wrong = [input + BlsFr::one()];
+        assert!(Groth16::<Bls12_377>::verify_proof(&pvk, &proof, &[input]).unwrap());
+        assert!(!Groth16::<Bls12_377>::verify_proof(&pvk, &proof, &wrong).unwrap());
+        for (layout, mode) in [
+            (MillerLoopLayout::Reciprocal, PublicInputMode::Pinned),
+            (MillerLoopLayout::CompactReciprocal, PublicInputMode::Pinned),
+            (
+                MillerLoopLayout::CompactReciprocal,
+                PublicInputMode::Dynamic,
+            ),
+        ] {
+            let (builder, _) =
+                synthesize_bls12_377_groth16(&pk.vk, &wrong, &proof, &wrong, mode, layout, false)
+                    .unwrap();
+            let (relation, witness) = builder.build_unpadded();
+            let (earlier, final_checks) = relation.gates.split_at(relation.gates.len() - 6);
+            assert!(
+                earlier
+                    .iter()
+                    .all(|gate| gate.eval_residual(&witness).is_zero())
+            );
+            assert!(
+                final_checks
+                    .iter()
+                    .any(|gate| !gate.eval_residual(&witness).is_zero())
+            );
         }
     }
 

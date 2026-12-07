@@ -211,11 +211,7 @@ pub fn solana_transfer_leaf(
 }
 
 /// Compute a depth-`ALPENGLOW_MERKLE_DEPTH` Poseidon-BN254 Merkle root from leaf + path.
-pub fn solana_merkle_root(
-    leaf: Fr,
-    siblings: &[Fr; ALPENGLOW_MERKLE_DEPTH],
-    index: u8,
-) -> Fr {
+pub fn solana_merkle_root(leaf: Fr, siblings: &[Fr; ALPENGLOW_MERKLE_DEPTH], index: u8) -> Fr {
     let mut cur = leaf;
     for (level, sib) in siblings.iter().enumerate() {
         let is_right = ((index >> level) & 1) == 1;
@@ -238,18 +234,14 @@ pub fn alpenglow_cert_digests(
     agg_sig_digest: Fr,
 ) -> (Fr, Fr) {
     let mut agg_pk = Fr::zero();
-    for (i, (v, &signed)) in valset
-        .validators
-        .iter()
-        .zip(signer_bits.iter())
-        .enumerate()
-    {
+    for (i, (v, &signed)) in valset.validators.iter().zip(signer_bits.iter()).enumerate() {
         let contrib = if signed {
             bytes32_to_fr(&v.bls_pubkey_digest)
         } else {
             Fr::zero()
         };
-        agg_pk = poseidon_bn254_hash_4(agg_pk, Fr::from(i as u64), contrib, Fr::from(signed as u64));
+        agg_pk =
+            poseidon_bn254_hash_4(agg_pk, Fr::from(i as u64), contrib, Fr::from(signed as u64));
     }
     let cert_digest = poseidon_bn254_hash_4(
         Fr::from(slot),
@@ -292,7 +284,8 @@ impl AlpenglowFinalityWitness {
             AlpenglowQuorumMode::Fallback60 => [true, true, true, true, false, false, false, false],
         };
         let tx_sig_digest = *blake3::hash(b"zcash-praxis/solana-tx-sig/v1").as_bytes();
-        let agg_sig_digest = *blake3::hash(b"zcash-praxis/alpenglow-bls12-381-agg-sig/v1").as_bytes();
+        let agg_sig_digest =
+            *blake3::hash(b"zcash-praxis/alpenglow-bls12-381-agg-sig/v1").as_bytes();
         let merkle_siblings = std::array::from_fn(|i| {
             let mut h = blake3::Hasher::new();
             h.update(b"zcash-praxis/solana-bank-merkle-sib/v1");
@@ -462,7 +455,13 @@ impl ConstraintSynthesizer<Fr> for AlpenglowFinalityCircuit {
         let slot_u64 = w.map(|x| x.slot).unwrap_or(0);
         let amount_var = FpVar::<Fr>::new_witness(cs.clone(), || Ok(Fr::from(amount_u64)))?;
         let slot_var = FpVar::<Fr>::new_witness(cs.clone(), || Ok(Fr::from(slot_u64)))?;
-        enforce_u64_ge_var(cs.clone(), &amount_var, &min_amount_var, amount_u64, min_amount_u64)?;
+        enforce_u64_ge_var(
+            cs.clone(),
+            &amount_var,
+            &min_amount_var,
+            amount_u64,
+            min_amount_u64,
+        )?;
         enforce_u64_ge_var(cs.clone(), &slot_var, &min_slot_var, slot_u64, min_slot_u64)?;
 
         // 4. Depth-8 Merkle inclusion of Solana transfer leaf into finalized slot bank_hash
@@ -599,9 +598,11 @@ fn alpenglow_crs() -> &'static Arc<AlpenglowCrs> {
             .generate_constraints(cs.clone())
             .expect("AlpenglowFinalityCircuit synthesis must succeed");
         let num_constraints = cs.num_constraints();
-        let (pk, vk) =
-            Groth16::<Bn254>::circuit_specific_setup(AlpenglowFinalityCircuit { witness: None }, &mut rng)
-                .expect("Alpenglow Groth16 setup must succeed");
+        let (pk, vk) = Groth16::<Bn254>::circuit_specific_setup(
+            AlpenglowFinalityCircuit { witness: None },
+            &mut rng,
+        )
+        .expect("Alpenglow Groth16 setup must succeed");
         Arc::new(AlpenglowCrs {
             pk,
             vk,
@@ -700,7 +701,14 @@ pub fn alpenglow_proof_to_groth16_package(proof: &AlpenglowGroth16Proof) -> Iron
 /// [`AlpenglowGroth16Proof`] via `groth16_fused` and verify `rel.is_witness(&wit)`.
 pub fn compile_alpenglow_fused_groth16_verifier(
     proof: &AlpenglowGroth16Proof,
-) -> Result<(praxis_core::Relation<Fr>, Vec<Fr>, FullGroth16VerifierMetrics), String> {
+) -> Result<
+    (
+        praxis_core::Relation<Fr>,
+        Vec<Fr>,
+        FullGroth16VerifierMetrics,
+    ),
+    String,
+> {
     let pkg = alpenglow_proof_to_groth16_package(proof);
     let (rel, wit, metrics) = compile_fused_groth16_pairing_verifier(&pkg)
         .map_err(|e| format!("compile_fused_groth16_pairing_verifier failed: {e}"))?;
@@ -1017,7 +1025,10 @@ pub fn solana_flow_a_verify_before_paying(
     if !verify_redpallas_adaptor_presig(&lock.rk, &lock.presig, &lock.spend_sighash) {
         return Err("RedPallas adaptor pre-signature verification failed".into());
     }
-    verify_zkpoce_bundle_with_curve::<PallasSpendAuthCurve>(&lock.bundle, Some(&lock.presig.y_adaptor))
+    verify_zkpoce_bundle_with_curve::<PallasSpendAuthCurve>(
+        &lock.bundle,
+        Some(&lock.presig.y_adaptor),
+    )
 }
 
 /// Bob proves Alpenglow finality, decrypts `ZVP2` to recover `s`, and completes RedPallas `σ`.
@@ -1031,7 +1042,8 @@ pub fn solana_flow_a_claim(
     if !verify_alpenglow_finality_groth16(alpenglow_proof, expected_pub)? {
         return Err("Alpenglow Groth16 finality proof rejected".into());
     }
-    let s = claim_zkpoce_adaptor_secret_with_curve::<PallasSpendAuthCurve>(&lock.bundle, arch_a_wit)?;
+    let s =
+        claim_zkpoce_adaptor_secret_with_curve::<PallasSpendAuthCurve>(&lock.bundle, arch_a_wit)?;
     let sig = complete_redpallas_adaptor_sig(&lock.presig, s)?;
     if !verify_redpallas_sig(&lock.rk, &sig, &lock.spend_sighash) {
         return Err("completed RedPallas signature failed verification".into());
@@ -1275,16 +1287,10 @@ pub fn solana_flow_b_lock<C: AdaptorCurve, R: RngCore + CryptoRng>(
     let action_pub = action
         .derive_public(true, true)
         .ok_or_else(|| "failed to derive Ironwood Action public inputs".to_string())?;
-    let (manifest, arch_a_wit) = sample_vwe_arch_a_statement(
-        &action_pub,
-        "Zcash Ironwood -> Solana Escrow Flow B swap",
-    );
-    let bundle = create_zkpoce_bundle_with_curve_and_kdf::<C, _>(
-        &manifest,
-        adaptor_secret,
-        kdf_mode,
-        rng,
-    )?;
+    let (manifest, arch_a_wit) =
+        sample_vwe_arch_a_statement(&action_pub, "Zcash Ironwood -> Solana Escrow Flow B swap");
+    let bundle =
+        create_zkpoce_bundle_with_curve_and_kdf::<C, _>(&manifest, adaptor_secret, kdf_mode, rng)?;
     Ok((SolanaFlowBLock { escrow, bundle }, arch_a_wit))
 }
 
@@ -1335,7 +1341,9 @@ pub struct SolanaAlpenglowDemoReport {
 }
 
 /// Run the full Zcash ↔ Solana Alpenglow demo (Flow A + Flow B on Secp256k1 & Ed25519 + 5 attacks).
-pub fn run_solana_alpenglow_demo(kdf_mode: ZkPoceKdfMode) -> Result<SolanaAlpenglowDemoReport, String> {
+pub fn run_solana_alpenglow_demo(
+    kdf_mode: ZkPoceKdfMode,
+) -> Result<SolanaAlpenglowDemoReport, String> {
     let mut rng = StdRng::seed_from_u64(0x501A_A10E_0326_0001);
 
     // --- Flow A: Post-Alpenglow Scriptless ZEC <-> SOL Swap ---
@@ -1380,8 +1388,12 @@ pub fn run_solana_alpenglow_demo(kdf_mode: ZkPoceKdfMode) -> Result<SolanaAlpeng
     let alpenglow_proof = prove_alpenglow_finality_groth16(&alpenglow_wit, &mut rng)?;
 
     let t2 = Instant::now();
-    let completed_sig =
-        solana_flow_a_claim(&flow_a_lock, &alpenglow_proof, valset.valset_root(), &flow_a_wit)?;
+    let completed_sig = solana_flow_a_claim(
+        &flow_a_lock,
+        &alpenglow_proof,
+        valset.valset_root(),
+        &flow_a_wit,
+    )?;
     let flow_a_claim_ms = t2.elapsed().as_secs_f64() * 1e3;
     let flow_a_redpallas_verified =
         verify_redpallas_sig(&flow_a_lock.rk, &completed_sig, &spend_sighash);
@@ -1407,7 +1419,12 @@ pub fn run_solana_alpenglow_demo(kdf_mode: ZkPoceKdfMode) -> Result<SolanaAlpeng
     let flow_b_secp256k1_verify_ms = t4.elapsed().as_secs_f64() * 1e3;
 
     let t5 = Instant::now();
-    let _ = solana_flow_b_claim::<Secp256k1Curve, _>(&mut flow_b_secp, &bob_sol, &wit_b_secp, &mut rng)?;
+    let _ = solana_flow_b_claim::<Secp256k1Curve, _>(
+        &mut flow_b_secp,
+        &bob_sol,
+        &wit_b_secp,
+        &mut rng,
+    )?;
     let flow_b_secp256k1_claim_ms = t5.elapsed().as_secs_f64() * 1e3;
 
     // --- Flow B (Ed25519): Native Solana Ed25519 Escrow <-> Plain Shielded ZEC ---
@@ -1470,8 +1487,12 @@ pub fn run_solana_alpenglow_demo(kdf_mode: ZkPoceKdfMode) -> Result<SolanaAlpeng
         &secp_s,
         &mut rng,
     )?;
-    if verify_and_claim_solana_escrow::<Secp256k1Curve>(&mut escrow_test, &attacker_sol, &attacker_sig)
-        .is_err()
+    if verify_and_claim_solana_escrow::<Secp256k1Curve>(
+        &mut escrow_test,
+        &attacker_sol,
+        &attacker_sig,
+    )
+    .is_err()
     {
         passed += 1;
     }
@@ -1540,12 +1561,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xA10E_0001);
         let valset = AlpenglowEpochValset::sample(100);
         let stmt = AlpenglowFinalityStatement::new(
-            &valset,
-            [1u8; 32],
-            [2u8; 32],
-            1_000_000,
-            50_000,
-            [3u8; 32],
+            &valset, [1u8; 32], [2u8; 32], 1_000_000, 50_000, [3u8; 32],
         );
 
         // FastPath80 (88% stake >= 80%)
@@ -1578,12 +1594,7 @@ mod tests {
 
         // Wrong public statement must fail verification
         let wrong_stmt = AlpenglowFinalityStatement::new(
-            &valset,
-            [9u8; 32],
-            [2u8; 32],
-            1_000_000,
-            50_000,
-            [3u8; 32],
+            &valset, [9u8; 32], [2u8; 32], 1_000_000, 50_000, [3u8; 32],
         );
         assert!(
             !verify_alpenglow_finality_groth16(
@@ -1637,7 +1648,10 @@ mod tests {
         // Front-running fails
         let mallory_sig =
             sign_solana_escrow_claim::<Ed25519Curve, _>(&id, &mallory, &s, &mut rng).expect("sig");
-        assert!(verify_and_claim_solana_escrow::<Ed25519Curve>(&mut escrow, &mallory, &mallory_sig).is_err());
+        assert!(
+            verify_and_claim_solana_escrow::<Ed25519Curve>(&mut escrow, &mallory, &mallory_sig)
+                .is_err()
+        );
 
         // Honest Bob claim succeeds
         let bob_sig =
@@ -1684,7 +1698,11 @@ mod tests {
 
         // 2-round FROST adaptor pre-sig locked to Y = s * SpendAuthG
         let presig = frost_2of2_adaptor_presign(&keys, y, spend_msg, 2_900_000, &mut rng);
-        assert!(verify_redpallas_adaptor_presig(&keys.group_rk, &presig, spend_msg));
+        assert!(verify_redpallas_adaptor_presig(
+            &keys.group_rk,
+            &presig,
+            spend_msg
+        ));
 
         // Complete with decrypted adaptor secret s
         let completed = complete_redpallas_adaptor_sig(&presig, s).expect("complete");
@@ -1696,12 +1714,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0xF05E_D326);
         let valset = AlpenglowEpochValset::sample(742);
         let stmt = AlpenglowFinalityStatement::new(
-            &valset,
-            [1u8; 32],
-            [2u8; 32],
-            500_000,
-            10_000,
-            [3u8; 32],
+            &valset, [1u8; 32], [2u8; 32], 500_000, 10_000, [3u8; 32],
         );
         let wit = AlpenglowFinalityWitness::sample(
             valset,
@@ -1737,8 +1750,8 @@ mod tests {
             &mut rng,
         )
         .expect("lock");
-        let expected_y = Ed25519Curve::deserialize_point(&lock.escrow.adaptor_pub_y_bytes)
-            .expect("decode y");
+        let expected_y =
+            Ed25519Curve::deserialize_point(&lock.escrow.adaptor_pub_y_bytes).expect("decode y");
 
         let mut wire = Vec::new();
         write_zkpoce_bundle(&mut wire, &lock.bundle).expect("write");
@@ -1747,8 +1760,8 @@ mod tests {
         verify_zkpoce_stream_with_curve::<Ed25519Curve, _>(&mut cur, Some(&expected_y))
             .expect("stream verify");
         cur.set_position(0);
-        let recovered_s =
-            claim_zkpoce_stream_with_curve::<Ed25519Curve, _>(&mut cur, &wit).expect("stream claim");
+        let recovered_s = claim_zkpoce_stream_with_curve::<Ed25519Curve, _>(&mut cur, &wit)
+            .expect("stream claim");
         assert_eq!(Ed25519Curve::generator_mul(&recovered_s), expected_y);
     }
 }

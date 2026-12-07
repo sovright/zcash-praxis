@@ -9,6 +9,7 @@ use group::Group;
 use rand::{SeedableRng, rngs::StdRng};
 
 use praxis_core::{Params, PraxisError};
+use praxis_ironwood::MillerLoopLayout;
 use praxis_ironwood::groth16_bridge::{
     IronwoodGroth16Package, prove_full_ironwood_action_groth16, prove_ironwood_action_groth16,
 };
@@ -142,6 +143,47 @@ fn dummy_action_public() -> IronwoodActionPublic {
         enable_spends: true,
         enable_outputs: true,
     }
+}
+
+#[test]
+fn reciprocal_miller_relations_accept_independent_proofs_of_the_same_statement() {
+    let mut rng = StdRng::seed_from_u64(0xAC_C016);
+    let (pk, vk) =
+        Groth16::<Bn254>::circuit_specific_setup(MultiPubTestCircuit::empty(1), &mut rng).unwrap();
+    let mut package = |x: u64| {
+        let (circuit, inputs) = MultiPubTestCircuit::with_witness(1, Fr::from(x));
+        IronwoodGroth16Package {
+            proof: Groth16::<Bn254>::prove(&pk, circuit, &mut rng).unwrap(),
+            public_inputs: inputs,
+            vk: vk.clone(),
+            action_public: dummy_action_public(),
+        }
+    };
+    let original = Params::for_bn254_in_bn254();
+    let mut num_vars = Vec::new();
+    for layout in [
+        MillerLoopLayout::Reciprocal,
+        MillerLoopLayout::CompactReciprocal,
+    ] {
+        let (relation, witness, metrics) = layout.compile_bn254(&package(41), None).unwrap();
+        assert!(relation.is_witness(&witness));
+        assert!(metrics.num_vars <= original.n_vars * 4 / 5);
+        assert!(metrics.num_gates <= original.gates_max * 4 / 5);
+        assert!(metrics.max_products_per_gate <= original.products_max);
+        num_vars.push(metrics.num_vars);
+        drop(witness);
+
+        let (_, mut second_witness, _) = layout.compile_bn254(&package(41), None).unwrap();
+        assert!(relation.is_witness(&second_witness));
+        let mid = second_witness.len() / 2;
+        second_witness[mid] = Fr::one() - second_witness[mid];
+        assert!(!relation.is_witness(&second_witness));
+        drop(second_witness);
+
+        let (_, other_statement, _) = layout.compile_bn254(&package(42), None).unwrap();
+        assert!(!relation.is_witness(&other_statement));
+    }
+    assert!(num_vars[1] < num_vars[0]);
 }
 
 #[test]

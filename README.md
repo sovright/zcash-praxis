@@ -45,6 +45,8 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 
 - **`ZCPX` v1 (`praxis-core::wire`)**: Canonical BN254 Praxis ciphertext stream (`102`-byte header, `8,483,999,110` bytes = **`7.90 GiB`** at `Params::main_bn254()`), produced by coalesced `1–2 MiB` `rayon`-parallel streaming encryption (`encrypt_streaming_bn254` / `encrypt_streaming_bn254_with_coins`) with 10-bit signed Booth comb tables and opened in constant RAM (`56.3 MiB` RSS for streaming forms at `Params.main`) by parallel streaming decryption (`decrypt_streaming_bn254`, using Pippenger `VariableBaseMSM`, mixed projective+affine folding, batched 128-bit RLC `G2` subgroup checks, and byte-skipping for unused or `x[i] == 0` entries).
 - **`ZCPX` v2 (`praxis-core::wire`)**: Dual-curve streaming ciphertext format (`WIRE_VERSION_V2 = 2`, **`103`-byte header** `WIRE_HEADER_BYTES_V2` with explicit `CurveId` byte `1 = Bn254` / `2 = Bw6761` and `params_fingerprint_v2`). Supports both BN254 and **BW6-761** (`G1 = 96 B`, `G2 = 96 B`, `GT = 576 B`, `39.06 GiB` at `Params::main_bw6_761()`), with `encrypt_streaming_bw6_761[_with_coins]` and `decrypt_streaming_bw6_761` using a 128-trial Four-Russians (`w = 5`) batched `Bw6SubgroupChecker` for BW6-761 `G1`/`G2` cofactor rejection.
+- **`ZCPX` v3** is an opt-in raw BN254 format. It stores witness columns through the last index used by any public gate. It keeps the original parameters, full row totals, and every auxiliary point. See [Compact ciphertexts](#compact-ciphertexts).
+- **`ZCPX` v4** applies the same projection to raw BW6-761 streams and keeps the v2 header with its curve id.
 - **`ZVP2` v1 (`praxis-ironwood::zk_poce`)**: Single-ciphertext `zk-PoCE` bundle (`ZVP2` 4B magic + version `1` u32 LE + bounded JSON `ZkPoceBundleHeader` + `ZkPoceProof` holding `LegoGroth16` proof, `Comm_slot`, `r_slot_pt`, and 16-limb cross-group Sigma transcript + single raw `ZCPX` v1 ciphertext, `k = 1`, `4.61 MiB` for `vwe_arch_a_praxis_params()`). Enforces `MAX_ZVP2_HEADER_BYTES = 16 MiB`, `MAX_ZVP2_PROOF_BYTES = 16 MiB`, and `MAX_ZVP2_CT_BYTES = 256 MiB`.
 - **`ZPXE` v1 (`praxis-ironwood::envelope`)**: Hybrid authenticated envelope combining a UTF-8 JSON manifest (authenticated as AEAD AAD), BLAKE3 keyed XOF stream cipher + constant-time Encrypt-then-MAC for arbitrary-length files, and a trailing `ZCPX` stream encrypting the 256-bit DEK.
 - **`ZVWE` v1 (`praxis-ironwood::vwe_swap`)**: Compact binary Cut-and-Choose VWE bundle storing the JSON header (manifest, `Y`, all `(R_i, D_i, ct_blake3_i)` commitments, 64-byte `(r_i, round_seed_i)` openings for `OPEN`, and `d_j` offsets for `CLOSED`) followed by raw `ZCPX` ciphertexts only for `CLOSED` rounds (`92.13 MiB` at `k = 40`).
@@ -130,7 +132,7 @@ xychart-beta
 
 ## Verified Benchmarks & Circuit Metrics
 
-All numbers below are measured on Apple Silicon (10 cores / Apple M1 Max Metal GPU, `--release` with `lto = "thin"`, `codegen-units = 1`, `ark-ff/{parallel,asm}`, `ark-ec/parallel`, `ark-poly/parallel`, `blake3/rayon`, 10-bit signed Booth `G1`/`G2` comb tables, Pippenger MSM streaming decrypt, zero-expansion streaming forms, and `O(D log D)` `SparseQap`; **594/594 default (`593` default + `1` `--ignored`) & 613/613 `--features gpu --include-ignored` tests passing** (`276/276` `praxis-core --features gpu` non-ignored + `19/19` live Metal GPU tests), 0 `clippy` warnings):
+The following table reports the original benchmarks on a 10-core Apple M1 Max with Metal, release builds (`lto = "thin"`, `codegen-units = 1`), parallel arkworks and BLAKE3, 10-bit signed Booth `G1`/`G2` comb tables, Pippenger MSM, streaming forms, and `SparseQap`.
 
 | Component / Benchmark | Measured Metric |
 |---|---|
@@ -166,6 +168,44 @@ Measured **end-to-end on disk** on an Apple M1 Max laptop (10 CPU cores + 32-cor
 
 *(The 836 factored BN254 pairings themselves take `< 0.1s` on 10 cores, and `SparseQap::honest_quot` + streaming `HonestWeights` take `18s` total in `56.3 MiB` forms RSS; Stage-1 `[-6σ_t, +6σ_t]` Kangaroo succeeds with probability `> 1 - 10⁻⁵` and falls back to full `[-t_bound, +t_bound]` for 100% worst-case completeness.)*
 
+#### Compact ciphertexts
+
+The main benchmark's 391,693-variable parameter set assigns 21,536 ciphertext bytes to each witness column. Its native Fr6 fixture uses 279,654 variables. The reciprocal layout brings this to 182,118 by checking a square and a line multiplication together. The compact reciprocal layout reuses the slope in each of the 64 rounds and checks the public result directly in the last round. This removes another 18,288 variables and leaves 163,830 variables across 642 gates.
+
+| Circuit and encoding | Original bytes | Compact bytes | How checked |
+| --- | ---: | ---: | --- |
+| Main Fr6 benchmark, original circuit, BN254 v3 | 8,483,999,110 | 6,071,127,206 | Converted on disk, whole-file digest matched direct v3 encryption |
+| Main Fr6 benchmark, reciprocal circuit, BN254 v3 | 8,483,999,110 | 3,970,591,910 | Written to disk and decrypted |
+| Main Fr6 benchmark, compact reciprocal circuit, BN254 v3 | 8,483,999,110 | 3,576,741,542 | Written to disk and decrypted |
+| Fr2 fixture padded to the same full main parameters, BN254 v3 | 8,483,999,110 | 108,670,246 | Written to disk and decrypted |
+| Genuine BN254 Groth16 verifier, reciprocal circuit at `Params::for_bn254_in_bn254()`, v3 | 64,041,553,830 | 50,736,720,710 | Exact wire length for the compiled circuit |
+| Genuine BN254 Groth16 verifier, compact reciprocal circuit at `Params::for_bn254_in_bn254()`, v3 | 64,041,553,830 | 39,909,841,286 | Exact wire length for the compiled circuit |
+| Genuine BLS12-377 Groth16 verifier, compact reciprocal circuit, one pinned input, circuit-sized BW6-761 v2 | 73,318,744,807 | 56,746,356,871 | Exact wire length for the compiled circuit |
+| Same BLS12-377 verifier, one dynamic input | 97,188,584,071 | 80,616,196,135 | Exact wire length for the compiled circuit |
+| Same BLS12-377 verifier, one pinned input, BW6-761 v4 | 73,318,744,807 | 56,269,303,111 | Exact wire length for the compiled circuit |
+| Same BLS12-377 verifier, one dynamic input, BW6-761 v4 | 97,188,584,071 | 80,187,590,695 | Exact wire length for the compiled circuit |
+
+Both reciprocal Fr6 layouts and the padded Fr2 fixture recovered the original 32-byte message. The 3.97 GB Fr6 run took 201 s to encrypt and 564 s to decrypt on an Apple M1 Pro. Converting the original Fr6 file took 14.9 s on the local SSD, including the destination sync. Its BLAKE3 digest matched direct v3 encryption with the same coins and seed. The Fr6 fixture exercises synthetic Miller-loop arithmetic. The Groth16 rows use real proofs and exact serialization counts. The BW6-761 rows use smaller circuit capacities and derived search bounds with the original curve, Kummer grid and Module-SIS ring. Security estimates for the resized BW6-761 profiles need independent review.
+
+The v3 writer chooses the layout entirely from the public relation. With the same encryption coins, its body is the corresponding v1 body with unused suffixes removed from L1, L2, GY, R1 and R2. A ciphertext distinguisher for this projection would also distinguish the original ciphertexts. A relation using its last available column has the full v1 length. The v3 reader checks the entire witness and sets unused trailing bits to zero before computing the QAP and decryption scalars. The format applies to raw ciphertexts. Bundles with proofs or hashes over serialized v1 bytes require their own format support. The v4 writer projects the BW6-761 v2 body the same way. The circuit-sized BLS12-377 profiles keep 9,118 spare columns with one pinned input and 8,192 with one dynamic input, which v4 omits.
+
+Use `wire_byte_len_bn254_compact` to calculate a size from the public relation. Use `encrypt_streaming_bn254_compact` and `decrypt_streaming_bn254_compact` for fresh streams. The BW6-761 equivalents are `wire_byte_len_bw6_761_compact`, `encrypt_streaming_bw6_761_compact` and `decrypt_streaming_bw6_761_compact`. `transcode_bn254_v1_to_compact` converts an existing raw v1 stream given its original public relation. Circuit changes require fresh encryption with the matching witness layout. Use `--inverse-miller` for the original reciprocal layout or `--compact-miller` for the smaller one. On BLS12-377, the smaller layout checks the final subfield condition directly on the reciprocal value, saving 4,524 witness bits. On BN254, it divides the proof's Miller-loop lines by `x_A` and the `delta` lines by `-λ·y_P`. These factors lie in `Fq2`, which the final exponentiation removes, so each pair of lines stores 6 coordinates instead of 10. The layout starts the loop from the precomputed `2B`, derives the NAF digit factors from that first step and stores no `c⁻¹`. It checks each of the 11 NAF additions and the last two line pairs against two products at once instead of storing one of them. Together this saves 502,734 witness bits and 2,368 gates.
+
+```sh
+cargo run --release --bin zcash-praxis -- prod-e2e --tier main --compact --compact-miller --json
+cargo run --release --bin zcash-praxis -- prod-e2e --tier padded-fr2 --compact --json
+cargo run --release --bin zcash-praxis -- groth16-fused --inverse-miller
+cargo run --release --bin zcash-praxis -- bw6-demo --mode pinned --compact-miller --json
+```
+
+Setup checks gate cosets by comparing their `U`-th powers. During encryption, QAP evaluation batch-inverts only the denominators for columns and used gate entries. On the reciprocal Fr6 fixture, peak additional heap allocation fell from 413 MB to 42 MB during row construction and from 272 MB to 38 MB during evaluation. The complete precomputed QAP and all evaluations matched the original digests.
+
+Decryption also uses FFTs for dense Kummer, tie and cross polynomials. Median times for that coefficient stage over three alternating release runs with eight Rayon threads on an M1 Pro were 10.33 s to 82 ms for BN254 and 31.49 s to 109 ms for BW6-761. The benchmark checks the full coefficient output against upstream digests. Complete decryption also includes witness evaluation, streaming point operations and the discrete-log search.
+
+```sh
+RAYON_NUM_THREADS=8 cargo test --release -p praxis-core --test decryption_coefficients -- --ignored --nocapture
+```
+
 #### Cut-and-Choose (`ZVWE`) vs. Implemented Single-Ciphertext `zk-PoCE` (`ZVP2`)
 
 Cut-and-Choose scales encryption by `k_total`, pre-payment verification by `k_open = k_total / 2`, and wire size by `k_closed = k_total / 2`, while post-payment decryption remains **1×** (decrypting only the first honest closed ciphertext). By contrast, our implemented **single-ciphertext `zk-PoCE` (`ZVP2` v1, `k = 1`)** eliminates Cut-and-Choose wire/compute replication:
@@ -183,16 +223,16 @@ Cut-and-Choose scales encryption by `k_total`, pre-payment verification by `k_op
 
 ## Quickstart & CLI Reference
 
-### Run the Full Test Suite (594 Default / 613 GPU Tests)
+### Run the test suite
 
 ```bash
-# Default workspace release suite (593 non-ignored tests across praxis-core, praxis-ironwood, praxis-cli)
+# Default workspace release suite
 cargo test --workspace --release
 
-# Full default suite including the 7.90 GiB Params::main_bn254() smoke test (594/594 tests)
+# Include the 7.90 GiB Params::main_bn254() smoke test and coefficient benchmark
 cargo test --workspace --release -- --include-ignored
 
-# Apple Silicon Metal GPU suite (adds 19 live Metal GPU tests; 612 non-ignored / 613 with --include-ignored)
+# Include the Apple Silicon Metal GPU tests
 cargo test --workspace --features gpu --release
 ```
 

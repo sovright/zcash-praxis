@@ -379,8 +379,8 @@ pub fn bn254_groth16_vk_constants(
         l_proj += *ic * pub_i;
     }
     let l_aff = l_proj.into_affine();
-    let m_const = affine_miller_loop(-l_aff, vk.gamma_g2)
-        * affine_miller_loop(-vk.alpha_g1, vk.beta_g2);
+    let m_const =
+        affine_miller_loop(-l_aff, vk.gamma_g2) * affine_miller_loop(-vk.alpha_g1, vk.beta_g2);
     let w0 = bn254_cubic_non_residue_w0();
     Ok((m_const, w0))
 }

@@ -1,5 +1,5 @@
 use ark_bn254::Fr;
-use ark_ff::{FftField, Field, PrimeField, Zero, batch_inversion};
+use ark_ff::{FftField, Field, PrimeField, Zero, batch_inversion, batch_inversion_and_mul};
 use ark_poly::{
     DenseUVPolynomial, EvaluationDomain, GeneralEvaluationDomain, Polynomial,
     Radix2EvaluationDomain, univariate::DensePolynomial,
@@ -43,57 +43,23 @@ impl<F: PrimeField + FftField> RowPoints<F> {
         let n_cols = params.n_vars + 1;
 
         // Pick col_pt = 1, 2, ..., N + 1, rho = N + 2.
-        let mut used: HashSet<F> = HashSet::with_capacity(params.d_deg);
-        let mut col_pt = Vec::with_capacity(n_cols);
-        let mut cursor: u64 = 1;
-        for _ in 0..n_cols {
-            let pt = F::from(cursor);
-            used.insert(pt);
-            col_pt.push(pt);
-            cursor += 1;
-        }
-        let rho = F::from(cursor);
-        used.insert(rho);
-        cursor += 1;
+        let col_pt: Vec<_> = (1..=n_cols).map(|i| F::from(i as u64)).collect();
+        let rho = F::from((n_cols + 1) as u64);
+        let mut cursor = (n_cols + 2) as u64;
 
-        // Pick delta_t such that:
-        // 1. delta_t^U are pairwise distinct (cosets_distinct),
-        // 2. all gate points delta_t * mu^j are disjoint from col_pt, rho, and prior gate points.
-        let mut used_cosets: HashSet<F> = HashSet::with_capacity(params.gates_max);
+        // Two nonzero points belong to the same mu-coset exactly when their U-th powers agree.
+        let u = [params.u as u64];
+        let mut used_cosets: HashSet<F> = col_pt.par_iter().map(|pt| pt.pow(u)).collect();
+        used_cosets.insert(rho.pow(u));
         let mut delta = Vec::with_capacity(params.gates_max);
-        let mut mu_pows = Vec::with_capacity(params.u);
-        let mut cur_mu = F::one();
-        for _ in 0..params.u {
-            mu_pows.push(cur_mu);
-            cur_mu *= mu;
-        }
-
         while delta.len() < params.gates_max {
             let cand = F::from(cursor);
             cursor += 1;
-            if cand.is_zero() {
-                continue;
+            if !cand.is_zero() && used_cosets.insert(cand.pow(u)) {
+                delta.push(cand);
             }
-            let coset = cand.pow([params.u as u64]);
-            if used_cosets.contains(&coset) {
-                continue;
-            }
-            let mut clash = false;
-            for &mp in &mu_pows {
-                if used.contains(&(cand * mp)) {
-                    clash = true;
-                    break;
-                }
-            }
-            if clash {
-                continue;
-            }
-            used_cosets.insert(coset);
-            for &mp in &mu_pows {
-                used.insert(cand * mp);
-            }
-            delta.push(cand);
         }
+        drop(used_cosets);
 
         let pts = Self {
             col_pt,
@@ -152,20 +118,23 @@ impl<F: PrimeField + FftField> RowPoints<F> {
                 )));
             }
         }
-        let mut cosets: Vec<F> = self
-            .delta
-            .par_iter()
-            .map(|d| d.pow([params.u as u64]))
-            .collect();
-        cosets.par_sort_unstable();
-        if cosets.par_windows(2).any(|w| w[0] == w[1]) {
+        let u = [params.u as u64];
+        let cosets: HashSet<F> = self.delta.iter().map(|d| d.pow(u)).collect();
+        if cosets.len() != self.delta.len() {
             return Err(PraxisError::InvalidDomain(
                 "cosets_distinct failed: duplicate delta_t^U".into(),
             ));
         }
-        let mut all = self.all_points();
-        all.par_sort_unstable();
-        if all.par_windows(2).any(|w| w[0] == w[1]) {
+
+        // Each nonzero gate coset contains U distinct roots of X^U - delta_t^U.
+        let mut columns = HashSet::with_capacity(self.col_pt.len() + 1);
+        columns.insert(self.rho);
+        let duplicate = self.col_pt.iter().any(|&p| !columns.insert(p));
+        if duplicate
+            || (self.u > 1 && cosets.contains(&F::zero()))
+            || cosets.contains(&self.rho.pow(u))
+            || self.col_pt.par_iter().any(|p| cosets.contains(&p.pow(u)))
+        {
             return Err(PraxisError::InvalidDomain(
                 "distinct failed: duplicate domain point".into(),
             ));
@@ -599,86 +568,66 @@ impl<F: PrimeField + FftField> SparseQap<F> {
     /// in `O(D + nnz(S))` field operations using barycentric Lagrange weights.
     pub fn eval_at_tau(&self, params: &Params, rel: &Relation<F>, tau: F) -> Result<QapTauEval<F>> {
         rel.check_in_shape(params)?;
-        let d_deg = self.all_pts.len();
         let n_cols = params.n_vars + 1;
-        let rho_idx = n_cols;
-
-        let mut diffs: Vec<F> = if d_deg > 4096 {
-            self.all_pts.par_iter().map(|&pt| tau - pt).collect()
-        } else {
-            self.all_pts.iter().map(|&pt| tau - pt).collect()
-        };
-        if diffs.par_iter().any(|d| d.is_zero()) {
+        if params.products_max >= params.u
+            || params.u != self.points.u
+            || n_cols != self.points.col_pt.len()
+            || params.gates_max != self.points.delta.len()
+        {
+            return Err(PraxisError::InvalidParams(
+                "relation dimensions do not fit this QAP domain".into(),
+            ));
+        }
+        let (columns, gate_points) = self.all_pts.split_at(n_cols + 1);
+        let active = rel.gates.iter().map(|g| 1 + g.products()).sum::<usize>();
+        let mut diffs = Vec::with_capacity(columns.len() + active);
+        diffs.extend(columns.iter().map(|&pt| tau - pt));
+        let tau_minus_rho = diffs[n_cols];
+        let z0_tau: F = diffs.par_iter().copied().product();
+        let w_tau = z0_tau * gate_points.par_iter().map(|&pt| tau - pt).product::<F>();
+        if w_tau.is_zero() {
             return Err(PraxisError::EncryptionError(
                 "tau coincides with a QAP domain point".into(),
             ));
         }
-        let w_tau = if d_deg > 4096 {
-            diffs.par_iter().copied().reduce(F::one, |a, b| a * b)
-        } else {
-            diffs.iter().copied().fold(F::one(), |a, b| a * b)
-        };
-        let mut z0_tau = diffs[rho_idx];
-        for &d in &diffs[0..n_cols] {
-            z0_tau *= d;
+
+        // Padded product slots contribute to W(tau), but have zero A_i and B_i evaluations.
+        // Keep j=0 even for empty gates: its A_0 value is Z0(delta_t).
+        for (gate, row) in rel.gates.iter().zip(gate_points.chunks_exact(params.u)) {
+            diffs.extend(row[..1 + gate.products()].iter().map(|&pt| tau - pt));
         }
-        let tau_minus_rho = diffs[rho_idx];
-
-        // Batch-invert all (tau - x_k) in one inversion!
-        batch_inversion(&mut diffs);
-        let l_vals: Vec<F> = if d_deg > 4096 {
-            (0..d_deg)
-                .into_par_iter()
-                .map(|k| w_tau * self.bary_weights[k] * diffs[k])
-                .collect()
-        } else {
-            (0..d_deg)
-                .map(|k| w_tau * self.bary_weights[k] * diffs[k])
-                .collect()
-        };
-        let z_tau = w_tau * diffs[rho_idx];
-        let l_rho_tau = l_vals[rho_idx];
-
-        let mut a_tau = vec![F::zero(); n_cols];
-        let mut b_tau = vec![F::zero(); n_cols];
-
-        // Column points j = 0..=N
-        for j in 0..n_cols {
-            let lj = l_vals[j];
-            if j > 0 {
-                a_tau[j] += lj;
-                a_tau[0] -= lj;
-            }
-            b_tau[j] += lj;
-        }
-
-        // rho point
-        a_tau[0] += l_rho_tau;
+        batch_inversion_and_mul(&mut diffs, &w_tau);
+        let (col_diffs, mut gate_diffs) = diffs.split_at(n_cols + 1);
+        let z_tau = col_diffs[n_cols];
+        let l_rho_tau = z_tau * self.bary_weights[n_cols];
+        let mut b_tau: Vec<F> = col_diffs[..n_cols]
+            .par_iter()
+            .zip(&self.bary_weights[..n_cols])
+            .map(|(&d, &w)| d * w)
+            .collect();
+        let mut a_tau = b_tau.clone();
+        a_tau[0] = l_rho_tau - a_tau[1..].iter().copied().sum::<F>();
         b_tau[0] += l_rho_tau;
 
-        // Gate points (sparse single pass!)
-        for t in 0..params.gates_max {
-            let gate = &rel.gates[t];
-            for j in 0..params.u {
-                let k = rho_idx + 1 + t * params.u + j;
-                let lk = l_vals[k];
-                let z0d = self.z0_gate[t][j];
-                if j == 0 {
-                    a_tau[0] += z0d * lk;
-                    for &(i, c) in &gate.linear {
-                        b_tau[i] -= c * lk;
-                    }
-                } else {
-                    let f = j - 1;
-                    if f < gate.products() {
-                        let scale_a = z0d * lk;
-                        for &(i, c) in &gate.left[f] {
-                            a_tau[i] += c * scale_a;
-                        }
-                        for &(i, c) in &gate.right[f] {
-                            b_tau[i] += c * lk;
-                        }
-                    }
+        for (t, gate) in rel.gates.iter().enumerate() {
+            let (row, rest) = gate_diffs.split_at(1 + gate.products());
+            gate_diffs = rest;
+            let offset = n_cols + 1 + t * params.u;
+            let lagrange = |j: usize| row[j] * self.bary_weights[offset + j];
+            let l0 = lagrange(0);
+            a_tau[0] += self.z0_gate[t][0] * l0;
+            for &(i, c) in &gate.linear {
+                b_tau[i] -= c * l0;
+            }
+            for (f, (left, right)) in gate.left.iter().zip(&gate.right).enumerate() {
+                let j = f + 1;
+                let lj = lagrange(j);
+                let scale_a = self.z0_gate[t][j] * lj;
+                for &(i, c) in left {
+                    a_tau[i] += c * scale_a;
+                }
+                for &(i, c) in right {
+                    b_tau[i] += c * lj;
                 }
             }
         }
@@ -2532,6 +2481,80 @@ mod tests {
         let (q, r) = poly_div_rem(&a, &b);
         assert!(r.is_zero() || r.degree() < b.degree());
         assert_eq!(&(&q * &b) + &r, a);
+    }
+
+    #[test]
+    fn coset_validation_matches_enumerated_points() {
+        let mut params = Params::toy_bn254();
+        params.n_vars = 1;
+        params.gates_max = 2;
+        let values = [
+            Fr::zero(),
+            Fr::one(),
+            -Fr::one(),
+            Fr::from(2),
+            -Fr::from(2),
+            Fr::from(3),
+        ];
+        for u in [1, 2, 4] {
+            params.u = u;
+            let mu = compute_bn254_primitive_root(5, u).unwrap();
+            let mut points = RowPoints {
+                col_pt: vec![Fr::one(), Fr::from(4)],
+                rho: Fr::zero(),
+                delta: vec![Fr::zero(); 2],
+                mu,
+                u,
+            };
+            for &col in &values {
+                points.col_pt[0] = col;
+                for &rho in &values {
+                    points.rho = rho;
+                    for &first in &values {
+                        points.delta[0] = first;
+                        for &last in &values {
+                            points.delta[1] = last;
+                            let all = points.all_points();
+                            let distinct = all.iter().collect::<HashSet<_>>().len() == all.len();
+                            assert_eq!(points.check_admissible(&params).is_ok(), distinct);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_gates_still_contribute_to_sparse_tau() {
+        let params = Params::toy_bn254();
+        let rel = Relation::new(params.n_vars, params.gates_max);
+        let x = Relation::witness_from_bits(&[false, true, true, false]);
+        let pts = RowPoints::construct_bn254(&params).unwrap();
+        assert_sparse_matches_dense(&params, pts.clone(), &rel, &x);
+
+        let qap = SparseQap::new(&params, pts).unwrap();
+        for &tau in &qap.all_pts {
+            assert!(matches!(
+                qap.eval_at_tau(&params, &rel, tau),
+                Err(PraxisError::EncryptionError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sparse_tau_rejects_gate_products_that_do_not_fit_the_domain() {
+        let mut params = Params::toy_bn254();
+        let points = RowPoints::construct_bn254(&params).unwrap();
+        let qap = SparseQap::new(&params, points).unwrap();
+        let mut rel = Relation::new(params.n_vars, params.gates_max);
+        params.products_max = params.u;
+        for _ in 0..params.u {
+            rel.gates[0].add_product(Vec::new(), Vec::new());
+        }
+        assert!(matches!(
+            qap.eval_at_tau(&params, &rel, Fr::zero()),
+            Err(PraxisError::InvalidParams(_))
+        ));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use praxis_core::{
     WIRE_VERSION_V2, params_fingerprint_v2, wire_byte_len_v2,
 };
 use praxis_ironwood::{
-    BooleanRelationBuilder, Bw6Fr, FQ_BITS, PUBLIC_INPUT_BITS, PublicInputMode,
+    BooleanRelationBuilder, Bw6Fr, FQ_BITS, MillerLoopLayout, PUBLIC_INPUT_BITS, PublicInputMode,
     assign_bls12_377_groth16_witness_for_vk, assign_bls12_377_groth16_witness_for_vk_unchecked,
     bls12_377_groth16_params, bls12_377_groth16_params_compact_for_we_test,
     compile_bls12_377_groth16_verifier, compile_bls12_377_groth16_verifier_in_params,
@@ -229,6 +229,81 @@ fn bls12_377_groth16_prepared_inputs_identity_edge_case() {
         )
         .expect("prepared_inputs == O edge case must compile and verify");
         assert!(rel.is_witness(&wit));
+    }
+}
+
+#[test]
+fn reciprocal_miller_verifies_independent_groth16_proofs_in_both_modes() {
+    let (pk, vk, proof, inputs) = setup_and_prove(0xb153_7702, 1);
+    let layout = MillerLoopLayout::Reciprocal;
+    for mode in [PublicInputMode::Pinned, PublicInputMode::Dynamic] {
+        let params = layout.bls12_377_params(inputs.len(), mode).unwrap();
+        let (relation, witness, metrics) = layout
+            .compile_bls12_377(&proof, &vk, &inputs, mode, Some(&params))
+            .unwrap();
+        assert!(relation.is_witness(&witness));
+        assert!(metrics.max_products_per_gate <= 24);
+        if mode == PublicInputMode::Pinned {
+            assert_eq!((metrics.num_vars, metrics.num_gates), (1_078_726, 2_860));
+            let qap = SparseQap::new(&params, RowPoints::construct(&params).unwrap()).unwrap();
+            let quotient = qap.honest_quot(&params, &relation, &witness).unwrap();
+            assert_eq!(quotient.r.len(), params.ring_d * params.gates_max);
+        }
+        // New proof randomness in both modes and a different statement in dynamic mode.
+        let a = if mode == PublicInputMode::Pinned {
+            7
+        } else {
+            19
+        };
+        let alternate = MultiInputBlsCircuit::new(
+            BlsFr::from(a as u64),
+            BlsFr::from(11u64),
+            BlsFr::from(13u64),
+            1,
+        );
+        let alternate_inputs = alternate.outs.clone();
+        let mut rng = StdRng::seed_from_u64(0xb153_7703);
+        let alternate_proof = Groth16::<Bls12_377>::prove(&pk, alternate, &mut rng).unwrap();
+        let assigned = layout
+            .assign_bls12_377_witness(
+                &vk,
+                &inputs,
+                &alternate_proof,
+                &alternate_inputs,
+                mode,
+                Some(&params),
+            )
+            .unwrap();
+        assert!(relation.is_witness(&assigned));
+        drop(relation);
+
+        let compact = MillerLoopLayout::CompactReciprocal;
+        let compact_params = compact.bls12_377_params(inputs.len(), mode).unwrap();
+        let (relation, mut compact_witness, compact_metrics) = compact
+            .compile_bls12_377(&proof, &vk, &inputs, mode, Some(&compact_params))
+            .unwrap();
+        assert!(relation.is_witness(&compact_witness));
+        assert_eq!(compact_metrics.num_vars, metrics.num_vars - 12 * FQ_BITS);
+        assert_eq!(compact_metrics.num_gates, metrics.num_gates - 12);
+        assert_eq!(
+            compact_metrics.max_products_per_gate,
+            metrics.max_products_per_gate
+        );
+        let last = compact_metrics.num_vars;
+        assert!(compact_witness[..=last] == witness[..=last]);
+        compact_witness[..=last].copy_from_slice(&assigned[..=last]);
+        assert!(relation.is_witness(&compact_witness));
+        let expected_sizes = match mode {
+            PublicInputMode::Pinned => (56_983_104_295, 56_746_356_871),
+            PublicInputMode::Dynamic => (80_852_943_463, 80_616_196_135),
+        };
+        assert_eq!(
+            (
+                wire_byte_len_v2(&params, CurveId::Bw6761),
+                wire_byte_len_v2(&compact_params, CurveId::Bw6761)
+            ),
+            expected_sizes
+        );
     }
 }
 
