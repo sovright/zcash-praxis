@@ -394,7 +394,9 @@ fn enc_from_raw<P: SWCurveConfig>(
     /// The encoding's flag bits, on top of its last word: infinity, and both for "not computed".
     const INFINITY: u64 = 1 << 62;
     const FLAGS: u64 = 3 << 62;
-    debug_assert_eq!(raw.len(), exps.len() * words);
+    if raw.len() != exps.len() * words {
+        return Err(SerializationError::InvalidData);
+    }
     out.resize(exps.len() * words * 8, 0);
     out.par_chunks_exact_mut(words * 8)
         .zip(raw.par_chunks_exact(words))

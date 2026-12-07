@@ -743,8 +743,10 @@ impl<F: PrimeField + FftField> SparseQap<F> {
 
         #[cfg(all(feature = "cuda", not(target_os = "macos")))]
         let mut dev_polys: Option<[crate::gpu::DeviceFrBuf; 3]> = None;
+        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        let mut deferred_p1: Option<(Vec<F>, Vec<F>)> = None;
 
-        let (r, p1a, p1b) = {
+        let (r, mut p1a, mut p1b) = {
             #[cfg(all(feature = "cuda", not(target_os = "macos")))]
             let dev_res = if let (Some(gdev), Some(cdev)) = (gate_dev.as_ref(), coset_dev.as_ref())
             {
@@ -770,6 +772,9 @@ impl<F: PrimeField + FftField> SparseQap<F> {
                     }
                 }
                 dev_polys = Some([d_p1a, d_p1b, d_r]);
+                // Keep the raw gate-coset evaluations so that if `quotient_dev_resident`
+                // falls back to the CPU, `p1a` and `p1b` are still interpolated faithfully.
+                deferred_p1 = Some((p1a_vals, p1b_vals));
                 (r_poly, DensePolynomial::zero(), DensePolynomial::zero())
             } else {
                 let r = interpolate_on_gate_cosets(
@@ -864,11 +869,14 @@ impl<F: PrimeField + FftField> SparseQap<F> {
                 (r, p1a, p1b)
             }
         };
-        drop(coset_plan);
-        drop(delta_inv);
-        drop(coset_weights);
         drop(delta_u);
-        drop(coset_tree);
+        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        {
+            drop(coset_plan);
+            drop(delta_inv);
+            drop(coset_weights);
+            drop(coset_tree);
+        }
 
         drop(_s_ph);
         let _s_ph = crate::prof::span("dec.quot.s3_s0_interp");
@@ -991,6 +999,14 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         drop(dev_polys);
         drop(s_dev);
         let ho = if let Some((mut ho, z_zero, nonzero)) = dev {
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            {
+                drop(deferred_p1);
+                drop(coset_plan);
+                drop(delta_inv);
+                drop(coset_weights);
+                drop(coset_tree);
+            }
             if z_zero {
                 return Err(PraxisError::DecryptionError(
                     "SparseQap::honest_quot: coset collided with root of Z".into(),
@@ -1002,6 +1018,36 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             ho.truncate(d_deg);
             DensePolynomial::from_coefficients_vec(ho)
         } else {
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            {
+                if let Some((p1a_vals, p1b_vals)) = deferred_p1.take() {
+                    p1a = interpolate_on_gate_cosets(
+                        p1a_vals,
+                        gates_max,
+                        u,
+                        &coset_plan,
+                        &delta_inv,
+                        &coset_tree,
+                        &coset_weights,
+                        gate_dev.as_ref(),
+                    );
+                    p1b = interpolate_on_gate_cosets(
+                        p1b_vals,
+                        gates_max,
+                        u,
+                        &coset_plan,
+                        &delta_inv,
+                        &coset_tree,
+                        &coset_weights,
+                        gate_dev.as_ref(),
+                    );
+                }
+                drop(coset_plan);
+                drop(delta_inv);
+                drop(coset_weights);
+                drop(coset_tree);
+            }
+            let _ = (&mut p1a, &mut p1b);
             let _s_ph = crate::prof::span("dec.quot.s4_reconstruct");
             let (mut ax_coeffs, mut bx_coeffs) =
                 if let Some(domain_d) = GeneralEvaluationDomain::<F>::new(d_deg) {

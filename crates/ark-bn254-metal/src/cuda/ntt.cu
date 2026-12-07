@@ -110,7 +110,8 @@ extern "C" __global__ void fr_ntt_stage(U256 *a, const U256 *tw, u32 n, u32 half
 extern "C" __global__ void fr_bitrev(const U256 *in, U256 *out, u32 n, u32 log_n) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    out[__brev(i) >> (32 - log_n)] = in[i];
+    u32 br = (log_n == 0u) ? 0u : (__brev(i) >> (32u - log_n));
+    out[br] = in[i];
 }
 
 // ---- Pointwise helpers for device-resident polynomial arithmetic ----
@@ -150,7 +151,7 @@ extern "C" __global__ void coset_bitrev_scale(U256 *vals, const U256 *lo, const 
     if (idx >= total) return;
     u32 row = idx >> log_u;
     u32 j = idx & (u - 1);
-    u32 br = __brev(j) >> (32 - log_u);
+    u32 br = (log_u == 0u) ? 0u : (__brev(j) >> (32u - log_u));
     if (j > br) return;
     u32 base = row << log_u;
     U256 a = vals[base + j];
@@ -308,6 +309,7 @@ extern "C" __global__ void s0_leaf(
     u32 st = (u32)(((u64)l * n_pts) >> log_leaves);
     u32 ed = (u32)(((u64)(l + 1) * n_pts) >> log_leaves);
     u32 cnt = ed - st;
+    if (cnt > 15u) return;
 
     U256 zero;
     zero.l[0] = zero.l[1] = zero.l[2] = zero.l[3] = 0;

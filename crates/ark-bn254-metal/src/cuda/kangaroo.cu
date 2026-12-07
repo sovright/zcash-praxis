@@ -71,17 +71,6 @@ __device__ __forceinline__ U256 fq_sub(U256 a, U256 b) {
 
 __device__ __forceinline__ U256 fq_dbl(U256 a) { return fq_add(a, a); }
 
-__device__ __forceinline__ u64 mac(u64 a, u64 b, u64 c, u64 &carry) {
-    u64 lo = b * c;
-    u64 hi = __umul64hi(b, c);
-    u64 s1 = lo + a;
-    hi += (s1 < lo);
-    u64 r = s1 + carry;
-    hi += (r < s1);
-    carry = hi;
-    return r;
-}
-
 // Montgomery CIOS over 8 x 32-bit limbs: every product is one native 32x32->64
 // multiply. 64-bit limbs cost ~7 such multiplies per product on GPUs without a
 // 64-bit integer multiplier (e.g. T4).
@@ -349,6 +338,10 @@ extern "C" __global__ void trace_table(
             if (++probes == TRACE_PROBES) { atomicOr(&meta[1], 1u); break; }
         }
     } else {
+        if (((at + 1ull) >> 32) != 0ull) {
+            atomicOr(&meta[1], 2u);
+            return;
+        }
         u64 entry = (key & upper) | (at + 1);
         for (;;) {
             u64 *b = table + bucket * TRACE_BUCKET;

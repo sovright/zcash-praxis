@@ -347,7 +347,8 @@ fn fold_sums<P: Send + std::iter::Sum<P>>(
         .par_chunks_exact(words * out.per_group)
         .zip(out.status.par_chunks_exact(out.per_group))
         .map(|(strips, status)| {
-            // A strip the device accepted holds at least one point, so its `z` is not zero.
+            // Accepted strips with `z == 0` (e.g. an all-masked Koshelev strip or P + (-P))
+            // normalize to the identity in `jacobian_g1`/`jacobian_g2`.
             status
                 .iter()
                 .all(|&st| st == 0)
@@ -356,15 +357,20 @@ fn fold_sums<P: Send + std::iter::Sum<P>>(
         .collect()
 }
 
-/// A G1 point from the device's Jacobian Montgomery limbs (`z == 0`, which arkworks reads as
-/// the identity, for an empty sum).
+/// A G1 point from the device's Jacobian Montgomery limbs (`z == 0` maps to the identity).
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 fn jacobian_g1(c: &[u64]) -> ark_bn254::G1Projective {
+    use ark_ff::Zero;
     let f = |c: &[u64]| ark_bn254::Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
-    ark_bn254::G1Projective {
-        x: f(&c[0..4]),
-        y: f(&c[4..8]),
-        z: f(&c[8..12]),
+    let z = f(&c[8..12]);
+    if z.is_zero() {
+        ark_bn254::G1Projective::zero()
+    } else {
+        ark_bn254::G1Projective {
+            x: f(&c[0..4]),
+            y: f(&c[4..8]),
+            z,
+        }
     }
 }
 
@@ -372,12 +378,18 @@ fn jacobian_g1(c: &[u64]) -> ark_bn254::G1Projective {
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 fn jacobian_g2(c: &[u64]) -> ark_bn254::G2Projective {
     use ark_bn254::{Fq, Fq2};
+    use ark_ff::Zero;
     let f = |c: &[u64]| Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
     let f2 = |c: &[u64]| Fq2::new(f(&c[0..4]), f(&c[4..8]));
-    ark_bn254::G2Projective {
-        x: f2(&c[0..8]),
-        y: f2(&c[8..16]),
-        z: f2(&c[16..24]),
+    let z = f2(&c[16..24]);
+    if z.is_zero() {
+        ark_bn254::G2Projective::zero()
+    } else {
+        ark_bn254::G2Projective {
+            x: f2(&c[0..8]),
+            y: f2(&c[8..16]),
+            z,
+        }
     }
 }
 
@@ -393,16 +405,10 @@ pub fn cuda_fold_g1(
     groups: usize,
     group_len: usize,
 ) -> Option<Vec<Option<ark_bn254::G1Projective>>> {
-    use ark_bn254::Fq;
     let out = ctx
         .cuda
         .fold_groups(slots, groups, group_len, false, None)?;
-    let f = |c: &[u64]| Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
-    Some(fold_sums(&out, 12, |c| ark_bn254::G1Projective {
-        x: f(&c[0..4]),
-        y: f(&c[4..8]),
-        z: f(&c[8..12]),
-    }))
+    Some(fold_sums(&out, 12, jacobian_g1))
 }
 
 /// [`cuda_fold_g1`] for ZCPX v5 Koshelev 96-byte G1 triples (`12` words per triple) with a
@@ -415,16 +421,10 @@ pub fn cuda_fold_g1_koshelev(
     groups: usize,
     group_triples: usize,
 ) -> Option<Vec<Option<ark_bn254::G1Projective>>> {
-    use ark_bn254::Fq;
     let out = ctx
         .cuda
         .fold_groups_koshelev_g1(recs, masks, groups, group_triples)?;
-    let f = |c: &[u64]| Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
-    Some(fold_sums(&out, 12, |c| ark_bn254::G1Projective {
-        x: f(&c[0..4]),
-        y: f(&c[4..8]),
-        z: f(&c[8..12]),
-    }))
+    Some(fold_sums(&out, 12, jacobian_g1))
 }
 
 /// CUDA Koshelev decompression of 96-byte G1 triple records (`12` little-endian words each).
@@ -561,7 +561,15 @@ pub fn cuda_fold_g2_as(
         None if asked => return None,
         None => None,
     };
-    Some((fold_sums(&out, 24, jacobian_g2), planned))
+    let sums = fold_sums(&out, 24, jacobian_g2);
+    // Drop the device MSM if any group had a rejected slot, because rejected slots hold
+    // placeholder coordinates that entered the combined MSM.
+    let planned = if sums.iter().all(Option::is_some) {
+        planned
+    } else {
+        None
+    };
+    Some((sums, planned))
 }
 
 /// Validates the bucket layout before it reaches the device (out-of-range reads there are UB).
@@ -676,9 +684,11 @@ pub fn cuda_planned_msm_g2(
 
 /// Cuts the counted buckets of a device MSM into segments: given each bucket's entry count,
 /// the segment starts and each bucket's first segment (see [`cuda_planned_msm_g1`]).
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
 pub type MsmLayout<'a> = Box<dyn FnOnce(&[u32]) -> Option<(Vec<u32>, Vec<u32>)> + 'a>;
 
 /// What [`cuda_planned_msm_g1`] and [`cuda_planned_msm_g2`] return.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
 pub enum PlannedBuckets<G> {
     /// Each window's sum over its buckets, windows in order, set after set.
     Windows(Vec<G>),
@@ -830,7 +840,8 @@ pub struct DeviceFrBuf(cuda_backend::DeviceFrBuf);
 #[cfg(all(feature = "cuda", not(target_os = "macos")))]
 fn fr_words(a: &[ark_bn254::Fr]) -> &[u64] {
     const _: () = assert!(size_of::<ark_bn254::Fr>() == 32 && align_of::<ark_bn254::Fr>() == 8);
-    // SAFETY: `Fr` is a transparent wrapper chain over `[u64; 4]` (plus a zero-sized marker).
+    // SAFETY: `ark_bn254::Fr` has size 32, align 8, and its only non-ZST field is `BigInt<4>`
+    // (`[u64; 4]`), which therefore lies at offset 0 with no padding.
     unsafe { std::slice::from_raw_parts(a.as_ptr().cast::<u64>(), a.len() * 4) }
 }
 

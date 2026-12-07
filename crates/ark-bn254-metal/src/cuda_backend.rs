@@ -299,6 +299,26 @@ const fn words<T>() -> usize {
     std::mem::size_of::<T>() / 8
 }
 
+const _: () = assert!(std::mem::size_of::<GpuKangarooDp>().is_multiple_of(8));
+const _: () = assert!(std::mem::size_of::<GpuKangarooWalker>().is_multiple_of(8));
+const _: () = assert!(std::mem::size_of::<GpuKangarooJump>().is_multiple_of(8));
+
+fn lock_or_clear_opt<T>(m: &std::sync::Mutex<Option<T>>) -> std::sync::MutexGuard<'_, Option<T>> {
+    m.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        *g = None;
+        g
+    })
+}
+
+fn lock_or_clear_vec<T>(m: &std::sync::Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
+    m.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.clear();
+        g
+    })
+}
+
 /// Threads per block for the Kangaroo, fixed-base comb and square-root kernels.
 const BLOCK_DIM: u32 = 128;
 /// Fewest Kangaroo walkers stepped per launch. A T4 steps 50 M a second at 2^12 walkers and
@@ -321,7 +341,6 @@ const COMB_W_WIDE: usize = 20;
 /// Free device memory the wide tables ask for: themselves, 2 GiB more while the G2 table
 /// is built, and room for the batches of whatever else uses the device.
 const COMB_W_WIDE_FREE: usize = 6 << 30;
-/// Montgomery limbs of one `Fq6` value.
 /// Values in a trace chain's window: the recurrence has order 12.
 const TRACE_WINDOW: usize = 12;
 /// Limbs of a window, and of the six coefficients.
@@ -440,8 +459,9 @@ impl CudaBackend {
                 let ctx = CudaContext::new(ordinal).ok()?;
                 // The events cudarc creates per allocation to order streams only cost
                 // driver calls here: a buffer is shared between streams only once the
-                // stream that wrote it has been synchronized, and every call synchronizes
-                // its stream before it returns, so no buffer is freed or reused in use.
+                // stream that wrote it has been synchronized, and every call except the
+                // async `trace_start`/`trace_continue` pipeline (which stays strictly on
+                // `self.stream`) synchronizes its stream before returning.
                 // SAFETY: as above.
                 unsafe { ctx.disable_event_tracking() };
                 // A thread waiting for the device sleeps instead of spinning, and leaves its
@@ -459,8 +479,25 @@ impl CudaBackend {
                     options: vec![format!("--gpu-architecture=compute_{arch}")],
                     ..Default::default()
                 };
-                let ptx = compile_ptx_with_opts(KANGAROO_SRC, opts).ok()?;
-                let module = ctx.load_module(ptx).ok()?;
+                let debug_cuda = std::env::var_os("PRAXIS_CUDA_DEBUG").is_some();
+                let ptx = match compile_ptx_with_opts(KANGAROO_SRC, opts) {
+                    Ok(ptx) => ptx,
+                    Err(e) => {
+                        if debug_cuda {
+                            eprintln!("praxis-cuda: NVRTC compile failed on device {ordinal} (compute_{arch}): {e}");
+                        }
+                        return None;
+                    }
+                };
+                let module = match ctx.load_module(ptx) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if debug_cuda {
+                            eprintln!("praxis-cuda: module load failed on device {ordinal} (compute_{arch}): {e}");
+                        }
+                        return None;
+                    }
+                };
                 Some((ctx, module))
             })?
         };
@@ -745,40 +782,49 @@ impl CudaBackend {
         }
     }
 
+    fn build_comb_tables(&self, w: usize) -> Option<CombTables> {
+        let n_win = 255_usize.div_ceil(w);
+        let p1: Vec<u64> = comb_window_powers::<ark_bn254::g1::Config>(w, n_win)
+            .iter()
+            .flat_map(|p| [p.x.0.0, p.y.0.0])
+            .flatten()
+            .collect();
+        let p2: Vec<u64> = comb_window_powers::<ark_bn254::g2::Config>(w, n_win)
+            .iter()
+            .flat_map(|p| [p.x.c0.0.0, p.x.c1.0.0, p.y.c0.0.0, p.y.c1.0.0])
+            .flatten()
+            .collect();
+        let one = ark_bn254::Fq::one().0.0;
+        let one1 = self.upload(&one)?;
+        let one2 = self.upload(&[one, [0u64; 4]].concat())?;
+        let enc_consts = self.upload(
+            &[
+                (-ark_bn254::Fq::from(2u64)).into_bigint().0,
+                ark_bn254::Fq::MODULUS_MINUS_ONE_DIV_TWO.0,
+            ]
+            .concat(),
+        )?;
+        Some(CombTables {
+            w: w as u32,
+            n_win: n_win as u32,
+            g1: self.comb_table(&p1, (w, n_win), &one1, &enc_consts, false)?,
+            g2: self.comb_table(&p2, (w, n_win), &one2, &enc_consts, true)?,
+            one1,
+            one2,
+            enc_consts,
+            scratch: [None, None],
+        })
+    }
+
     fn comb_tables<'a>(&self, slot: &'a mut Option<CombTables>) -> Option<&'a mut CombTables> {
         if slot.is_none() {
             let w = self.comb_window();
-            let n_win = 255_usize.div_ceil(w);
-            let p1: Vec<u64> = comb_window_powers::<ark_bn254::g1::Config>(w, n_win)
-                .iter()
-                .flat_map(|p| [p.x.0.0, p.y.0.0])
-                .flatten()
-                .collect();
-            let p2: Vec<u64> = comb_window_powers::<ark_bn254::g2::Config>(w, n_win)
-                .iter()
-                .flat_map(|p| [p.x.c0.0.0, p.x.c1.0.0, p.y.c0.0.0, p.y.c1.0.0])
-                .flatten()
-                .collect();
-            let one = ark_bn254::Fq::one().0.0;
-            let one1 = self.upload(&one)?;
-            let one2 = self.upload(&[one, [0u64; 4]].concat())?;
-            let enc_consts = self.upload(
-                &[
-                    (-ark_bn254::Fq::from(2u64)).into_bigint().0,
-                    ark_bn254::Fq::MODULUS_MINUS_ONE_DIV_TWO.0,
-                ]
-                .concat(),
-            )?;
-            *slot = Some(CombTables {
-                w: w as u32,
-                n_win: n_win as u32,
-                g1: self.comb_table(&p1, (w, n_win), &one1, &enc_consts, false)?,
-                g2: self.comb_table(&p2, (w, n_win), &one2, &enc_consts, true)?,
-                one1,
-                one2,
-                enc_consts,
-                scratch: [None, None],
-            });
+            let built = self.build_comb_tables(w).or_else(|| {
+                (w != COMB_W)
+                    .then(|| self.build_comb_tables(COMB_W))
+                    .flatten()
+            })?;
+            *slot = Some(built);
         }
         slot.as_mut()
     }
@@ -802,7 +848,7 @@ impl CudaBackend {
         let words = if g2 { 8 } else { 4 };
         let out_words = n.checked_mul(words)?;
         self.on_device(|| {
-            let mut guard = self.comb.lock().ok()?;
+            let mut guard = lock_or_clear_opt(&self.comb);
             let t = self.comb_tables(&mut guard)?;
             let s = &self.stream;
             let (f, compress, table, one) = if g2 {
@@ -1108,7 +1154,7 @@ impl CudaBackend {
         recs: &[u64],
         n_rec: u32,
     ) -> Option<(CudaSlice<u64>, CudaSlice<u32>)> {
-        let mut guard = self.curve_consts.lock().ok()?;
+        let mut guard = lock_or_clear_opt(&self.curve_consts);
         let consts = self.curve_consts(&mut guard)?;
         let d_recs = Self::upload_on(s, recs)?;
         let n_pts = (n_rec as usize).checked_mul(3)?;
@@ -1138,7 +1184,7 @@ impl CudaBackend {
         slots: &[u64],
         n: u32,
     ) -> Option<(CudaSlice<u64>, CudaSlice<u32>)> {
-        let mut guard = self.curve_consts.lock().ok()?;
+        let mut guard = lock_or_clear_opt(&self.curve_consts);
         let consts = self.curve_consts(&mut guard)?;
         let d_slots = Self::upload_on(s, slots)?;
         // SAFETY: `g2_koshelev_decompress` writes all `n` points and statuses.
@@ -1189,7 +1235,7 @@ impl CudaBackend {
         g2: bool,
     ) -> Option<(CudaSlice<u64>, CudaSlice<u32>)> {
         let fq = if g2 { 2 } else { 1 };
-        let mut guard = self.curve_consts.lock().ok()?;
+        let mut guard = lock_or_clear_opt(&self.curve_consts);
         let consts = self.curve_consts(&mut guard)?;
         let d_slots = Self::upload_on(s, slots)?;
         // SAFETY: the kernel writes every one of the `n` points and statuses.
@@ -1357,6 +1403,8 @@ impl CudaBackend {
     ) -> Option<PlannedSums> {
         // Bit 31 of an entry is the sign.
         if n == 0
+            || sets == 0
+            || n_win == 0
             || n > 1 << 31
             || d_pts.len() < n * if g2 { 16 } else { 8 }
             || scalars.len() != n.checked_mul(sets)?.checked_mul(4)?
@@ -1364,8 +1412,20 @@ impl CudaBackend {
         {
             return None;
         }
+        let max_bits = (c as usize).checked_mul(n_win as usize)?;
+        if max_bits < 256 {
+            let limit_bit = max_bits - 1;
+            let limb = limit_bit / 64;
+            let shift = limit_bit % 64;
+            let bad = scalars
+                .chunks_exact(4)
+                .any(|s| s[limb + 1..].iter().any(|&w| w != 0) || (s[limb] >> shift) != 0);
+            if bad {
+                return None;
+            }
+        }
         let per_set = (n_win as usize).checked_mul(1 << (c - 1))?;
-        let (n32, sets32, total32) = (dim(n)?, dim(sets)?, dim(n * sets)?);
+        let (n32, sets32, total32) = (dim(n)?, dim(sets)?, dim(n.checked_mul(sets)?)?);
         let buckets = per_set.checked_mul(sets)?;
         let d_scalars = Self::upload_on(s, scalars)?;
         let mut counts = s.alloc_zeros::<u32>(buckets).ok()?;
@@ -1392,6 +1452,14 @@ impl CudaBackend {
             starts.push(entries);
             entries = entries.checked_add(k)?;
         }
+        let windows = sets.checked_mul(n_win as usize)?;
+        let point = if g2 { 24 } else { 12 };
+        if entries == 0 {
+            return Some(PlannedSums::Windows(vec![
+                0u64;
+                windows.checked_mul(point)?
+            ]));
+        }
         let (seg_starts, bucket_segs) = layout(&counts)?;
         // Every segment reads entries the scatter writes, and every bucket names segments
         // that exist.
@@ -1399,8 +1467,7 @@ impl CudaBackend {
             v.first() == Some(&0) && v.last() == Some(&last) && v.windows(2).all(|w| w[0] <= w[1])
         };
         let segments = u32::try_from(seg_starts.len().checked_sub(1)?).ok()?;
-        if entries == 0
-            || !ordered(&seg_starts, entries)
+        if !ordered(&seg_starts, entries)
             || bucket_segs.len() != buckets + 1
             || !ordered(&bucket_segs, segments)
         {
@@ -1424,8 +1491,6 @@ impl CudaBackend {
         let d_segs = Self::upload_on(s, &seg_starts)?;
         let (sums, status) = self.bucket_sums_launch(s, d_pts, d_one, &d_idx, &d_segs, g2)?;
         let d_bucket_segs = Self::upload_on(s, &bucket_segs)?;
-        let windows = sets.checked_mul(n_win as usize)?;
-        let point = if g2 { 24 } else { 12 };
         // Each window's buckets in runs of up to 8, summed in parallel, then joined pairwise,
         // a level at a time, until one run per window is left.
         let (half, log_len) = (1u32 << (c - 1), (c - 1).min(3));
@@ -1750,13 +1815,13 @@ impl CudaBackend {
         // Made with the lock released (the guard goes at the end of the first statement): a
         // pool worker that waits for the jobs of `twiddles()` may take up another NTT, which
         // would then wait for that lock forever.
-        let have = cached(&self.ntt_tw.lock().ok()?).is_some();
+        let have = cached(&lock_or_clear_vec(&self.ntt_tw)).is_some();
         let fresh = (!have).then(twiddles);
         let out = self.on_device(|| {
             let n32 = dim(n)?;
             // Held until the result is back: an evicted table must not be freed under the
             // kernels that read it.
-            let mut cache = self.ntt_tw.lock().ok()?;
+            let mut cache = lock_or_clear_vec(&self.ntt_tw);
             let pos = match cached(&cache) {
                 Some(pos) => pos,
                 // Evicted since: the caller falls back to the CPU.
@@ -2279,6 +2344,7 @@ impl CudaBackend {
         let log_leaves = leaves.trailing_zeros();
         let levels = log_leaves as usize;
         if n_pts > leaves * (INTERP_LEAF - 1)
+            || n_pts.div_ceil(leaves) > INTERP_LEAF - 1
             || tw.len() != k * 2
             || twi.len() != k * 2
             || consts.len() != (levels + 1) * 4
@@ -2890,24 +2956,29 @@ mod tests {
     fn bucket_sums_match_cpu() {
         let Some(dev) = device() else { return };
         const NEG: u32 = 1 << 31;
-        // Buckets: a long run, a negated entry, an empty bucket, a single point, and a
-        // repeated point (an exceptional addition the host must redo).
+        // Buckets: a long run, a negated entry, an empty bucket, a single point, a repeated
+        // point (exceptional addition), an identity followed by finite points, and identities
+        // only.
         let idx: Vec<u32> = (0..40)
             .chain([40, 41 | NEG, 42])
             .chain([43])
             .chain([44, 44])
+            .chain([45, 0, 1 | NEG])
+            .chain([45, 45 | NEG])
             .collect();
-        let starts = [0u32, 40, 43, 43, 44, 46];
+        let starts = [0u32, 40, 43, 43, 44, 46, 49, 51];
+        let nb = starts.len() - 1;
 
-        let p1: Vec<G1Affine> = (1..=45)
+        let mut p1: Vec<G1Affine> = (1..=45)
             .map(|k| (G1Projective::generator() * fr(k)).into_affine())
             .collect();
+        p1.push(G1Affine::identity());
         let raw: Vec<u64> = p1.iter().flat_map(g1_words).flatten().collect();
         let (out, status) = dev
             .bucket_sums(&raw, &idx, &starts, false)
             .expect("G1 buckets");
-        assert_eq!((out.len(), status.len()), (5 * 12, 5));
-        for b in 0..5 {
+        assert_eq!((out.len(), status.len()), (nb * 12, nb));
+        for b in 0..nb {
             let want: G1Projective = idx[starts[b] as usize..starts[b + 1] as usize]
                 .iter()
                 .map(|&e| {
@@ -2934,15 +3005,20 @@ mod tests {
             assert_eq!(got, want, "G1 bucket {b}");
         }
 
-        let p2: Vec<G2Affine> = (1..=45)
+        let mut p2: Vec<G2Affine> = (1..=45)
             .map(|k| (G2Projective::generator() * fr(k)).into_affine())
             .collect();
+        p2.push(G2Affine::identity());
         let raw: Vec<u64> = p2.iter().flat_map(g2_words).flatten().collect();
         let (out, status) = dev
             .bucket_sums(&raw, &idx, &starts, true)
             .expect("G2 buckets");
-        assert_eq!((out.len(), status.len()), (5 * 24, 5));
-        for b in 0..4 {
+        assert_eq!((out.len(), status.len()), (nb * 24, nb));
+        for b in 0..nb {
+            if b == 4 {
+                assert_ne!(status[b], 0);
+                continue;
+            }
             let want: G2Projective = idx[starts[b] as usize..starts[b + 1] as usize]
                 .iter()
                 .map(|&e| {
@@ -2964,7 +3040,6 @@ mod tests {
             };
             assert_eq!(got, want, "G2 bucket {b}");
         }
-        assert_ne!(status[4], 0);
     }
 
     #[test]

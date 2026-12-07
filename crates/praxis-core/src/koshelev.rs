@@ -287,7 +287,7 @@ pub fn decompress_g1_triples(records: &[u8]) -> Result<Vec<G1Affine>, Serializat
         return Ok(Vec::new());
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     if let Some(ctx) = crate::gpu::GpuContext::global() {
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
         return crate::gpu::koshelev_decompress_g1_triples(&backend, records);
@@ -584,7 +584,7 @@ pub fn decompress_g2(
         return Ok(Vec::new());
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     if let Some(ctx) = crate::gpu::GpuContext::global() {
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
         return crate::gpu::koshelev_decompress_g2(&backend, records, skip_subgroup_check);

@@ -47,6 +47,7 @@ __device__ __forceinline__ bool curve_y(U256 x, const U256 *consts, U256 *y) {
 __device__ __forceinline__ bool curve_y(Fq2 x, const U256 *consts, Fq2 *y) {
     Fq2 b; b.c0 = consts[1]; b.c1 = consts[2];
     Fq2 rhs = fq2_add(fq2_mul(fq2_sqr(x), x), b);
+    // `fq2_sqrt` assumes `rhs.c1 != 0`; points with `rhs.c1 == 0` fall back to the host.
     if (is_zero(rhs.c1)) return false;
     *y = fq2_sqrt(rhs, consts);
     return eq(fq2_sqr(*y), rhs);
@@ -92,6 +93,7 @@ __device__ __forceinline__ void strip_sum_one(const Aff<F> *pts, const u32 *reje
     if (lo >= n) return;
     u64 group_end = (u64)(g + 1) * group_len;
     u64 hi = lo + strip < group_end ? lo + strip : group_end;
+    if (hi > n) hi = n;
     Jac<F> acc = {};
     bool inf = true, bad = false;
     for (u64 k = lo; k < hi && !bad; ++k) bad = rejected[k] != 0 || !jac_madd(acc, inf, pts[k], one_p);
@@ -197,6 +199,18 @@ __device__ __forceinline__ U256 block_batch_inv(U256 val, bool ok, const U256 *c
 extern "C" __global__ void g1_koshelev_decompress(const U256 *recs, const U256 *consts,
                                                   Aff<U256> *pts, u32 *status, u32 n_rec) {
     u32 r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockDim.x != 128u) {
+        if (r < n_rec) {
+            Aff<U256> zpt = {};
+            pts[3 * r] = zpt;
+            pts[3 * r + 1] = zpt;
+            pts[3 * r + 2] = zpt;
+            status[3 * r] = 1u;
+            status[3 * r + 1] = 1u;
+            status[3 * r + 2] = 1u;
+        }
+        return;
+    }
     bool ok = false;
     U256 u2 = {}, u3 = {}, s = {}, d = {}, nv = {}, rn = {}, m = {}, dm = {};
     u32 k = 0;
@@ -267,6 +281,14 @@ extern "C" __global__ void g1_koshelev_decompress(const U256 *recs, const U256 *
 extern "C" __global__ void g2_koshelev_decompress(const Fq2 *slots, const U256 *consts,
                                                   Aff<Fq2> *pts, u32 *status, u32 n) {
     u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockDim.x != 128u) {
+        if (i < n) {
+            Aff<Fq2> zpt = {};
+            pts[i] = zpt;
+            status[i] = 1u;
+        }
+        return;
+    }
     bool ok = false;
     U256 alpha = {}, beta = {}, a1 = {}, b1 = {}, m = {}, d = {};
     u32 k = 0;
@@ -335,6 +357,7 @@ extern "C" __global__ void strip_sum_g1_masked(const Aff<U256> *pts, const u32 *
     if (lo >= n_pts) return;
     u64 group_end = (u64)(g + 1) * group_len;
     u64 hi = lo + strip < group_end ? lo + strip : group_end;
+    if (hi > n_pts) hi = n_pts;
     Jac<U256> acc = {};
     bool inf = true, bad = false;
     for (u64 k = lo; k < hi && !bad; ++k) {

@@ -14,6 +14,8 @@ __device__ __forceinline__ void bucket_sum_one(const Aff<F> *pts, const u32 *idx
     for (u32 k = starts[b], end = starts[b + 1]; k < end; ++k) {
         u32 e = idx[k];
         Aff<F> p = pts[e & 0x7fffffffu];
+        // (0, 0) cannot lie on y^2 = x^3 + b (b != 0), so it uniquely encodes the identity.
+        if (is_zero(p.x) && is_zero(p.y)) continue;
         if (e >> 31) p.y = fsub(fzero(p.y), p.y);
         if (!jac_madd(acc, inf, p, one_p)) { bad = true; break; }
     }
@@ -176,10 +178,10 @@ __device__ __forceinline__ void signed_digits(const u64 *s, u32 c, u32 n_win, Fn
 // counts start zeroed.
 extern "C" __global__ void msm_count(const U256 *scalars, u32 *counts, u32 n, u32 sets, u32 c,
                                      u32 n_win) {
-    u32 t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n * sets) return;
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (u64)n * (u64)sets) return;
     const u32 half = 1u << (c - 1);
-    u32 *base = counts + (t / n) * n_win * half;
+    u32 *base = counts + (u64)(t / n) * n_win * half;
     signed_digits(scalars[t].l, c, n_win, [&](u32 j, int d) {
         atomicAdd(base + j * half + (u32)(d < 0 ? -d : d) - 1, 1u);
     });
@@ -190,10 +192,11 @@ extern "C" __global__ void msm_count(const U256 *scalars, u32 *counts, u32 n, u3
 // 31 set for a negative digit. Order within a bucket is whatever the atomics give.
 extern "C" __global__ void msm_scatter(const U256 *scalars, u32 *cursor, u32 *idx, u32 n, u32 sets,
                                        u32 c, u32 n_win) {
-    u32 t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n * sets) return;
+    u64 t = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (u64)n * (u64)sets) return;
     const u32 half = 1u << (c - 1);
-    u32 set = t / n, i = t - set * n;
+    u64 set = t / n;
+    u32 i = (u32)(t - set * n);
     u32 *base = cursor + set * n_win * half;
     signed_digits(scalars[t].l, c, n_win, [&](u32 j, int d) {
         u32 at = atomicAdd(base + j * half + (u32)(d < 0 ? -d : d) - 1, 1u);

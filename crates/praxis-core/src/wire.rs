@@ -1322,6 +1322,9 @@ fn decode_chunk_device<T: Send>(
         let _s = prof::span("dec.decode.device");
         device(ctx, &slots)?
     };
+    if pts.len() != raw.len() / point_bytes {
+        return None;
+    }
     Some(
         pts.into_par_iter()
             .zip(raw.par_chunks(point_bytes))
@@ -1836,7 +1839,22 @@ fn msm_device_planned<P: DeviceMsm>(
         }),
         PlannedMsm::Segments(segs, idx) => {
             let segments: usize = plans.iter().map(DeviceMsmPlan::segments).sum();
-            if segs.len() != segments {
+            let total_entries = plans
+                .iter()
+                .zip(&at)
+                .map(|(plan, &base)| {
+                    plan.seg_starts
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(base)
+                        .map(|n| n as usize)
+                })
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .max()
+                .unwrap_or(0);
+            if segs.len() != segments || idx.len() < total_entries {
                 return None;
             }
             Some(
@@ -1868,6 +1886,8 @@ fn assemble_g2_device(
 ) -> Option<Vec<[G2Projective; 3]>> {
     let legs = weights.len();
     if !MSM_DEVICE
+        || legs == 0
+        || k1 == 0
         || bases.len() != 3 * legs
         || weights.iter().any(|w| w.len() != k1)
         || !<ark_bn254::g2::Config as DeviceMsm>::device_ready()
@@ -2095,6 +2115,9 @@ fn msm_g1_accumulate(
         let live: Vec<usize> = (0..sets.len())
             .filter(|&k| sets[k].iter().any(|c| !c.is_zero()))
             .collect();
+        if live.is_empty() {
+            continue;
+        }
         let limbs: Vec<Vec<[u64; 4]>> = live
             .par_iter()
             .map(|&k| sets[k].iter().map(|c| c.into_bigint().0).collect())
@@ -2406,6 +2429,7 @@ fn fold_g1_rows_as<R: Read>(
                 x,
                 rows,
                 BN254_G1_COMPRESSED_BYTES,
+                (DEC_ROW_FOLD_CHUNK_PTS / 3) * 3,
                 gather_koshelev_g1_triples,
                 |prepared, groups| fold_g1_koshelev_groups_device(ctx, prepared, groups),
                 finish_g1_koshelev_fold,
@@ -2529,7 +2553,9 @@ fn deser_g1_koshelev_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
         #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
         let dev_pts: Option<Vec<Option<G1Affine>>> = None;
 
-        if let Some(opts) = dev_pts {
+        if let Some(opts) = dev_pts
+            && opts.len() == n_triples * 3
+        {
             let mut out = Vec::with_capacity(n_pts);
             for (t, chunk) in opts.chunks_exact(3).enumerate() {
                 if let (Some(a), Some(b), Some(c)) = (chunk[0], chunk[1], chunk[2]) {
@@ -2570,7 +2596,7 @@ fn fold_g1_slots(raw: &[u8], bits: &[Fr]) -> Result<G1Projective> {
         }
         return Ok(acc);
     }
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     if let Some(ctx) = crate::gpu::GpuContext::global() {
         let mut selected = Vec::with_capacity(bits.len() * BN254_G1_COMPRESSED_BYTES);
         for (slot, bit) in slots.iter().zip(bits) {
@@ -2617,6 +2643,7 @@ fn fold_g1_rows<R: Read>(
             x,
             rows,
             BN254_G1_COMPRESSED_BYTES,
+            DEC_ROW_FOLD_CHUNK_PTS,
             |raw, bits, groups| gather_slots(raw, bits, groups, BN254_G1_COMPRESSED_BYTES),
             |slots, groups| fold_g1_groups_device(ctx, slots, groups),
             finish_g1_fold,
@@ -2644,6 +2671,7 @@ fn fold_g2_rows<R: Read>(
             x,
             rows,
             BN254_G2_COMPRESSED_BYTES,
+            DEC_ROW_FOLD_CHUNK_PTS,
             |raw, bits, groups| plan_g2_fold(raw, bits, groups, !skip_subgroup_check),
             |planned, groups| fold_g2_groups_device(ctx, planned, groups, koshelev),
             |folded, raw, bits, groups| {
@@ -2713,6 +2741,7 @@ fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
     x: &[P::ScalarField],
     rows: usize,
     point_bytes: usize,
+    cpu_chunk_pts: usize,
     prepare: impl Fn(&[u8], &[P::ScalarField], usize) -> T,
     mut device: impl FnMut(T, usize) -> D + Send,
     mut finish: impl FnMut(D, &[u8], &[P::ScalarField], usize) -> Result<Vec<Projective<P>>> + Send,
@@ -2729,7 +2758,7 @@ fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
         let row_bytes = bits.len() * point_bytes;
         'rows: for (g, row) in raw.chunks(row_bytes).enumerate() {
             let mut at = 0;
-            for chunk in bits.chunks(DEC_ROW_FOLD_CHUNK_PTS) {
+            for chunk in bits.chunks(cpu_chunk_pts) {
                 let end = at + chunk.len() * point_bytes;
                 if g * row_bytes + end > filled {
                     break 'rows;
@@ -2818,10 +2847,10 @@ fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
                     fresh -= 1;
                     Vec::new()
                 } else {
-                    match spare_rx.recv() {
-                        Ok(raw) => raw,
+                    match crate::coop::recv(&spare_rx) {
+                        Some(raw) => raw,
                         // The folds stopped on an error, reported below.
-                        Err(_) => return Ok(()),
+                        None => return Ok(()),
                     }
                 };
                 raw.resize(groups * bits.len() * point_bytes, 0);
@@ -2834,19 +2863,15 @@ fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
                     row,
                     work: prepared,
                 };
-                if tx.send(launch).is_err() {
+                if crate::coop::send(&tx, launch).is_err() {
                     return Ok(());
                 }
             }
             Ok(())
         })();
         drop(tx);
-        folder
-            .join()
-            .unwrap_or_else(|e| std::panic::resume_unwind(e));
-        let sums = finisher
-            .join()
-            .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        crate::coop::join(folder).unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let sums = crate::coop::join(finisher).unwrap_or_else(|e| std::panic::resume_unwind(e))?;
         read_all?;
         Ok(sums)
     })
@@ -2932,8 +2957,9 @@ fn finish_g1_fold(
 ) -> Result<Vec<G1Projective>> {
     let row_bytes = bits.len() * BN254_G1_COMPRESSED_BYTES;
     debug_assert_eq!(raw.len(), groups * row_bytes);
+    let valid = device.as_ref().filter(|sums| sums.len() == groups);
     (0..groups)
-        .map(|g| match device.as_ref().and_then(|sums| sums[g]) {
+        .map(|g| match valid.and_then(|sums| sums[g]) {
             Some(sum) => Ok(sum),
             None => fold_g1_slots(&raw[g * row_bytes..(g + 1) * row_bytes], bits),
         })
@@ -3037,10 +3063,11 @@ fn finish_g1_koshelev_fold(
     let tail_start = (bits.len() / 3) * 3;
     let tail_byte_off = tail_start * BN254_G1_COMPRESSED_BYTES;
     debug_assert_eq!(raw.len(), groups * row_bytes);
+    let valid = device.as_ref().filter(|sums| sums.len() == groups);
     (0..groups)
         .map(|g| {
             let row = &raw[g * row_bytes..(g + 1) * row_bytes];
-            if let Some(mut sum) = device.as_ref().and_then(|sums| sums[g]) {
+            if let Some(mut sum) = valid.and_then(|sums| sums[g]) {
                 for (j, bit) in bits[tail_start..].iter().enumerate() {
                     if !bit.is_zero() {
                         let off = tail_byte_off + j * BN254_G1_COMPRESSED_BYTES;
@@ -3103,10 +3130,11 @@ fn finish_g2_fold(
     let row_bytes = bits.len() * BN254_G2_COMPRESSED_BYTES;
     debug_assert_eq!(raw.len(), groups * row_bytes);
     if let Some((Some((sums, msm)), plan)) = folded
+        && sums.len() == groups
         && let Some(sums) = sums.into_iter().collect::<Option<Vec<_>>>()
     {
         match (plan, msm) {
-            (None, _) => return Ok(sums),
+            (None, _) if skip_subgroup_check => return Ok(sums),
             (Some(plan), Some(PlannedMsm::Windows(w))) if w.len() == plan.n_win => {
                 checker.add_combination(horner_windows(plan.c, &w));
                 return Ok(sums);
@@ -3180,7 +3208,9 @@ fn deser_g2_chunk_mode(raw: &[u8], koshelev: bool) -> Result<Vec<G2Affine>> {
                 .iter()
                 .map(|b| u64::from_le_bytes(*b))
                 .collect();
-            if let Some(opts) = crate::gpu::cuda_decompress_koshelev_g2(ctx, &words) {
+            if let Some(opts) = crate::gpu::cuda_decompress_koshelev_g2(ctx, &words)
+                && opts.len() == raw.len() / BN254_G2_COMPRESSED_BYTES
+            {
                 return opts
                     .into_iter()
                     .enumerate()
@@ -3686,10 +3716,13 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
 /// True if a device encodes the fixed-base streams, leaving host cores idle meanwhile.
 fn device_encodes() -> bool {
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]
-    if crate::gpu::GpuContext::global().is_some() {
-        return true;
+    {
+        crate::gpu::GpuContext::global().is_some()
     }
-    false
+    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    {
+        false
+    }
 }
 
 /// Threads for work that runs beside a device-encoded stream: a quarter of the stream's, which
@@ -6409,6 +6442,162 @@ mod tests {
         }
     }
 
+    /// Regression test: calling `fold_rows_device` from a 1-thread rayon pool must not deadlock
+    /// when the reader waits on the folder/finisher threads.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn device_row_folds_do_not_deadlock_on_single_thread_rayon_pool() {
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(!crate::groups::test_device_required(), "no CUDA device");
+            return;
+        }
+        let (rows, cols) = (4usize, 3000usize);
+        let bits: Vec<Fr> = (0..cols)
+            .map(|c| if c % 3 == 0 { Fr::zero() } else { Fr::one() })
+            .collect();
+        let mut g1 = Vec::new();
+        let mut p1 = G1Projective::zero();
+        for _ in 0..rows * cols {
+            p1 += G1Affine::generator();
+            p1.into_affine().serialize_compressed(&mut g1).unwrap();
+        }
+        let mut cpu_buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES];
+        let want: Vec<G1Projective> = {
+            let mut cur = g1.as_slice();
+            (0..rows)
+                .map(|_| fold_g1_row(&mut cur, &bits, &mut cpu_buf).unwrap())
+                .collect()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let got = pool.install(|| {
+            let mut cur = g1.as_slice();
+            let mut buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES];
+            fold_g1_rows(&mut cur, &bits, rows, &mut buf).unwrap()
+        });
+        assert_eq!(got, want);
+    }
+
+    /// Koshelev v5 G1 and G2 device row folds match CPU folds across valid rows, identity points,
+    /// non-multiple-of-3 tails, and malformed records.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn device_koshelev_row_folds_match_cpu() {
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(!crate::groups::test_device_required(), "no CUDA device");
+            return;
+        }
+        let (rows, cols) = (4usize, 3002usize); // 3002 % 3 == 2 tests the tail path
+        let bits: Vec<Fr> = (0..cols)
+            .map(|c| if c % 5 == 0 { Fr::zero() } else { Fr::one() })
+            .collect();
+
+        // Build valid Koshelev G1 rows, with an identity injected into row 1.
+        let mut g1_pts = Vec::with_capacity(rows * cols);
+        let mut p1 = G1Projective::zero();
+        for _ in 0..rows * cols {
+            p1 += G1Affine::generator();
+            g1_pts.push(p1.into_affine());
+        }
+        g1_pts[cols + 7] = G1Affine::identity();
+
+        let mut g1_wire = Vec::new();
+        let mut row_wire = Vec::new();
+        for row in g1_pts.chunks_exact(cols) {
+            let n_triples = cols / 3;
+            crate::koshelev::compress_g1_triples_into(&row[..n_triples * 3], &mut row_wire)
+                .unwrap();
+            g1_wire.extend_from_slice(&row_wire);
+            for pt in &row[n_triples * 3..] {
+                pt.serialize_compressed(&mut g1_wire).unwrap();
+            }
+        }
+        let mut cpu_buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES];
+        let want_g1: Vec<G1Projective> = {
+            let mut cur = g1_wire.as_slice();
+            (0..rows)
+                .map(|_| fold_g1_row_koshelev(&mut cur, &bits, &mut cpu_buf).unwrap())
+                .collect()
+        };
+        let got_g1 = {
+            let mut cur = g1_wire.as_slice();
+            fold_g1_rows_as(&mut cur, &bits, rows, &mut cpu_buf, true).unwrap()
+        };
+        assert_eq!(got_g1, want_g1);
+
+        // Corrupt a selected Koshelev G1 record and ensure device path errors like CPU.
+        let mut bad_g1 = g1_wire.clone();
+        bad_g1[96..192].fill(0xff);
+        assert!(fold_g1_rows_as(&mut bad_g1.as_slice(), &bits, rows, &mut cpu_buf, true).is_err());
+
+        // Build valid Koshelev G2 rows, with an identity injected into row 2.
+        let mut g2_pts = Vec::with_capacity(rows * cols);
+        let mut p2 = G2Projective::zero();
+        for _ in 0..rows * cols {
+            p2 += G2Affine::generator();
+            g2_pts.push(p2.into_affine());
+        }
+        g2_pts[2 * cols + 11] = G2Affine::identity();
+        let mut g2_wire = Vec::new();
+        crate::koshelev::compress_g2_into(&g2_pts, &mut g2_wire).unwrap();
+
+        let mut cpu_g2_buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES];
+        let mut cpu_checker = G2SubgroupChecker::new();
+        let want_g2: Vec<G2Projective> = {
+            let mut cur = g2_wire.as_slice();
+            (0..rows)
+                .map(|_| {
+                    fold_g2_row(
+                        &mut cur,
+                        &bits,
+                        &mut cpu_g2_buf,
+                        &mut cpu_checker,
+                        false,
+                        true,
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        cpu_checker.verify_and_reset().unwrap();
+
+        let mut dev_checker = G2SubgroupChecker::new();
+        let got_g2 = {
+            let mut cur = g2_wire.as_slice();
+            fold_g2_rows(
+                &mut cur,
+                &bits,
+                rows,
+                &mut cpu_g2_buf,
+                &mut dev_checker,
+                false,
+                true,
+            )
+            .unwrap()
+        };
+        dev_checker.verify_and_reset().unwrap();
+        assert_eq!(got_g2, want_g2);
+
+        // Corrupt a selected Koshelev G2 slot and ensure device path errors like CPU.
+        let mut bad_g2 = g2_wire.clone();
+        bad_g2[64..128].fill(0xff);
+        let mut bad_checker = G2SubgroupChecker::new();
+        assert!(
+            fold_g2_rows(
+                &mut bad_g2.as_slice(),
+                &bits,
+                rows,
+                &mut cpu_g2_buf,
+                &mut bad_checker,
+                false,
+                true,
+            )
+            .is_err()
+        );
+    }
+
     /// Chunks decoded on a device give the points and errors of the CPU decoder, for the
     /// special and malformed slots of [`fold_variants`].
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]
@@ -8078,8 +8267,6 @@ mod msm_u128_tests {
         }
     }
 
-    /// Device bucket sums against arkworks, including repeated, opposite and identity points
-    /// (the exceptional additions the host recomputes). Skipped without a device.
     /// With a device, the writers must really encode through it, in order, across several
     /// chunks and a partial last one, and write the bytes the CPU encoder writes.
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]

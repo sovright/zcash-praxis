@@ -517,7 +517,7 @@ fn try_gpu_kangaroo(
 
     #[allow(unused_mut)]
     let mut session = dev.create_kangaroo_session(&walkers, &jumps, params)?;
-    // Metal keys distinguished points by the element, as before. The other devices report
+    // Metal keys distinguished points by the element, as before. CUDA devices report
     // many more of them and key them by a 128-bit fingerprint (the tag and one more limb): a
     // false match only costs the check against `target` below, or a needless escape.
     #[cfg(target_os = "macos")]
