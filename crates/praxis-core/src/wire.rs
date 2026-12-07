@@ -697,8 +697,10 @@ const G1_ENC_CHUNK_ELEMS: usize = 65_536; // 2 MiB serialized G1 wire chunk
 const G2_ENC_CHUNK_ELEMS: usize = 32_768; // 2 MiB serialized G2 wire chunk
 const DEC_G1_CHUNK_PTS: usize = 8_192;
 /// Points per QP/RP Pippenger MSM chunk; wider buckets need fewer additions per point.
-/// Unit tests use tiny chunks so that toy parameters still span several of them.
-const DEC_G1_MSM_CHUNK_PTS: usize = if cfg!(test) { 2 } else { 1 << 16 };
+/// Unit tests use tiny chunks (a multiple of 3 for Koshelev triples) so toy parameters still
+/// span several chunks.
+const DEC_G1_MSM_CHUNK_PTS: usize = if cfg!(test) { 3 } else { 1 << 16 };
+const _: () = assert!(DEC_G1_MSM_CHUNK_PTS >= 3);
 /// Decompressed QP/RP chunks that may wait for the MSM thread. Together with the chunk being
 /// read and the one being multiplied this bounds the points held in memory to four chunks:
 /// 18 MiB of affine points at the production chunk size.
@@ -2396,7 +2398,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     // ZCPX v5 stores each G1 section as Koshelev triples; chunks then hold whole triples.
     let koshelev = rows.is_koshelev();
     let g1_chunk_pts = if koshelev {
-        (DEC_G1_MSM_CHUNK_PTS / 3) * 3
+        (DEC_G1_MSM_CHUNK_PTS / 3).max(1) * 3
     } else {
         DEC_G1_MSM_CHUNK_PTS
     };
@@ -5314,6 +5316,59 @@ mod tests {
             assert!(
                 matches!(&res, Err(PraxisError::DecryptionError(e)) if e.starts_with("read failed")),
                 "stream ending inside {name}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decrypt_streaming_koshelev_roundtrip_and_truncation_inside_qp_or_rp() {
+        let (params, pp, witness, msg, seed, coins, _) = setup_toy_sparse_stream();
+        let mut bytes = Vec::new();
+        encrypt_streaming_bn254_koshelev_with_coins(
+            &mut bytes,
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &msg,
+            seed,
+            &coins,
+        )
+        .unwrap();
+        let recovered = decrypt_streaming_bn254_koshelev(
+            &mut bytes.as_slice(),
+            &pp,
+            &Blake3FormOracle,
+            &Blake3Kdf,
+            &witness,
+        )
+        .unwrap()
+        .expect("Koshelev v5 streaming decrypt must recover exact message");
+        assert_eq!(recovered, msg);
+
+        let g1_chunk = (DEC_G1_MSM_CHUNK_PTS / 3).max(1) * 3;
+        assert!(params.e1 > (DEC_G1_STREAM_DEPTH + 1) * g1_chunk);
+        let rp_pts = (params.u - 1) * params.e1p;
+        assert!(rp_pts > g1_chunk);
+        let g1_cols = Bn254Rows::koshelev(&params, &pp.relation)
+            .unwrap()
+            .columns(&params);
+        let qp_start = WIRE_HEADER_BYTES
+            + (2 * params.k1 * g1_cols + 2 * params.k1) * BN254_G1_COMPRESSED_BYTES;
+        for (name, pts) in [
+            ("QP", (DEC_G1_STREAM_DEPTH + 1) * g1_chunk),
+            ("RP", params.e1 + g1_chunk),
+        ] {
+            let cut = qp_start + pts * BN254_G1_COMPRESSED_BYTES + 16;
+            let res = decrypt_streaming_bn254_koshelev(
+                &mut &bytes[..cut],
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &witness,
+            );
+            assert!(
+                matches!(&res, Err(PraxisError::DecryptionError(e)) if e.starts_with("read failed")),
+                "Koshelev stream ending inside {name}: {res:?}"
             );
         }
     }

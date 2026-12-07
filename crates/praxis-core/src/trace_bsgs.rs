@@ -123,7 +123,7 @@ impl Table {
 
 /// Baby-step count that minimises the expected work for an expected `|t|` of `expected_abs`.
 fn ideal_baby_steps(max_abs: u128, expected_abs: f64) -> u64 {
-    let e = expected_abs.clamp(1.0, max_abs as f64);
+    let e = expected_abs.clamp(1.0, (max_abs as f64).max(1.0));
     (e.sqrt().ceil() as u64).max(1 << 10)
 }
 
@@ -658,6 +658,8 @@ mod tests {
         // One step below the smallest table worth building.
         let floor = ideal >> MAX_SHRINK_LOG2;
         assert_eq!(find_t(&target, &base, max_abs, expected, floor - 1), None);
+        // Degenerate zero-width bounds do not panic.
+        assert!(ideal_table_bytes(0, 0.0) > 0);
         // Any budget from the floor upwards finds the same answer.
         for budget in [floor, ideal / 2, ideal, 64 * ideal] {
             assert_eq!(

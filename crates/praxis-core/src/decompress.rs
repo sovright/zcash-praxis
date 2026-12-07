@@ -88,8 +88,7 @@ fn fq2_sqrt_candidate(a: Fq2) -> Fq2 {
     }
 }
 
-/// Parses `(x, y_is_largest)` from an arkworks compressed slot of `N` base-field limbs.
-/// Returns `None` for anything other than a plain finite point with canonical coordinates.
+/// Parses a canonical base-field coordinate from 32 little-endian bytes.
 fn parse_fq(bytes: &[u8]) -> Option<Fq> {
     let mut limbs = [0u64; 4];
     for (l, c) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {

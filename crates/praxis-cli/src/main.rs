@@ -101,7 +101,7 @@ CORE COMMANDS:
     arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
                              locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
-    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--in-memory] [--skip-g2-subgroup] [--keep-files] [--json]
+    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--in-memory] [--skip-g2-subgroup] [--complement-sums] [--keep-files] [--json]
              [--profile] [--ct-dir <DIR>] [--reuse-ct] [--skip-decrypt] [--hash-ct]
              [--encrypt-memory <low|medium|high>] [--decrypt-memory <low|medium|high>]
                              Run streaming WE end-to-end. --compact omits public padding in ZCPX v3;
@@ -1717,6 +1717,9 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "--in-memory keeps the ciphertext in RAM: it cannot be combined with --ct-dir or --reuse-ct"
                 .into(),
         );
+    }
+    if options.reuse_ct && options.ct_dir.is_none() {
+        return Err("--reuse-ct requires --ct-dir <DIR> so the ciphertext path is stable".into());
     }
     if !matches!(
         tier.as_str(),

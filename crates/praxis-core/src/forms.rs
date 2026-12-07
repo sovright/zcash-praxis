@@ -508,26 +508,15 @@ impl<F: PrimeField> FormOracle<F> for Blake3FormOracle {
         }
 
         if active_rows >= 16 {
-            if std::any::TypeId::of::<F>() == std::any::TypeId::of::<Fr>() {
+            if let (Some(&x0_fr), Some(z_all_fr), Some(col_slots_fr)) = (
+                (&x0 as &dyn std::any::Any).downcast_ref::<Fr>(),
+                (&mut z as &mut dyn std::any::Any).downcast_mut::<Vec<Fr>>(),
+                (&col_slots as &dyn std::any::Any).downcast_ref::<Vec<ColSlot<Fr>>>(),
+            ) {
                 let mut one256 = [0u8; 33];
                 one256[32] = 1;
                 let r_const = Fr::from_le_bytes_mod_order(&one256);
-                // SAFETY: `F` is `Fr` (checked via `TypeId` above).
-                let x0_fr = unsafe { *(&x0 as *const F as *const Fr) };
-                // SAFETY: `F` is `Fr` (checked via `TypeId` above).
-                let z_fr = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        z[d..(active_rows + 1) * d].as_mut_ptr().cast::<Fr>(),
-                        active_rows * d,
-                    )
-                };
-                // SAFETY: `ColSlot<F>` has identical layout to `ColSlot<Fr>` when `F` is `Fr`.
-                let col_slots_fr: &[ColSlot<Fr>] = unsafe {
-                    std::slice::from_raw_parts(
-                        col_slots.as_ptr().cast::<ColSlot<Fr>>(),
-                        col_slots.len(),
-                    )
-                };
+                let z_fr = &mut z_all_fr[d..(active_rows + 1) * d];
                 z_fr.par_chunks_exact_mut(d).enumerate().for_each_init(
                     || {
                         (
@@ -1021,6 +1010,34 @@ mod tests {
                 oracle.eval_z(&deep, &seed, x),
                 z_of(&v_deep, x),
                 "deep rows eval_z mismatch on case {idx}"
+            );
+        }
+
+        // 2b. active_rows >= 16 with ring_d = 8 mixing Zero, Boolean (s = 0 and s = d - 1),
+        // and General columns across x0 in {0, 1, non-trivial}.
+        let wide = Params::for_bn254_circuit(32, 4, 4, 256, 8, 16, 8, 2, 2, 5).unwrap();
+        assert!(wide.rows >= 16 && wide.ring_d == 8 && wide.cols >= 4);
+        let v_wide = expand_form_vecs(&wide, &oracle.sample_forms(&wide, &seed));
+        for (idx, x0) in [Fr::zero(), Fr::one(), Fr::from(0x1234_5678u64)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut x = vec![Fr::zero(); wide.n_vars + 1];
+            x[0] = x0;
+            // Col 0: Zero; Col 1: Boolean with shifts s=0 and s=d-1; Col 2: General; Col 3: all 1s.
+            let d = wide.ring_d;
+            x[1 + d] = Fr::one();
+            x[1 + d + (d - 1)] = Fr::one();
+            x[1 + 2 * d] = Fr::from(7u64);
+            x[1 + 2 * d + 3] = Fr::from(11u64);
+            x[1 + 2 * d + (d - 1)] = -Fr::from(5u64);
+            for s in 0..d {
+                x[1 + 3 * d + s] = Fr::one();
+            }
+            assert_eq!(
+                oracle.eval_z(&wide, &seed, &x),
+                z_of(&v_wide, &x),
+                "wide Fr eval_z mismatch on case {idx}"
             );
         }
 
