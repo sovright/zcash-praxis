@@ -2840,7 +2840,7 @@ fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
             }
             Ok(sums)
         });
-        let read_all = (|| -> Result<()> {
+        let read_all = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             let mut fresh = 3;
             for (row, groups, bits) in launches {
                 let mut raw = if fresh > 0 {
@@ -2868,10 +2868,13 @@ fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
                 }
             }
             Ok(())
-        })();
+        }));
         drop(tx);
-        crate::coop::join(folder).unwrap_or_else(|e| std::panic::resume_unwind(e));
-        let sums = crate::coop::join(finisher).unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+        let folder_res = crate::coop::join(folder);
+        let finisher_res = crate::coop::join(finisher);
+        let read_all = read_all.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        folder_res.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let sums = finisher_res.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
         read_all?;
         Ok(sums)
     })
@@ -6478,6 +6481,68 @@ mod tests {
             fold_g1_rows(&mut cur, &bits, rows, &mut buf).unwrap()
         });
         assert_eq!(got, want);
+    }
+
+    /// Regression test: if the reader panics after submitting a launch inside `fold_rows_device`,
+    /// both worker threads must still be joined cooperatively before resuming the unwind so a
+    /// single-thread rayon pool does not deadlock when either worker needs the pool.
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[test]
+    fn fold_rows_device_reader_panic_joins_cooperatively_on_single_thread_rayon_pool() {
+        struct PanicOnSecondRead {
+            calls: usize,
+        }
+        impl Read for PanicOnSecondRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    buf.fill(0);
+                    Ok(buf.len())
+                } else {
+                    panic!("reader panicked after first submission");
+                }
+            }
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        // More than `DEVICE_FOLD_CHUNK_COLS` so `fold_rows_device` emits two launches.
+        let bits = vec![Fr::one(); DEVICE_FOLD_CHUNK_COLS + 1];
+        let mut reader = PanicOnSecondRead { calls: 0 };
+        let outcome = pool.install(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = fold_rows_device::<_, ark_bn254::g1::Config, _, _>(
+                    &mut reader,
+                    &bits,
+                    1,
+                    1,
+                    1,
+                    |_raw, _bits, _groups| (),
+                    |(), _groups| {
+                        let sum: u64 = pool.install(|| (0..10_000u64).into_par_iter().sum());
+                        assert_eq!(sum, 49_995_000);
+                    },
+                    |(), _raw, _bits, groups| {
+                        let sum: u64 = pool.install(|| (0..10_000u64).into_par_iter().sum());
+                        assert_eq!(sum, 49_995_000);
+                        Ok(vec![G1Projective::zero(); groups])
+                    },
+                    |_raw, _bits| Ok(()),
+                );
+            }))
+        });
+        let err = outcome.expect_err("reader panic must propagate");
+        let msg = err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            msg.contains("reader panicked after first submission"),
+            "unexpected panic payload: {msg:?}"
+        );
     }
 
     /// Koshelev v5 G1 and G2 device row folds match CPU folds across valid rows, identity points,
