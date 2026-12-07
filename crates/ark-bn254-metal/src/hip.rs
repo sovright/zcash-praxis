@@ -114,8 +114,8 @@ struct Api {
     rtc_get_code_size: unsafe extern "C" fn(Ptr, *mut usize) -> c_int,
     rtc_get_code: unsafe extern "C" fn(Ptr, *mut c_char) -> c_int,
     rtc_destroy_program: unsafe extern "C" fn(*mut Ptr) -> c_int,
-    _hip: Library,
-    _rtc: Library,
+    _hip: &'static Library,
+    _rtc: &'static Library,
 }
 
 /// Opens the first of `names` that loads, also looking in the default ROCm prefix.
@@ -140,25 +140,42 @@ macro_rules! sym {
     }};
 }
 
+/// Leaks `loaded` for the process lifetime before running fallible initialization so an
+/// initialization error never runs `Drop` (and `dlclose` on loaded ROCm libraries).
+fn retain_and_init<T>(loaded: T, init: impl FnOnce(&T) -> HipResult<()>) -> HipResult<&'static T> {
+    let retained: &'static T = Box::leak(Box::new(loaded));
+    init(retained)?;
+    Ok(retained)
+}
+
 impl Api {
     /// Loads `libamdhip64`/`libhiprtc` and calls `hipInit(0)` at most once per process.
-    /// The loaded libraries are intentionally leaked for the process lifetime because
-    /// unloading `libamdhip64` via `dlclose` after `hipInit` is unsupported by ROCm and can
-    /// crash or hang on exit.
+    /// The loaded libraries are intentionally leaked for the process lifetime before
+    /// `hipInit(0)` runs because unloading `libamdhip64` via `dlclose` is unsupported by ROCm
+    /// and can crash or hang on exit, including on the CPU fallback path after a failed init.
     fn global() -> HipResult<&'static Self> {
         static API: OnceLock<HipResult<&'static Api>> = OnceLock::new();
         API.get_or_init(|| {
             let api = Self::load()?;
             // SAFETY: plain runtime initialization called once per process.
-            check(unsafe { (api.init)(0) })?;
-            Ok(Box::leak(Box::new(api)))
+            retain_and_init(api, |api| check(unsafe { (api.init)(0) }))
         })
         .clone()
     }
 
     fn load() -> HipResult<Self> {
-        let hip = open(&["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"])?;
-        let rtc = open(&["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"])?;
+        // Leak each ROCm shared library as soon as it opens so a missing companion library
+        // or symbol never runs `dlclose` on an already-loaded ROCm runtime.
+        let hip: &'static Library = Box::leak(Box::new(open(&[
+            "libamdhip64.so",
+            "libamdhip64.so.7",
+            "libamdhip64.so.6",
+        ])?));
+        let rtc: &'static Library = Box::leak(Box::new(open(&[
+            "libhiprtc.so",
+            "libhiprtc.so.7",
+            "libhiprtc.so.6",
+        ])?));
         Ok(Self {
             init: sym!(hip, "hipInit"),
             get_device_count: sym!(hip, "hipGetDeviceCount"),
@@ -823,5 +840,30 @@ impl LaunchArgs<'_> {
                 std::ptr::null_mut(),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn retain_and_init_does_not_drop_on_init_failure() {
+        static DROPPED: AtomicBool = AtomicBool::new(false);
+        #[derive(Debug)]
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                DROPPED.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let err = retain_and_init(Guard, |_| Err(HipError::Code(100))).unwrap_err();
+        assert!(matches!(err, HipError::Code(100)));
+        assert!(
+            !DROPPED.load(Ordering::SeqCst),
+            "loaded runtime handle must stay leaked when initialization fails"
+        );
     }
 }
