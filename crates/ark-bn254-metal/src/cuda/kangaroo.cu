@@ -332,6 +332,151 @@ __device__ __forceinline__ Fq2 fq2_add(Fq2 a, Fq2 b) { Fq2 r; r.c0 = fq_add(a.c0
 __device__ __forceinline__ Fq2 fq2_sub(Fq2 a, Fq2 b) { Fq2 r; r.c0 = fq_sub(a.c0, b.c0); r.c1 = fq_sub(a.c1, b.c1); return r; }
 __device__ __forceinline__ Fq2 fq2_dbl(Fq2 a) { Fq2 r; r.c0 = fq_dbl(a.c0); r.c1 = fq_dbl(a.c1); return r; }
 
+#if defined(__HIP__)
+// HIP (AMD): leaf Fq2 multiply using unsigned 9 x 29-bit CIOS with lazy reduction.
+// Computes c0 = a0*b0 + (-a1)*b1 and c1 = a0*b1 + a1*b0 with one 9-limb accumulator at a
+// time: two Montgomery reductions instead of three, zero nested calls, and all products
+// compile to native unsigned v_mad_co_u64_u32 with low register pressure (no spills in
+// bucket_sum_g2 / strip_sum_g2).
+__device__ __noinline__ Fq2 fq2_mul(Fq2 a, Fq2 b) {
+    const u32 M = 0x1fffffffu;
+    const u32 P[9] = {0x187cfd47u, 0x10460b6u, 0x1c72a34fu, 0x2d522d0u, 0x1585d978u,
+                      0x2db40c0u, 0xa6e141u, 0xe5c2634u, 0x30644eu};
+    const u32 N0 = 0x4866389u;
+    auto unpack_sh5 = [](U256 v, u32 o[9]) {
+        const u32 M = 0x1fffffffu;
+        o[0] = (u32)(v.l[0] << 5) & M;
+        o[1] = (u32)(v.l[0] >> 24) & M;
+        o[2] = (u32)((v.l[0] >> 53) | (v.l[1] << 11)) & M;
+        o[3] = (u32)(v.l[1] >> 18) & M;
+        o[4] = (u32)((v.l[1] >> 47) | (v.l[2] << 17)) & M;
+        o[5] = (u32)(v.l[2] >> 12) & M;
+        o[6] = (u32)((v.l[2] >> 41) | (v.l[3] << 23)) & M;
+        o[7] = (u32)(v.l[3] >> 6) & M;
+        o[8] = (u32)(v.l[3] >> 35);
+    };
+    auto unpack = [](U256 v, u32 o[9]) {
+        const u32 M = 0x1fffffffu;
+        o[0] = (u32)v.l[0] & M;
+        o[1] = (u32)(v.l[0] >> 29) & M;
+        o[2] = (u32)((v.l[0] >> 58) | (v.l[1] << 6)) & M;
+        o[3] = (u32)(v.l[1] >> 23) & M;
+        o[4] = (u32)((v.l[1] >> 52) | (v.l[2] << 12)) & M;
+        o[5] = (u32)(v.l[2] >> 17) & M;
+        o[6] = (u32)((v.l[2] >> 46) | (v.l[3] << 18)) & M;
+        o[7] = (u32)(v.l[3] >> 11) & M;
+        o[8] = (u32)(v.l[3] >> 40);
+    };
+    auto cios2 = [&](const u32 x0[9], const u32 y0[9], const u32 x1[9], const u32 y1[9]) -> U256 {
+        u64 t[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            u64 xi0 = x0[i], xi1 = x1[i];
+#pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                t[j] += xi0 * y0[j];
+                t[j] += xi1 * y1[j];
+            }
+            u64 m = ((u32)t[0] * N0) & M;
+#pragma unroll
+            for (int j = 0; j < 9; ++j) t[j] += m * P[j];
+            u64 carry = t[0] >> 29;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) t[j] = t[j + 1];
+            t[8] = 0;
+            t[0] += carry;
+        }
+        u64 r[9], carry = 0;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) {
+            u64 v = t[j] + carry;
+            r[j] = v & M;
+            carry = v >> 29;
+        }
+        U256 out;
+        out.l[0] = r[0] | (r[1] << 29) | (r[2] << 58);
+        out.l[1] = (r[2] >> 6) | (r[3] << 23) | (r[4] << 52);
+        out.l[2] = (r[4] >> 12) | (r[5] << 17) | (r[6] << 46);
+        out.l[3] = (r[6] >> 18) | (r[7] << 11) | (r[8] << 40);
+        return fq_reduce_once(out);
+    };
+    U256 zero = {};
+    U256 neg_a1 = fq_sub(zero, a.c1);
+    u32 x0[9], y0[9], y1[9], xn1[9];
+    unpack_sh5(a.c0, x0);
+    unpack(b.c0, y0);
+    unpack(b.c1, y1);
+    unpack_sh5(neg_a1, xn1);
+    Fq2 r;
+    r.c0 = cios2(x0, y0, xn1, y1);
+    u32 x1[9];
+    unpack_sh5(a.c1, x1);
+    r.c1 = cios2(x0, y1, x1, y0);
+    return r;
+}
+
+// HIP (AMD): leaf Fq2 squaring (no nested fq_mul calls).
+__device__ __noinline__ Fq2 fq2_sqr(Fq2 a) {
+    const u32 M = 0x1fffffffu;
+    const u32 P[9] = {0x187cfd47u, 0x10460b6u, 0x1c72a34fu, 0x2d522d0u, 0x1585d978u,
+                      0x2db40c0u, 0xa6e141u, 0xe5c2634u, 0x30644eu};
+    const u32 N0 = 0x4866389u;
+    auto mul29 = [&](U256 u, U256 v) -> U256 {
+        u32 x[9], y[9];
+        x[0] = (u32)(u.l[0] << 5) & M;
+        x[1] = (u32)(u.l[0] >> 24) & M;
+        x[2] = (u32)((u.l[0] >> 53) | (u.l[1] << 11)) & M;
+        x[3] = (u32)(u.l[1] >> 18) & M;
+        x[4] = (u32)((u.l[1] >> 47) | (u.l[2] << 17)) & M;
+        x[5] = (u32)(u.l[2] >> 12) & M;
+        x[6] = (u32)((u.l[2] >> 41) | (u.l[3] << 23)) & M;
+        x[7] = (u32)(u.l[3] >> 6) & M;
+        x[8] = (u32)(u.l[3] >> 35);
+        y[0] = (u32)v.l[0] & M;
+        y[1] = (u32)(v.l[0] >> 29) & M;
+        y[2] = (u32)((v.l[0] >> 58) | (v.l[1] << 6)) & M;
+        y[3] = (u32)(v.l[1] >> 23) & M;
+        y[4] = (u32)((v.l[1] >> 52) | (v.l[2] << 12)) & M;
+        y[5] = (u32)(v.l[2] >> 17) & M;
+        y[6] = (u32)((v.l[2] >> 46) | (v.l[3] << 18)) & M;
+        y[7] = (u32)(v.l[3] >> 11) & M;
+        y[8] = (u32)(v.l[3] >> 40);
+        u64 t[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            u64 xi = x[i];
+#pragma unroll
+            for (int j = 0; j < 9; ++j) t[j] += xi * y[j];
+            u64 m = ((u32)t[0] * N0) & M;
+#pragma unroll
+            for (int j = 0; j < 9; ++j) t[j] += m * P[j];
+            u64 carry = t[0] >> 29;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) t[j] = t[j + 1];
+            t[8] = 0;
+            t[0] += carry;
+        }
+        u64 r[9], carry = 0;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) {
+            u64 val = t[j] + carry;
+            r[j] = val & M;
+            carry = val >> 29;
+        }
+        U256 out;
+        out.l[0] = r[0] | (r[1] << 29) | (r[2] << 58);
+        out.l[1] = (r[2] >> 6) | (r[3] << 23) | (r[4] << 52);
+        out.l[2] = (r[4] >> 12) | (r[5] << 17) | (r[6] << 46);
+        out.l[3] = (r[6] >> 18) | (r[7] << 11) | (r[8] << 40);
+        return fq_reduce_once(out);
+    };
+    U256 m = mul29(a.c0, a.c1);
+    Fq2 r;
+    r.c0 = mul29(fq_add(a.c0, a.c1), fq_sub(a.c0, a.c1));
+    r.c1 = fq_add(m, m);
+    return r;
+}
+#else
 __device__ __noinline__ Fq2 fq2_mul(Fq2 a, Fq2 b) {
     U256 v0 = fq_mul(a.c0, b.c0);
     U256 v1 = fq_mul(a.c1, b.c1);
@@ -349,6 +494,7 @@ __device__ __noinline__ Fq2 fq2_sqr(Fq2 a) {
     r.c1 = fq_add(m, m);
     return r;
 }
+#endif
 
 // (9 + u) * a
 __device__ __forceinline__ Fq2 fq2_mul_by_nonresidue(Fq2 a) {

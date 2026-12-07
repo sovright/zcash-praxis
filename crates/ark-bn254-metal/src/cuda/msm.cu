@@ -29,16 +29,28 @@ extern "C" __global__ void bucket_sum_g1(const Aff<U256> *pts, const u32 *idx, c
     bucket_sum_one<U256>(pts, idx, starts, one_p, out, status, nb);
 }
 
+#if defined(__HIP__)
+extern "C" __global__ __launch_bounds__(64, 1) void bucket_sum_g2(
+    const Aff<Fq2> *pts, const u32 *idx, const u32 *starts,
+    const Fq2 *one_p, Jac<Fq2> *out, u32 *status, u32 nb) {
+    bucket_sum_one<Fq2>(pts, idx, starts, one_p, out, status, nb);
+}
+#else
 extern "C" __global__ void bucket_sum_g2(const Aff<Fq2> *pts, const u32 *idx, const u32 *starts,
                                          const Fq2 *one_p, Jac<Fq2> *out, u32 *status, u32 nb) {
     bucket_sum_one<Fq2>(pts, idx, starts, one_p, out, status, nb);
 }
+#endif
 
 // ---- Window sums of a bucket MSM: the running-sum combine, on the device ----
 
 // a = 2a in Jacobian coordinates (dbl-2009-l, a = 0); z == 0 is the identity.
 template <class F>
+#if defined(__HIP__)
+__device__ __noinline__ void jac_dbl(Jac<F> &a) {
+#else
 __device__ __forceinline__ void jac_dbl(Jac<F> &a) {
+#endif
     F A = fsqr(a.x), B = fsqr(a.y), C = fsqr(B);
     F D = fsub(fsub(fsqr(fadd(a.x, B)), A), C); D = fadd(D, D);
     F E = fadd(fadd(A, A), A);
@@ -52,7 +64,11 @@ __device__ __forceinline__ void jac_dbl(Jac<F> &a) {
 // a += b for Jacobian points with every case covered (add-2007-bl, doubling when the operands
 // are equal); z == 0 is the identity.
 template <class F>
+#if defined(__HIP__)
+__device__ __noinline__ void jac_add(Jac<F> &a, const Jac<F> &b) {
+#else
 __device__ __forceinline__ void jac_add(Jac<F> &a, const Jac<F> &b) {
+#endif
     if (is_zero(b.z)) return;
     if (is_zero(a.z)) { a = b; return; }
     F z1z1 = fsqr(a.z), z2z2 = fsqr(b.z);
@@ -131,12 +147,21 @@ extern "C" __global__ void window_part_g1(const Jac<U256> *segs, const u32 *seg_
                           parts);
 }
 
+#if defined(__HIP__)
+extern "C" __global__ __launch_bounds__(64, 1) void window_part_g2(
+    const Jac<Fq2> *segs, const u32 *seg_status, const u32 *bucket_segs,
+    Jac<Fq2> *loc, Jac<Fq2> *run, u32 *part_status, u32 windows, u32 half, u32 parts) {
+    window_part_one<Fq2>(segs, seg_status, bucket_segs, loc, run, part_status, windows, half,
+                         parts);
+}
+#else
 extern "C" __global__ void window_part_g2(const Jac<Fq2> *segs, const u32 *seg_status,
                                           const u32 *bucket_segs, Jac<Fq2> *loc, Jac<Fq2> *run,
                                           u32 *part_status, u32 windows, u32 half, u32 parts) {
     window_part_one<Fq2>(segs, seg_status, bucket_segs, loc, run, part_status, windows, half,
                          parts);
 }
+#endif
 
 extern "C" __global__ void window_merge_g1(const Jac<U256> *loc, const Jac<U256> *run,
                                            const u32 *status, Jac<U256> *loc_out,
@@ -145,12 +170,20 @@ extern "C" __global__ void window_merge_g1(const Jac<U256> *loc, const Jac<U256>
     window_merge_one<U256>(loc, run, status, loc_out, run_out, status_out, pairs, shift);
 }
 
+#if defined(__HIP__)
+extern "C" __global__ __launch_bounds__(64, 1) void window_merge_g2(
+    const Jac<Fq2> *loc, const Jac<Fq2> *run, const u32 *status, Jac<Fq2> *loc_out,
+    Jac<Fq2> *run_out, u32 *status_out, u32 pairs, u32 shift) {
+    window_merge_one<Fq2>(loc, run, status, loc_out, run_out, status_out, pairs, shift);
+}
+#else
 extern "C" __global__ void window_merge_g2(const Jac<Fq2> *loc, const Jac<Fq2> *run,
                                            const u32 *status, Jac<Fq2> *loc_out,
                                            Jac<Fq2> *run_out, u32 *status_out, u32 pairs,
                                            u32 shift) {
     window_merge_one<Fq2>(loc, run, status, loc_out, run_out, status_out, pairs, shift);
 }
+#endif
 
 // ---- Bucket layout of signed-window MSMs, planned on the device ----
 

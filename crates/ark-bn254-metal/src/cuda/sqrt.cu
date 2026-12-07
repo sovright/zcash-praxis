@@ -3,6 +3,155 @@
 // consts: [0] = G1 b, [1..2] = G2 twist b (c0, c1), [3] = 1/2 (all Montgomery),
 //         [4] = (p+1)/4, [5] = (p-3)/4 (plain integers).
 
+#if defined(__HIP__)
+// HIP (AMD): keep exponentiation in the 9 x 29-bit Montgomery domain (R = 2^261) with a
+// fixed 3-bit sliding-window chain over (p - 3) / 4, keeping {a, a^3, a^5, a^7} in VGPRs
+// (eliminating the 512-byte local tab[16] scratch spill and ~300 pack/unpack round-trips).
+struct Fq29 { u32 l[9]; };
+
+__device__ __forceinline__ Fq29 fq29_unpack(U256 a) {
+    const u32 M = 0x1fffffffu;
+    Fq29 x;
+    x.l[0] = (u32)a.l[0] & M;
+    x.l[1] = (u32)(a.l[0] >> 29) & M;
+    x.l[2] = (u32)((a.l[0] >> 58) | (a.l[1] << 6)) & M;
+    x.l[3] = (u32)(a.l[1] >> 23) & M;
+    x.l[4] = (u32)((a.l[1] >> 52) | (a.l[2] << 12)) & M;
+    x.l[5] = (u32)(a.l[2] >> 17) & M;
+    x.l[6] = (u32)((a.l[2] >> 46) | (a.l[3] << 18)) & M;
+    x.l[7] = (u32)(a.l[3] >> 11) & M;
+    x.l[8] = (u32)(a.l[3] >> 40);
+    return x;
+}
+
+__device__ __forceinline__ U256 fq29_pack(Fq29 r) {
+    U256 out;
+    out.l[0] = (u64)r.l[0] | ((u64)r.l[1] << 29) | ((u64)r.l[2] << 58);
+    out.l[1] = ((u64)r.l[2] >> 6) | ((u64)r.l[3] << 23) | ((u64)r.l[4] << 52);
+    out.l[2] = ((u64)r.l[4] >> 12) | ((u64)r.l[5] << 17) | ((u64)r.l[6] << 46);
+    out.l[3] = ((u64)r.l[6] >> 18) | ((u64)r.l[7] << 11) | ((u64)r.l[8] << 40);
+    return fq_reduce_once(out);
+}
+
+__device__ __forceinline__ Fq29 fq29_mul(Fq29 x, Fq29 y) {
+    const u32 M = 0x1fffffffu;
+    const u32 P[9] = {0x187cfd47u, 0x10460b6u, 0x1c72a34fu, 0x2d522d0u, 0x1585d978u,
+                      0x2db40c0u, 0xa6e141u, 0xe5c2634u, 0x30644eu};
+    const u32 N0 = 0x4866389u;
+    u64 t[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        u64 xi = x.l[i];
+#pragma unroll
+        for (int j = 0; j < 9; ++j) t[j] += xi * y.l[j];
+        u64 m = ((u32)t[0] * N0) & M;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) t[j] += m * P[j];
+        u64 carry = t[0] >> 29;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) t[j] = t[j + 1];
+        t[8] = 0;
+        t[0] += carry;
+    }
+    Fq29 r;
+    u64 carry = 0;
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        u64 v = t[j] + carry;
+        r.l[j] = (u32)v & M;
+        carry = v >> 29;
+    }
+    return r;
+}
+
+__device__ __forceinline__ Fq29 fq29_sqr(Fq29 x) {
+    const u32 M = 0x1fffffffu;
+    const u32 P[9] = {0x187cfd47u, 0x10460b6u, 0x1c72a34fu, 0x2d522d0u, 0x1585d978u,
+                      0x2db40c0u, 0xa6e141u, 0xe5c2634u, 0x30644eu};
+    const u32 N0 = 0x4866389u;
+    u64 w[17] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        u64 xi = x.l[i];
+#pragma unroll
+        for (int j = i + 1; j < 9; ++j) w[i + j] += xi * x.l[j];
+    }
+#pragma unroll
+    for (int k = 1; k < 16; ++k) w[k] <<= 1;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) w[2 * i] += (u64)x.l[i] * x.l[i];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        u64 m = ((u32)w[i] * N0) & M;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) w[i + j] += m * P[j];
+        w[i + 1] += w[i] >> 29;
+    }
+    Fq29 r;
+    u64 carry = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        u64 v = w[9 + j] + carry;
+        r.l[j] = (u32)v & M;
+        carry = v >> 29;
+    }
+    r.l[8] = (u32)carry;
+    return r;
+}
+
+// Handles the four BN254 exponents passed by the kernels:
+//   (p - 3) / 4 -> mode 0, (p + 1) / 4 -> mode 1, p - 2 -> mode 2,
+//   SIXTH_ROOT_EXP = 6^-1 mod ((p - 1) / 18) -> mode 3.
+__device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
+    static const unsigned char STEPS[55] = {
+        29, 12, 16, 23, 23, 22,  9, 20, 17, 21,  8, 42, 17, 19, 30, 24, 26, 14, 14,
+        14, 33, 38, 13, 30,  9, 13, 22, 15, 38, 14, 18, 12, 26, 14, 31, 27, 22,  8,
+        21,  8, 23,  4, 20, 24, 21, 34, 14, 14,  4, 31,  9, 23, 15, 18, 16
+    };
+    static const unsigned char STEPS6[65] = {
+        27, 14,  4, 16, 30, 15, 14,  4, 12, 27, 15, 15, 14, 14, 18, 19,  8, 31,  4,
+        22, 13,  8, 23, 14, 27, 14,  9, 12, 22, 18,  9, 18, 23, 28, 22,  4, 16, 17,
+        19,  9, 17, 17, 13, 27, 19,  9, 18, 19,  4, 17, 17, 41,  8, 23, 17, 13, 17,
+        21, 30,  9,  8, 22, 18, 15, 22
+    };
+    int mode = (e.l[0] == 0x4f082305b61f3f51ull) ? 0
+             : (e.l[0] == 0x4f082305b61f3f52ull) ? 1
+             : (e.l[0] == 0x8069cd98c2e95794ull) ? 3 : 2;
+    Fq29 a256 = fq29_unpack(a);
+    U256 a261 = a;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) a261 = fq_dbl(a261);
+    Fq29 a1 = fq29_unpack(a261);
+    Fq29 a2 = fq29_sqr(a1);
+    Fq29 a3 = fq29_mul(a2, a1);
+    Fq29 a5 = fq29_mul(a3, a2);
+    Fq29 a7 = fq29_mul(a5, a2);
+    Fq29 r = (mode == 3) ? a1 : a3;
+    const unsigned char *chain = (mode == 3) ? STEPS6 : STEPS;
+    int n_steps = (mode == 3) ? 65 : 55;
+#pragma nounroll
+    for (int i = 0; i < n_steps; ++i) {
+        u32 step = chain[i];
+        u32 sq = step >> 2;
+        u32 idx = step & 3u;
+#pragma nounroll
+        for (u32 k = 0; k < sq; ++k) r = fq29_sqr(r);
+        Fq29 m = (idx & 2u) ? ((idx & 1u) ? a7 : a5) : ((idx & 1u) ? a3 : a1);
+        r = fq29_mul(r, m);
+    }
+    if (mode == 2 || mode == 3) {
+        r = fq29_sqr(r);
+        r = fq29_sqr(r);
+    }
+    Fq29 tail = a256;
+    if (mode == 0 || mode == 3) {
+        tail.l[0] = 0x58f0d9du;  tail.l[1] = 0x1aea1c6eu; tail.l[2] = 0x11c2cf74u;
+        tail.l[3] = 0x11d651ebu; tail.l[4] = 0x1462c0a7u; tail.l[5] = 0x11b7bc3cu;
+        tail.l[6] = 0x1cbd99bau; tail.l[7] = 0x183340fbu; tail.l[8] = 0xe0a77u;
+    }
+    return fq29_pack(fq29_mul(r, tail));
+}
+#else
 // a^e for e >= 1 (254 bits at most): sliding 5-bit windows over the odd powers a, a^3, .., a^31.
 __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
     U256 tab[16];
@@ -34,6 +183,7 @@ __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
     }
     return r;
 }
+#endif
 
 // Candidate square root of a in Fq2 = Fq[u]/(u^2 + 1) from two Fq exponentiations; only
 // meaningful when a.c1 != 0 and a is a square, so callers verify it.

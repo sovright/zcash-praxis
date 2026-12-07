@@ -113,11 +113,20 @@ extern "C" __global__ void g2_decompress(const Fq2 *slots, const U256 *consts, A
     decompress_one<Fq2>(slots, consts, pts, status, n);
 }
 
+#if defined(__HIP__)
+extern "C" __global__ __launch_bounds__(64, 1) void strip_sum_g2(
+    const Aff<Fq2> *pts, const u32 *rejected, const Fq2 *one_p,
+    Jac<Fq2> *out, u32 *status, u32 n, u32 group_len, u32 strip) {
+    strip_sum_one<Fq2>(pts, rejected, one_p, out, status, n, group_len, strip);
+}
+#else
 extern "C" __global__ void strip_sum_g2(const Aff<Fq2> *pts, const u32 *rejected, const Fq2 *one_p,
                                         Jac<Fq2> *out, u32 *status, u32 n, u32 group_len,
                                         u32 strip) {
     strip_sum_one<Fq2>(pts, rejected, one_p, out, status, n, group_len, strip);
 }
+#endif
+
 // ---- Koshelev sixth-root G1 (3-point) and G2 (1-point) decompression (ZCPX v5) ----
 // Uses consts[8..15]: [8]=1, [9]=p-2, [10]=SIXTH_ROOT_EXP, [11]=eta9, [12]=eta9^2,
 // [13]=zeta6^1, [14]=zeta6^2 (all Montgomery except [9], [10]; consts[0]=3 in Montgomery).
