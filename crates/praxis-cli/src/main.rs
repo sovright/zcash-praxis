@@ -147,7 +147,7 @@ SINGLE-CIPHERTEXT ZK-POCE (PRE-PAYMENT BUYER VERIFICATION, ZVP2 k=1):
     zkpoce-lock   --out <SWAP.zvp2> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
                   [--seed <U64>] [--adaptor-curve <pallas|secp256k1|ed25519>] [--json]
     zkpoce-verify --in <SWAP.zvp2> [--expected-y <HEX>]
-                  [--adaptor-curve <pallas|secp256k1>] [--json]
+                  [--adaptor-curve <pallas|secp256k1|ed25519>] [--json]
     zkpoce-claim  --in <SWAP.zvp2> --witness <WIT.json> [--json]
 
 CUT-AND-CHOOSE VERIFIABLE WITNESS ENCRYPTION (PRE-PAYMENT BUYER VERIFICATION):
@@ -5549,7 +5549,11 @@ mod tests {
             parse_adaptor_curve("secp256k1").unwrap(),
             AdaptorCurveId::Secp256k1
         );
-        assert!(parse_adaptor_curve("ed25519").is_err());
+        assert_eq!(
+            parse_adaptor_curve("ed25519").unwrap(),
+            AdaptorCurveId::Ed25519
+        );
+        assert!(parse_adaptor_curve("unknown-curve").is_err());
 
         let mut empty = std::iter::empty::<String>();
         assert!(ensure_no_extra_args("params-info", &mut empty).is_ok());
