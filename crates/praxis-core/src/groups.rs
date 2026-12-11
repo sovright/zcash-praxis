@@ -250,13 +250,15 @@ pub(crate) fn batch_inversion_serial<F: Field>(v: &mut [F]) {
 /// "no device, skipping" into a failure so the device paths cannot go untested unnoticed.
 #[cfg(test)]
 pub(crate) fn test_device_required() -> bool {
-    cfg!(all(feature = "cuda", not(target_os = "macos")))
-        && std::env::var_os("PRAXIS_REQUIRE_CUDA").is_some()
+    cfg!(all(
+        any(feature = "cuda", feature = "hip"),
+        not(target_os = "macos")
+    )) && std::env::var_os("PRAXIS_REQUIRE_CUDA").is_some()
 }
 
 /// One batch on its way through a [`CudaEncPipe`]. The buffers travel with it and are
 /// reused from batch to batch.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[derive(Default)]
 pub(crate) struct CombBatch {
     pub(crate) exps: Vec<Fr>,
@@ -270,7 +272,7 @@ pub(crate) struct CombBatch {
 /// Background CUDA fixed-base worker: batches are submitted and collected in FIFO order, so
 /// the caller can write one batch while the device computes the next. The worker thread only
 /// moves words to the device and back; the scalars' limbs are the caller's part.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub(crate) struct CudaEncPipe {
     tx: std::sync::mpsc::SyncSender<CombBatch>,
     rx: std::sync::mpsc::Receiver<CombBatch>,
@@ -278,7 +280,7 @@ pub(crate) struct CudaEncPipe {
     spare: Vec<CombBatch>,
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 impl CudaEncPipe {
     /// A worker for the G1 comb, or the G2 comb if `g2`.
     pub(crate) fn new(g2: bool) -> Option<Self> {
@@ -355,7 +357,7 @@ impl CudaEncPipe {
 }
 
 /// The limbs of `exps` as the device comb takes them.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn cuda_comb_scalars(exps: &[Fr], scalars: &mut Vec<u64>) {
     scalars.resize(exps.len() * 4, 0);
     scalars
@@ -366,7 +368,7 @@ fn cuda_comb_scalars(exps: &[Fr], scalars: &mut Vec<u64>) {
 
 /// The device comb for `exps`: compressed encodings as words (see [`enc_from_raw`]). `None`
 /// without a device.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub(crate) fn cuda_comb(exps: &[Fr], g2: bool) -> Option<Vec<u64>> {
     let ctx = crate::gpu::GpuContext::global()?;
     let _s = crate::prof::span(if g2 {
@@ -383,7 +385,7 @@ pub(crate) fn cuda_comb(exps: &[Fr], g2: bool) -> Option<Vec<u64>> {
 /// Writes the device comb's compressed encodings (`raw`, `words` little-endian words per
 /// point) to `out`. A point the device left to the host, an exceptional addition, is computed
 /// with `redo`.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn enc_from_raw<P: SWCurveConfig>(
     exps: &[Fr],
     raw: &[u64],
@@ -939,7 +941,7 @@ impl Bn254Groups {
                 out,
             );
         }
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if exps.len() >= PAR_THRESHOLD
             && let Some(raw) = cuda_comb(exps, false)
         {
@@ -987,7 +989,7 @@ impl Bn254Groups {
     }
 
     /// Compressed encodings of the device comb's G1 points for `exps` (see [`enc_from_raw`]).
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     pub(crate) fn enc1_from_raw(
         exps: &[Fr],
         raw: &[u64],
@@ -1035,7 +1037,7 @@ impl Bn254Groups {
                 out,
             );
         }
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if exps.len() >= PAR_THRESHOLD
             && let Some(raw) = cuda_comb(exps, true)
         {
@@ -1083,7 +1085,7 @@ impl Bn254Groups {
     }
 
     /// Compressed encodings of the device comb's G2 points for `exps` (see [`enc_from_raw`]).
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     pub(crate) fn enc2_from_raw(
         exps: &[Fr],
         raw: &[u64],
@@ -2318,7 +2320,7 @@ mod tests {
 
     /// The device's encodings are copied; a slot it flags, and an infinity that cannot be
     /// right, are computed on the host.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn device_encodings_are_copied_and_flagged_slots_recomputed() {
         let exps = [Fr::zero(), Fr::from(7u64), -Fr::from(3u64), Fr::from(5u64)];

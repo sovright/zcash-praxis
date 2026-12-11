@@ -697,9 +697,9 @@ const G1_ENC_CHUNK_ELEMS: usize = 65_536; // 2 MiB serialized G1 wire chunk
 const G2_ENC_CHUNK_ELEMS: usize = 32_768; // 2 MiB serialized G2 wire chunk
 /// Scalars per fixed-base batch on a CUDA device: a launch this size keeps the device busy,
 /// where the CPU chunk sizes leave most of it idle.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const G1_ENC_DEVICE_CHUNK_ELEMS: usize = 1 << 18;
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const G2_ENC_DEVICE_CHUNK_ELEMS: usize = 1 << 17;
 const DEC_G1_CHUNK_PTS: usize = 8_192;
 /// Points per QP/RP Pippenger MSM chunk; wider buckets need fewer additions per point.
@@ -716,10 +716,10 @@ const DEC_G1_STREAM_DEPTH: usize = 2;
 /// CUDA device finishes those folds first: there the chunks may wait (64 bytes a point, up to
 /// [`DEC_G1_DEVICE_STREAM_DEPTH`] chunks), or this thread would stall on the quotient with
 /// the G2 sectors still unread.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEC_G1_DEVICE_STREAM_DEPTH: usize = 64; // 256 MiB of decompressed points
 fn dec_g1_stream_depth(chunks: usize) -> usize {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if crate::gpu::GpuContext::global().is_some() {
         return chunks.clamp(DEC_G1_STREAM_DEPTH, DEC_G1_DEVICE_STREAM_DEPTH);
     }
@@ -729,13 +729,13 @@ fn dec_g1_stream_depth(chunks: usize) -> usize {
 const DEC_G2_CHUNK_PTS: usize = 8_192;
 /// Points per launch of the per-sector G2 MSMs when a device sums their buckets: one launch
 /// this size keeps the device busy, and at the main tier holds a whole section.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEC_G2_DEVICE_CHUNK_PTS: usize = 1 << 17;
 /// Points per subgroup MSM on a CUDA device. The host combines the same number of buckets
 /// for every MSM, whatever its size, so with the bucket additions on the device a larger
 /// batch is what keeps the host out of the way (about 45 MiB of points and coefficients).
 fn bn254_g2_subgroup_chunk_pts() -> usize {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if crate::gpu::GpuContext::global().is_some() {
         return 1 << 18;
     }
@@ -756,7 +756,7 @@ struct G1BatchWriter<'a, W: Write> {
     out: Vec<u8>,
     koshelev: bool,
     memory: MemoryPreset,
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     pipe: Option<crate::groups::CudaEncPipe>,
 }
 
@@ -764,7 +764,7 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
     /// Writes ZCPX v5 Koshelev triples instead of plain compressed points.
     fn with_koshelev(mut self, koshelev: bool) -> Self {
         self.koshelev = koshelev;
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if koshelev {
             // Triples are built from affine points on the host.
             self.pipe = None;
@@ -774,15 +774,15 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
     }
 
     fn new(w: &'a mut W, memory: MemoryPreset) -> Self {
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let pipe = crate::groups::CudaEncPipe::new(false);
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let chunk = if pipe.is_some() {
             G1_ENC_DEVICE_CHUNK_ELEMS
         } else {
             G1_ENC_CHUNK_ELEMS
         };
-        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
         let chunk = G1_ENC_CHUNK_ELEMS;
         Self {
             w,
@@ -793,7 +793,7 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
             z: Vec::new(),
             out: Vec::new(),
             koshelev: false,
-            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
             pipe,
         }
     }
@@ -803,13 +803,13 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
     /// `flush_section()`.
     fn flush(&mut self) -> Result<()> {
         self.flush_chunk()?;
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         while self.collect_one()? {}
         Ok(())
     }
 
     /// Finish the oldest batch queued on the CUDA worker; `false` when none is queued.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn collect_one(&mut self) -> Result<bool> {
         let Some(pipe) = self.pipe.as_mut() else {
             return Ok(false);
@@ -850,7 +850,7 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         if self.koshelev {
             return self.flush_triples();
         }
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if let Some(pipe) = self.pipe.as_mut() {
             if self.exps.len() >= PAR_FOLD_THRESHOLD && pipe.submit(&mut self.exps) {
                 if pipe.inflight() >= 2 {
@@ -980,26 +980,26 @@ struct G2BatchWriter<'a, W: Write> {
     out: Vec<u8>,
     koshelev: bool,
     memory: MemoryPreset,
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     pipe: Option<crate::groups::CudaEncPipe>,
 }
 
 impl<'a, W: Write> G2BatchWriter<'a, W> {
     fn with_koshelev(w: &'a mut W, memory: MemoryPreset, koshelev: bool) -> Self {
         // Koshelev records are built from affine points on the host.
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let pipe = if koshelev {
             None
         } else {
             crate::groups::CudaEncPipe::new(true)
         };
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let chunk = if pipe.is_some() {
             G2_ENC_DEVICE_CHUNK_ELEMS
         } else {
             G2_ENC_CHUNK_ELEMS
         };
-        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
         let chunk = G2_ENC_CHUNK_ELEMS;
         Self {
             w,
@@ -1010,7 +1010,7 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
             z: Vec::new(),
             out: Vec::new(),
             koshelev,
-            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
             pipe,
         }
     }
@@ -1018,13 +1018,13 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
     /// Encode and write every buffered scalar, in order.
     fn flush(&mut self) -> Result<()> {
         self.flush_chunk()?;
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         while self.collect_one()? {}
         Ok(())
     }
 
     /// Finish the oldest batch queued on the CUDA worker; `false` when none is queued.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn collect_one(&mut self) -> Result<bool> {
         let Some(pipe) = self.pipe.as_mut() else {
             return Ok(false);
@@ -1062,7 +1062,7 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
         if self.exps.is_empty() {
             return Ok(());
         }
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if let Some(pipe) = self.pipe.as_mut() {
             if self.exps.len() >= PAR_FOLD_THRESHOLD && pipe.submit(&mut self.exps) {
                 if pipe.inflight() >= 2 {
@@ -1283,7 +1283,7 @@ fn decode_g1(slot: &[u8]) -> Result<G1Affine> {
 }
 
 fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if let Some(pts) =
         decode_chunk_device(raw, BN254_G1_COMPRESSED_BYTES, decode_g1, |ctx, slots| {
             crate::gpu::cuda_decompress_g1(ctx, slots)
@@ -1295,13 +1295,13 @@ fn deser_g1_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
 }
 
 /// Fewest points of a chunk that a CUDA device decompresses.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEVICE_DECODE_MIN_PTS: usize = 2048;
 
 /// Decodes the compressed points of `raw` on a CUDA device with `device`; a slot the device
 /// does not vouch for is decoded with `decode`, so results and errors are those of the CPU
 /// path. `None` when there is no device, the chunk is small, or the device call fails.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn decode_chunk_device<T: Send>(
     raw: &[u8],
     point_bytes: usize,
@@ -1339,7 +1339,7 @@ fn decode_g2(slot: &[u8]) -> Result<G2Affine> {
 }
 
 fn deser_g2_chunk_unchecked(raw: &[u8]) -> Result<Vec<G2Affine>> {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if let Some(pts) =
         decode_chunk_device(raw, BN254_G2_COMPRESSED_BYTES, decode_g2, |ctx, slots| {
             crate::gpu::cuda_decompress_g2(ctx, slots)
@@ -1467,7 +1467,10 @@ trait DeviceMsm: SWCurveConfig {
 }
 
 /// What a device returns for the MSMs of [`DeviceMsm::device_planned_msm`].
-#[cfg_attr(not(all(feature = "cuda", not(target_os = "macos"))), allow(dead_code))]
+#[cfg_attr(
+    not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))),
+    allow(dead_code)
+)]
 enum PlannedMsm<P: SWCurveConfig> {
     /// Each window's sum over its buckets, windows in order, set after set.
     Windows(Vec<Projective<P>>),
@@ -1476,7 +1479,7 @@ enum PlannedMsm<P: SWCurveConfig> {
     Segments(Vec<Option<Projective<P>>>, Vec<u32>),
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 impl<P: SWCurveConfig> From<crate::gpu::PlannedBuckets<Projective<P>>> for PlannedMsm<P> {
     fn from(out: crate::gpu::PlannedBuckets<Projective<P>>) -> Self {
         match out {
@@ -1487,12 +1490,12 @@ impl<P: SWCurveConfig> From<crate::gpu::PlannedBuckets<Projective<P>>> for Plann
 }
 
 impl DeviceMsm for ark_bn254::g1::Config {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn device_ready() -> bool {
         crate::gpu::GpuContext::global().is_some()
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn device_bucket_sums(
         pts: &[G1Affine],
         idx: &[u32],
@@ -1501,7 +1504,7 @@ impl DeviceMsm for ark_bn254::g1::Config {
         crate::gpu::cuda_bucket_sums_g1(crate::gpu::GpuContext::global()?, pts, idx, starts)
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn device_planned_msm(
         pts: &[G1Affine],
         scalars: &[[u64; 4]],
@@ -1514,12 +1517,12 @@ impl DeviceMsm for ark_bn254::g1::Config {
 }
 
 impl DeviceMsm for ark_bn254::g2::Config {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn device_ready() -> bool {
         crate::gpu::GpuContext::global().is_some()
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn device_bucket_sums(
         pts: &[G2Affine],
         idx: &[u32],
@@ -1528,7 +1531,7 @@ impl DeviceMsm for ark_bn254::g2::Config {
         crate::gpu::cuda_bucket_sums_g2(crate::gpu::GpuContext::global()?, pts, idx, starts)
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn device_planned_msm(
         pts: &[G2Affine],
         scalars: &[[u64; 4]],
@@ -1544,7 +1547,10 @@ impl DeviceMsm for ark_bn254::g2::Config {
 const MSM_DEVICE_MIN: usize = 1 << 14;
 
 /// Whether this build has a device bucket-sum backend.
-const MSM_DEVICE: bool = cfg!(all(feature = "cuda", not(target_os = "macos")));
+const MSM_DEVICE: bool = cfg!(all(
+    any(feature = "cuda", feature = "hip"),
+    not(target_os = "macos")
+));
 /// Longest run of bucket points one device thread adds.
 const MSM_DEVICE_SEG_LEN: u32 = 192;
 
@@ -1991,7 +1997,7 @@ fn msm_device_columns<P: DeviceMsm>(
 
 /// Points per device launch of the per-sector G2 MSMs; 0 without a device.
 fn dec_g2_launch_pts() -> usize {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if crate::gpu::GpuContext::global().is_some() {
         return DEC_G2_DEVICE_CHUNK_PTS;
     }
@@ -2182,7 +2188,7 @@ impl<P: DeviceMsm> SubgroupChecker<P> {
 
     /// Counts points whose random linear combination, with coefficients drawn by
     /// [`random_coefficients`], was computed elsewhere.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn add_combination(&mut self, sum: Projective<P>) {
         self.acc += sum;
     }
@@ -2420,7 +2426,7 @@ fn fold_g1_rows_as<R: Read>(
     koshelev: bool,
 ) -> Result<Vec<G1Projective>> {
     if koshelev {
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if x.len() <= DEVICE_FOLD_CHUNK_COLS
             && let Some(ctx) = crate::gpu::GpuContext::global()
         {
@@ -2535,7 +2541,7 @@ fn deser_g1_koshelev_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
     let n_triples = n_pts / 3;
     let triples_bytes = n_triples * 96;
     let mut pts = if n_triples > 0 {
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let dev_pts = if n_triples >= 512
             && let Some(ctx) = crate::gpu::GpuContext::global()
         {
@@ -2550,7 +2556,7 @@ fn deser_g1_koshelev_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
         } else {
             None
         };
-        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
         let dev_pts: Option<Vec<Option<G1Affine>>> = None;
 
         if let Some(opts) = dev_pts
@@ -2636,7 +2642,7 @@ fn fold_g1_rows<R: Read>(
     rows: usize,
     chunk_buf: &mut [u8],
 ) -> Result<Vec<G1Projective>> {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if let Some(ctx) = crate::gpu::GpuContext::global() {
         return fold_rows_device(
             r,
@@ -2664,7 +2670,7 @@ fn fold_g2_rows<R: Read>(
     skip_subgroup_check: bool,
     koshelev: bool,
 ) -> Result<Vec<G2Projective>> {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if let Some(ctx) = crate::gpu::GpuContext::global() {
         return fold_rows_device(
             r,
@@ -2704,20 +2710,24 @@ fn fold_g2_rows<R: Read>(
 }
 
 /// Selected points per device launch of a row fold: enough threads to keep a device busy.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEVICE_FOLD_PTS: usize = 1 << 18;
 /// Below this many selected points a device round-trip does not pay off.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEVICE_FOLD_MIN_PTS: usize = 2048;
 /// Columns per row-fold chunk on a CUDA device, for rows too long to fold whole.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEVICE_FOLD_CHUNK_COLS: usize = if cfg!(test) { 1 << 12 } else { 1 << 19 };
 // A device chunk of a long row covers whole CPU chunks, so both paths check the same slots
 // before they read on.
-#[cfg(all(feature = "cuda", not(target_os = "macos"), not(test)))]
+#[cfg(all(
+    any(feature = "cuda", feature = "hip"),
+    not(target_os = "macos"),
+    not(test)
+))]
 const _: () = assert!(DEVICE_FOLD_CHUNK_COLS.is_multiple_of(DEC_ROW_FOLD_CHUNK_PTS));
 /// Most bytes of whole rows read for one device launch of a row fold.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEVICE_FOLD_BYTES: usize = 64 << 20;
 
 /// Row folds on a CUDA device. Rows that fit a chunk go several at a time, so that a launch
@@ -2734,7 +2744,7 @@ const DEVICE_FOLD_BYTES: usize = 64 << 20;
 /// stream order: one from an earlier launch goes before a failed read, and when the stream
 /// ends inside a launch, `check_cpu(raw, bits)`, the CPU check for one such chunk, runs
 /// over the chunks that did arrive, so that the error is the one the CPU folds report.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[allow(clippy::too_many_arguments)]
 fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
     r: &mut R,
@@ -2882,7 +2892,7 @@ fn fold_rows_device<R: Read, P: SWCurveConfig, T: Send, D: Send>(
 
 /// Fills `buf` as `read_exact` does, but says how far it got when the stream fails or ends
 /// first: the bytes read, and the error `read_exact` would return.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> (usize, Option<std::io::Error>) {
     let mut filled = 0;
     while filled < buf.len() {
@@ -2905,7 +2915,7 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> (usize, Option<std::io::Error
 /// The slots of `raw` (`groups` rows of `bits.len()` slots) that `bits` selects, as the
 /// little-endian words a device takes, and the number selected per row. `None` when there
 /// are too few for a device round-trip to pay off.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn gather_slots<F: Field>(
     raw: &[u8],
     bits: &[F],
@@ -2936,7 +2946,7 @@ fn gather_slots<F: Field>(
 /// Folds `groups` G1 rows: their selected slots (`slots`, from [`gather_slots`]) go to the
 /// device as one batch, which decompresses, checks and sums them. `None` (or `None` for a
 /// row) where the device does not vouch for the sums.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn fold_g1_groups_device(
     ctx: &crate::gpu::GpuContext,
     slots: Option<(Vec<u64>, usize)>,
@@ -2951,7 +2961,7 @@ fn fold_g1_groups_device(
 /// The sums of `groups` G1 rows held in `raw` from what [`fold_g1_groups_device`] returned
 /// for them. A row the device does not vouch for is folded on the CPU, so results and
 /// errors are those of the CPU path.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn finish_g1_fold(
     device: Option<Vec<Option<G1Projective>>>,
     raw: &[u8],
@@ -2972,12 +2982,12 @@ fn finish_g1_fold(
 /// A G2 launch as the device takes it: the selected slots of its rows, their number per
 /// row, and, when the subgroup is checked, the coefficients of the check's random linear
 /// combination over them, a fresh 128-bit one for every point.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 type G2FoldPlan = (Vec<u64>, usize, Option<Vec<[u64; 4]>>);
 
 /// Lays out `groups` G2 rows held in `raw` for [`fold_g2_groups_device`], with the subgroup
 /// check's coefficients if `check` is set. `None` when the CPU is to fold them.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn plan_g2_fold(raw: &[u8], bits: &[Fr], groups: usize, check: bool) -> Option<G2FoldPlan> {
     let (slots, selected) = gather_slots(raw, bits, groups, BN254_G2_COMPRESSED_BYTES)?;
     if !check {
@@ -2992,15 +3002,15 @@ fn plan_g2_fold(raw: &[u8], bits: &[Fr], groups: usize, check: bool) -> Option<G
 
 /// What the device returned for a G2 launch: the row sums and the subgroup check's random
 /// linear combination (see [`crate::gpu::cuda_fold_g2`]), and the check's bucket layout.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 type G2Folded = (Option<G2DeviceSums>, Option<DeviceMsmPlan>);
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 type G2DeviceSums = (
     Vec<Option<G2Projective>>,
     Option<PlannedMsm<ark_bn254::g2::Config>>,
 );
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn gather_koshelev_g1_triples(
     raw: &[u8],
     bits: &[Fr],
@@ -3043,7 +3053,7 @@ fn gather_koshelev_g1_triples(
     Some((recs, masks, n_active))
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn fold_g1_koshelev_groups_device(
     ctx: &crate::gpu::GpuContext,
     prepared: Option<(Vec<u64>, Vec<u32>, usize)>,
@@ -3055,7 +3065,7 @@ fn fold_g1_koshelev_groups_device(
     })
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn finish_g1_koshelev_fold(
     device: Option<Vec<Option<G1Projective>>>,
     raw: &[u8],
@@ -3090,7 +3100,7 @@ fn finish_g1_koshelev_fold(
 /// Folds `groups` G2 rows on the device as [`fold_g1_groups_device`] does. With a subgroup
 /// check planned, the device also runs its random linear combination over the points while
 /// it holds them.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn fold_g2_groups_device(
     ctx: &crate::gpu::GpuContext,
     planned: Option<G2FoldPlan>,
@@ -3120,7 +3130,7 @@ fn fold_g2_groups_device(
 /// for them, with the device's bucket sums added to `checker`. Unless the device vouches for
 /// the whole batch, the CPU folds it, and records it for the check unless
 /// `skip_subgroup_check` is set.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn finish_g2_fold(
     folded: Option<G2Folded>,
     raw: &[u8],
@@ -3200,7 +3210,7 @@ fn fold_checked_row<P: SWCurveConfig>(
 
 fn deser_g2_chunk_mode(raw: &[u8], koshelev: bool) -> Result<Vec<G2Affine>> {
     if koshelev {
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if raw.len() >= 1024 * BN254_G2_COMPRESSED_BYTES
             && let Some(ctx) = crate::gpu::GpuContext::global()
         {
@@ -3722,11 +3732,11 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
 /// A device leaves cores free for form evaluation. Inside a Rayon worker the
 /// caller owns the thread budget, so keep that work inline on the same pool.
 fn can_overlap_device_work() -> bool {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     {
         rayon::current_thread_index().is_none() && crate::gpu::GpuContext::global().is_some()
     }
-    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
     {
         false
     }
@@ -6447,7 +6457,7 @@ mod tests {
     /// they fail; for G2 the subgroup check sees the same points. Rows hold distinct points,
     /// so the device sums them itself; the special rows (an identity, a row that starts
     /// with the same point twice) are the ones it hands back.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn device_row_folds_match_the_cpu_folds() {
         if crate::gpu::GpuContext::global().is_none() {
@@ -6462,7 +6472,7 @@ mod tests {
 
     /// Regression test: calling `fold_rows_device` from a 1-thread rayon pool must not deadlock
     /// when the reader waits on the folder/finisher threads.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn device_row_folds_do_not_deadlock_on_single_thread_rayon_pool() {
         if crate::gpu::GpuContext::global().is_none() {
@@ -6502,7 +6512,7 @@ mod tests {
     /// Regression test: if the reader panics after submitting a launch inside `fold_rows_device`,
     /// both worker threads must still be joined cooperatively before resuming the unwind so a
     /// single-thread rayon pool does not deadlock when either worker needs the pool.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn fold_rows_device_reader_panic_joins_cooperatively_on_single_thread_rayon_pool() {
         struct PanicOnSecondRead {
@@ -6563,7 +6573,7 @@ mod tests {
 
     /// Koshelev v5 G1 and G2 device row folds match CPU folds across valid rows, identity points,
     /// non-multiple-of-3 tails, and malformed records.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn device_koshelev_row_folds_match_cpu() {
         if crate::gpu::GpuContext::global().is_none() {
@@ -6681,7 +6691,7 @@ mod tests {
 
     /// Chunks decoded on a device give the points and errors of the CPU decoder, for the
     /// special and malformed slots of [`fold_variants`].
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn device_chunk_decoding_matches_the_cpu() {
         if crate::gpu::GpuContext::global().is_none() {
@@ -6737,7 +6747,7 @@ mod tests {
     /// whether every point is in the subgroup: the rows as they are, rows with valid slots
     /// the device formulas do not cover, and rows with one selected slot that is malformed
     /// in a way the device must notice by itself. `valid` is the CPU decoder's verdict.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn fold_variants(
         wire: &[u8],
         cols: usize,
@@ -6806,7 +6816,7 @@ mod tests {
         out
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     fn device_row_folds(cols: usize) {
         use rand::Rng;
         let mut rng = StdRng::seed_from_u64(11);
@@ -8350,7 +8360,7 @@ mod msm_u128_tests {
 
     /// With a device, the writers must really encode through it, in order, across several
     /// chunks and a partial last one, and write the bytes the CPU encoder writes.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn cuda_writers_match_cpu_bytes_across_chunks() {
         if crate::gpu::GpuContext::global().is_none() {

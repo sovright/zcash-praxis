@@ -10,7 +10,7 @@ default = []
 gpu = ["praxis-core/gpu", "praxis-ironwood/gpu"]
 solana-rpc = ["praxis-ironwood/solana-rpc"]
 cuda = ["gpu", "praxis-core/cuda", "praxis-ironwood/cuda"]
-hip = ["cuda", "praxis-core/hip", "praxis-ironwood/hip"]
+hip = ["gpu", "praxis-core/hip", "praxis-ironwood/hip"]
 
 [[bin]]
 name = "zcash-praxis"

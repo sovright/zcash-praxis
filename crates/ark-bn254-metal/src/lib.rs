@@ -5,7 +5,7 @@
 
 pub mod aarch64_fq;
 pub mod booth;
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 mod cuda_backend;
 pub mod enc;
 pub mod fq_mont;
@@ -18,7 +18,7 @@ mod metal_backend;
 pub mod msm;
 pub mod xtr_bsgs;
 
-#[cfg(any(target_os = "macos", feature = "cuda"))]
+#[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -53,13 +53,13 @@ pub struct GpuContext {
     pub(crate) metal: Arc<metal_backend::MetalContext>,
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[derive(Clone, Debug)]
 pub struct GpuContext {
     pub(crate) cuda: Arc<cuda_backend::CudaBackend>,
 }
 
-#[cfg(not(any(target_os = "macos", feature = "cuda")))]
+#[cfg(not(any(target_os = "macos", feature = "cuda", feature = "hip")))]
 #[derive(Clone, Debug)]
 pub struct GpuContext {
     _private: (),
@@ -80,14 +80,14 @@ impl GpuContext {
                 metal: Arc::new(metal),
             })
         }
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         {
             let cuda = cuda_backend::CudaBackend::try_init()?;
             Some(Self {
                 cuda: Arc::new(cuda),
             })
         }
-        #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+        #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "hip")))]
         {
             None
         }
@@ -105,11 +105,11 @@ impl GpuContext {
         {
             self.metal.device_name()
         }
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         {
             &self.cuda.device_name
         }
-        #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+        #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "hip")))]
         {
             ""
         }
@@ -120,7 +120,7 @@ impl GpuContext {
         &self.metal
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     pub(crate) fn kangaroo_device(&self) -> &cuda_backend::CudaBackend {
         &self.cuda
     }
@@ -323,7 +323,7 @@ pub fn fq2_mont_square_batch(backend: &GpuBackend, a: &[Fq2]) -> Vec<Fq2> {
 /// point, `8` per G2 point). A slot whose last word has both of its top bits set is not an
 /// encoding: the device hit an exceptional addition there and the caller computes that
 /// point. `None` if the device call fails (the caller falls back to the CPU).
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_fixed_base(
     ctx: &GpuContext,
     scalars: &[u64],
@@ -334,7 +334,7 @@ pub fn cuda_fixed_base(
 }
 
 /// Group sums of a device row fold: `None` for a group with a strip the device rejected.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn fold_sums<P: Send + std::iter::Sum<P>>(
     out: &cuda_backend::FoldOutput,
     words: usize,
@@ -356,7 +356,7 @@ fn fold_sums<P: Send + std::iter::Sum<P>>(
 }
 
 /// A G1 point from the device's Jacobian Montgomery limbs (`z == 0` maps to the identity).
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn jacobian_g1(c: &[u64]) -> ark_bn254::G1Projective {
     use ark_ff::Zero;
     let f = |c: &[u64]| ark_bn254::Fq::new_unchecked(ark_ff::BigInt([c[0], c[1], c[2], c[3]]));
@@ -373,7 +373,7 @@ fn jacobian_g1(c: &[u64]) -> ark_bn254::G1Projective {
 }
 
 /// [`jacobian_g1`] over G2.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn jacobian_g2(c: &[u64]) -> ark_bn254::G2Projective {
     use ark_bn254::{Fq, Fq2};
     use ark_ff::Zero;
@@ -396,7 +396,7 @@ fn jacobian_g2(c: &[u64]) -> ark_bn254::G2Projective {
 /// `None` for a group that holds anything but finite points with canonical coordinates on
 /// the curve, or whose sum hit an exceptional addition: the caller folds such a group
 /// itself. Returns `None` if the device call fails.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_fold_g1(
     ctx: &GpuContext,
     slots: &[u64],
@@ -411,7 +411,7 @@ pub fn cuda_fold_g1(
 
 /// [`cuda_fold_g1`] for ZCPX v5 Koshelev 96-byte G1 triples (`12` words per triple) with a
 /// 3-bit selection mask per triple.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_fold_g1_koshelev(
     ctx: &GpuContext,
     recs: &[u64],
@@ -426,7 +426,7 @@ pub fn cuda_fold_g1_koshelev(
 }
 
 /// CUDA Koshelev decompression of 96-byte G1 triple records (`12` little-endian words each).
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_decompress_koshelev_g1(
     ctx: &GpuContext,
     recs: &[u64],
@@ -446,7 +446,7 @@ pub fn cuda_decompress_koshelev_g1(
 }
 
 /// CUDA Koshelev decompression of 64-byte G2 records (`8` little-endian words each).
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_decompress_koshelev_g2(
     ctx: &GpuContext,
     slots: &[u64],
@@ -470,7 +470,7 @@ pub fn cuda_decompress_koshelev_g2(
 /// as for [`cuda_fold_g1`]): each point, or `None` for a slot that holds anything but a finite
 /// point with canonical coordinates on the curve, which the caller decodes itself. Returns
 /// `None` if the device call fails.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_decompress_g1(
     ctx: &GpuContext,
     slots: &[u64],
@@ -491,7 +491,7 @@ pub fn cuda_decompress_g1(
 
 /// [`cuda_decompress_g1`] for G2 points (eight words a slot; on the curve, the subgroup is
 /// not checked).
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_decompress_g2(
     ctx: &GpuContext,
     slots: &[u64],
@@ -516,7 +516,7 @@ pub fn cuda_decompress_g2(
 /// and layout, as for [`cuda_planned_msm_g2`]), the device also runs it while it holds the
 /// points, for the caller's subgroup check. Returns the group sums and, with an MSM, its
 /// result, which means nothing unless every group has a sum.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[allow(clippy::type_complexity)]
 pub fn cuda_fold_g2(
     ctx: &GpuContext,
@@ -532,7 +532,7 @@ pub fn cuda_fold_g2(
 }
 
 /// [`cuda_fold_g2`] with selectable ZCPX v5 Koshelev 64-byte G2 decoding when `koshelev` is true.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[allow(clippy::type_complexity)]
 pub fn cuda_fold_g2_as(
     ctx: &GpuContext,
@@ -571,7 +571,7 @@ pub fn cuda_fold_g2_as(
 }
 
 /// Validates the bucket layout before it reaches the device (out-of-range reads there are UB).
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn bucket_layout_ok(n_pts: usize, idx: &[u32], starts: &[u32]) -> bool {
     use rayon::prelude::*;
     n_pts <= 1 << 31
@@ -588,7 +588,7 @@ fn bucket_layout_ok(n_pts: usize, idx: &[u32], starts: &[u32]) -> bool {
 /// `pts[idx[k] & 0x7fff_ffff]` (negated when bit 31 is set) for `k` in
 /// `starts[b]..starts[b + 1]`. `None` entries hit an exceptional addition and must be
 /// recomputed by the caller. Indexed points must not be the identity.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_bucket_sums_g1(
     ctx: &GpuContext,
     pts: &[ark_bn254::G1Affine],
@@ -637,7 +637,7 @@ pub fn cuda_bucket_sums_g1(
 /// bucket's first segment, then the segment count. Returns each window's `sum_b b * B_b` over
 /// its buckets, or, when a segment hit an exceptional addition, the segment sums and entries
 /// for the caller to finish. A point that is the identity must have zero scalars.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_planned_msm_g1(
     ctx: &GpuContext,
     pts: &[ark_bn254::G1Affine],
@@ -657,7 +657,7 @@ pub fn cuda_planned_msm_g1(
 }
 
 /// [`cuda_planned_msm_g1`] over G2.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_planned_msm_g2(
     ctx: &GpuContext,
     pts: &[ark_bn254::G2Affine],
@@ -682,11 +682,11 @@ pub fn cuda_planned_msm_g2(
 
 /// Cuts the counted buckets of a device MSM into segments: given each bucket's entry count,
 /// the segment starts and each bucket's first segment (see [`cuda_planned_msm_g1`]).
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub type MsmLayout<'a> = Box<dyn FnOnce(&[u32]) -> Option<(Vec<u32>, Vec<u32>)> + 'a>;
 
 /// What [`cuda_planned_msm_g1`] and [`cuda_planned_msm_g2`] return.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub enum PlannedBuckets<G> {
     /// Each window's sum over its buckets, windows in order, set after set.
     Windows(Vec<G>),
@@ -694,7 +694,7 @@ pub enum PlannedBuckets<G> {
     Segments(Vec<Option<G>>, Vec<u32>),
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn planned_buckets<G: Send>(
     out: cuda_backend::PlannedSums,
     words: usize,
@@ -717,7 +717,7 @@ fn planned_buckets<G: Send>(
 }
 
 /// CUDA bucket sums over G2; see [`cuda_bucket_sums_g1`].
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_bucket_sums_g2(
     ctx: &GpuContext,
     pts: &[ark_bn254::G2Affine],
@@ -763,11 +763,11 @@ pub fn cuda_bucket_sums_g2(
     )
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub use cuda_backend::{TracePass, TraceSession};
 
 /// Slots (log2) of the largest table [`cuda_trace_session`] can allocate now.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_trace_table_log2(ctx: &GpuContext) -> u32 {
     ctx.cuda.trace_table_log2()
 }
@@ -775,7 +775,7 @@ pub fn cuda_trace_table_log2(ctx: &GpuContext) -> u32 {
 /// Device buffers for `n` trace chains that advance `steps` values per launch, over an empty
 /// hash table of `2^table_log2` slots. `steps` must be a multiple of 12, the order of the
 /// recurrence. `None` also when the device lacks the memory.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_trace_session(
     ctx: &GpuContext,
     n: usize,
@@ -787,7 +787,7 @@ pub fn cuda_trace_session(
 
 /// Loads each chain's window (its next twelve values, oldest first) with the six coefficients
 /// of their recurrence, and queues the first launch of a pass over the session's table.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_trace_start(
     ctx: &GpuContext,
     sess: &mut TraceSession,
@@ -802,14 +802,14 @@ pub fn cuda_trace_start(
 
 /// Queues a launch that carries every chain on from where the last one left it. In a lookup
 /// pass this discards the last launch's matches.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_trace_continue(ctx: &GpuContext, sess: &mut TraceSession) -> Option<()> {
     ctx.cuda.trace_continue(sess)
 }
 
 /// Waits for the queued launches of an insert pass; `None` when the table could not take
 /// every value.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_trace_wait(ctx: &GpuContext, sess: &TraceSession) -> Option<()> {
     ctx.cuda.trace_wait(sess)
 }
@@ -817,25 +817,25 @@ pub fn cuda_trace_wait(ctx: &GpuContext, sess: &TraceSession) -> Option<()> {
 /// Waits for the queued lookup launch and replaces `out` with `(place, index)` pairs, in no
 /// particular order: the value at `place = i * steps + q` (value `q` of chain `i` in this
 /// launch) may equal the one an insert pass stored under `index`.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_trace_hits(ctx: &GpuContext, sess: &TraceSession, out: &mut Vec<u64>) -> Option<()> {
     ctx.cuda.trace_hits(sess, out)
 }
 
 /// Device tables for [`cuda_interp`].
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub struct InterpPlan(cuda_backend::InterpDev);
 
 /// Device tables for batched row IFFT + `delta_inv^j` scaling in [`cuda_interp_coset_dev`].
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub struct CosetScalePlan(cuda_backend::CosetScaleDev);
 
 /// Device-resident buffer of `Fr` coefficients returned by [`cuda_interp_coset_dev`] and
 /// consumed by [`cuda_fr_quotient_dev`].
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub struct DeviceFrBuf(cuda_backend::DeviceFrBuf);
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn fr_words(a: &[ark_bn254::Fr]) -> &[u64] {
     const _: () = assert!(size_of::<ark_bn254::Fr>() == 32 && align_of::<ark_bn254::Fr>() == 8);
     // SAFETY: `ark_bn254::Fr` has size 32, align 8, and its only non-ZST field is `BigInt<4>`
@@ -851,7 +851,7 @@ fn fr_words(a: &[ark_bn254::Fr]) -> &[u64] {
 /// root polynomial of node `p`, bit-reversed within the block and scaled by `1/n`.
 /// `tw[j] = w^j`, `twi[j] = w^-j` for `j < k/2`, with `w` the order-`k` root used for the NTTs.
 /// `tables` is `[mat, hl, hr, tw, twi]`.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_interp_plan(
     ctx: &GpuContext,
     k: usize,
@@ -866,7 +866,7 @@ pub fn cuda_interp_plan(
 /// Interpolates `u` slices at once: on entry `vals[t*u + s]` is the weight of point `t` in
 /// slice `s`, on success it is coefficient `t` of that slice's polynomial. Returns `None`,
 /// leaving `vals` untouched, if the device cannot run it.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_interp(
     ctx: &GpuContext,
     plan: &InterpPlan,
@@ -880,7 +880,7 @@ pub fn cuda_interp(
 }
 
 /// Uploads reusable tables for batched size-`u` inverse DFT + `u^-1 * delta_inv^j` scaling.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_coset_scale_plan(
     ctx: &GpuContext,
     u: usize,
@@ -932,7 +932,7 @@ pub fn cuda_coset_scale_plan(
 /// Runs the per-row size-`u` inverse DFT + `u^-1 * delta_inv^j` scaling and batched
 /// interpolation on the device, keeping the resulting polynomial coefficients on the device
 /// and optionally downloading them to the host.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_interp_coset_dev(
     ctx: &GpuContext,
     plan: &InterpPlan,
@@ -956,7 +956,7 @@ pub fn cuda_interp_coset_dev(
 
 /// Computes both weighted Lagrange interpolants `sum_i w[i] * prod_{j != i} (X - xs[j])` for
 /// `wa` and `wb` in one batched device pass. Returns `None` if the device cannot run it.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_interp_pair(
     ctx: &GpuContext,
     xs: &[ark_bn254::Fr],
@@ -1018,7 +1018,7 @@ pub fn cuda_interp_pair(
 /// CUDA in-place NTT over the BN254 scalar field: `a[i] <- sum_j a[j] * omega^(i*j)` in natural
 /// order. `a.len()` must be a power of two and `omega` a root of unity of that order. Returns
 /// `None`, leaving `a` untouched, if the device cannot run it.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 pub fn cuda_fr_ntt(ctx: &GpuContext, a: &mut [ark_bn254::Fr], omega: ark_bn254::Fr) -> Option<()> {
     use ark_bn254::Fr;
     use ark_ff::Field;
@@ -1054,7 +1054,7 @@ pub fn cuda_fr_ntt(ctx: &GpuContext, a: &mut [ark_bn254::Fr], omega: ark_bn254::
 /// Returns the `n` coefficients of `ho`, whether `z` has a root on the first coset, and
 /// whether `ax * bx - z0 * r != ho * z` somewhere on the second. `None` when the device
 /// declines.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[allow(clippy::type_complexity)]
 fn cuda_fr_quotient_inner(
     ctx: &GpuContext,
@@ -1117,7 +1117,7 @@ fn cuda_fr_quotient_inner(
     Some((ho, z_zero, nonzero))
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[allow(clippy::type_complexity)]
 pub fn cuda_fr_quotient(
     ctx: &GpuContext,
@@ -1139,7 +1139,7 @@ pub fn cuda_fr_quotient(
 
 /// [`cuda_fr_quotient`] taking `[p1a, p1b, r]` directly from device-resident buffers
 /// produced by [`cuda_interp_coset_dev`] and `[p0a, p0b, z0, z]` from the host.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[allow(clippy::type_complexity)]
 pub fn cuda_fr_quotient_dev(
     ctx: &GpuContext,

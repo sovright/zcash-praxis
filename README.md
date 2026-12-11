@@ -169,7 +169,7 @@ cargo run --release --bin zcash-praxis -- prod-e2e --tier medium --compact --ct-
 
 On macOS use `--features gpu` for Metal. On other platforms use `--features cuda` for NVIDIA with the CUDA driver and NVRTC available at runtime. For example, run `cargo run --release -p praxis-cli --features cuda -- prod-e2e --tier small --compact --hash-ct`. The terminal report names the initialized backend. Individual operations can still fall back to CPU.
 
-For AMD on Linux use `--features hip` with ROCm's `libamdhip64` and `libhiprtc`. HIP shares the CUDA kernels and selects the AMD runtime at compile time, even when both features are enabled. The same test and debug variables apply. Use `PRAXIS_REQUIRE_CUDA=1 cargo test --release -p ark-bn254-metal --features hip` to require a working AMD device.
+For AMD on Linux use `--features hip` with ROCm's `libamdhip64` and `libhiprtc`. HIP shares the kernels with CUDA. A HIP-only build omits the NVIDIA `cudarc` bindings. If both features are enabled, HIP takes precedence. The same test and debug variables apply. Use `PRAXIS_REQUIRE_CUDA=1 cargo test --release -p ark-bn254-metal --features hip` to require a working AMD device.
 
 Set `PRAXIS_DISABLE_GPU=1` to compare against the CPU path or `PRAXIS_CUDA_DEBUG=1` to diagnose initialization. On a GPU runner use `PRAXIS_REQUIRE_CUDA=1 cargo test --release -p ark-bn254-metal --features cuda` to fail device tests if the backend cannot initialize.
 

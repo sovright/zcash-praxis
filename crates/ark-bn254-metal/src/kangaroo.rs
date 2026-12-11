@@ -9,7 +9,7 @@ use ark_ec::pairing::PairingOutput;
 use ark_ff::{One, Zero};
 
 use super::GpuBackend;
-#[cfg(any(target_os = "macos", all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
 use super::fq_mont::{
     GpuFq12, GpuKangarooDp, GpuKangarooJump, GpuKangarooParams, GpuKangarooWalker,
 };
@@ -66,7 +66,7 @@ impl Hash for DpKey {
     }
 }
 
-#[cfg(any(target_os = "macos", all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
 fn parallel_kangaroo_layout(w: u128, num_threads: usize) -> (usize, u128, u128) {
     let half_threads = (num_threads / 2).max(1);
     let sqrt_w = (w as f64).sqrt().max(4.0);
@@ -346,20 +346,20 @@ pub fn find_t_kangaroo_parallel(
         return find_t_bsgs(target, base, max_abs as u64);
     }
 
-    #[cfg(any(target_os = "macos", all(feature = "cuda", not(target_os = "macos"))))]
+    #[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
     if let GpuBackend::Device(ctx) = backend
         && let Some(res) = try_gpu_kangaroo(ctx, target, base, max_abs, step_factor)
     {
         return res;
     }
 
-    #[cfg(not(any(target_os = "macos", all(feature = "cuda", not(target_os = "macos")))))]
+    #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "hip")))]
     let _ = backend;
 
     find_t_kangaroo_cpu_fallback(target, base, max_abs, step_factor)
 }
 
-#[cfg(any(target_os = "macos", all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
 fn try_gpu_kangaroo(
     ctx: &super::GpuContext,
     target: &PairingOutput<Bn254>,
@@ -594,7 +594,7 @@ fn try_gpu_kangaroo(
     Some(None)
 }
 
-#[cfg(all(test, feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(test, any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 mod cuda_tests {
     use super::*;
     use ark_bn254::{Fr, G1Affine, G2Affine};

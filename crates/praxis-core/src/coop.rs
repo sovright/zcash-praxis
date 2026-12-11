@@ -7,7 +7,10 @@
 //! waits; on any other thread they are the ordinary blocking calls.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-#[cfg(any(test, all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(any(
+    test,
+    all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))
+))]
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::ScopedJoinHandle;
@@ -85,7 +88,10 @@ pub(crate) fn send<T>(tx: &SyncSender<T>, value: T) -> Result<(), T> {
 }
 
 /// `Receiver::recv`; `None` when the sender is gone.
-#[cfg(any(test, all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(any(
+    test,
+    all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))
+))]
 pub(crate) fn recv<T>(rx: &Receiver<T>) -> Option<T> {
     if !on_pool_thread() {
         return rx.recv().ok();

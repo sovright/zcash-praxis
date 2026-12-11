@@ -23,7 +23,7 @@ rayon = "1.10"
 cuda = ["dep:cudarc"]
 # AMD backend via HIP and its run-time compiler (ROCm); libamdhip64/libhiprtc are loaded at
 # run time (CPU fallback if absent). Runs the same kernels as `cuda`, in its place.
-hip = ["cuda", "dep:libloading"]
+hip = ["dep:libloading"]
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 libloading = { version = "0.9", optional = true }

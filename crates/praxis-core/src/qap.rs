@@ -741,23 +741,23 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         let gate_dev = gate_interp_dev(&delta_u, &coset_weights, u);
         let coset_dev = gate_coset_dev(u, self.points.mu, &delta_inv);
 
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let mut dev_polys: Option<[crate::gpu::DeviceFrBuf; 3]> = None;
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let mut deferred_p1: Option<(Vec<F>, Vec<F>)> = None;
 
         let (r, mut p1a, mut p1b) = {
-            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
             let dev_res = if let (Some(gdev), Some(cdev)) = (gate_dev.as_ref(), coset_dev.as_ref())
             {
                 interp_gate_cosets_resident(gdev, cdev, &r_vals, &p1a_vals, &p1b_vals)
             } else {
                 None
             };
-            #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+            #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
             let dev_res: Option<(DensePolynomial<F>, ())> = None;
 
-            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
             if let Some((r_poly, d_r, d_p1a, d_p1b)) = dev_res {
                 if r_poly.coeffs.len() > n_gate_pts {
                     return Err(PraxisError::DecryptionError(
@@ -821,7 +821,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
                 );
                 (r, p1a, p1b)
             }
-            #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+            #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
             {
                 let _ = (dev_res, coset_dev);
                 let r = interpolate_on_gate_cosets(
@@ -870,7 +870,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             }
         };
         drop(delta_u);
-        #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+        #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
         {
             drop(coset_plan);
             drop(delta_inv);
@@ -951,7 +951,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         let s_dev = crate::prof::span("dec.quot.s5_quotient");
         let dev = match (&domain_m, &cosets) {
             (Some(domain_m), Some((offset1, _, offset2, _))) => {
-                #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+                #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
                 let res = if let Some([d_p1a, d_p1b, d_r]) = dev_polys.as_ref() {
                     quotient_dev_resident(
                         domain_m,
@@ -976,7 +976,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
                         (*offset1, *offset2),
                     )
                 };
-                #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+                #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
                 let res = quotient_dev(
                     domain_m,
                     [
@@ -995,11 +995,11 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             }
             _ => None,
         };
-        #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         drop(dev_polys);
         drop(s_dev);
         let ho = if let Some((mut ho, z_zero, nonzero)) = dev {
-            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
             {
                 drop(deferred_p1);
                 drop(coset_plan);
@@ -1018,7 +1018,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             ho.truncate(d_deg);
             DensePolynomial::from_coefficients_vec(ho)
         } else {
-            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+            #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
             {
                 if let Some((p1a_vals, p1b_vals)) = deferred_p1.take() {
                     p1a = interpolate_on_gate_cosets(
@@ -1235,7 +1235,7 @@ fn interpolate_pair<F: FftField>(
     if xs.is_empty() {
         return (DensePolynomial::zero(), DensePolynomial::zero());
     }
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if std::any::TypeId::of::<F>() == std::any::TypeId::of::<Fr>()
         && xs.len() >= 1024
         && let Some(ctx) = crate::gpu::GpuContext::global()
@@ -2208,14 +2208,14 @@ fn multipoint_eval<F: FftField>(poly: &DensePolynomial<F>, xs: &[F]) -> Vec<F> {
     tree.multipoint_eval(poly)
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 type GateInterpDev = crate::gpu::InterpPlan;
-#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
 type GateInterpDev = ();
 
 /// Device tables for interpolating many weight vectors on `xs` at once: a balanced subproduct
 /// tree with 16-slot leaves, the barycentric `weights` folded into the leaf matrices.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn gate_interp_dev<F: FftField>(xs: &[F], weights: &[F], u: usize) -> Option<GateInterpDev> {
     use std::any::TypeId;
     let g = xs.len();
@@ -2314,17 +2314,17 @@ fn gate_interp_dev<F: FftField>(xs: &[F], weights: &[F], u: usize) -> Option<Gat
     )
 }
 
-#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
 fn gate_interp_dev<F: FftField>(_xs: &[F], _weights: &[F], _u: usize) -> Option<GateInterpDev> {
     None
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 type GateCosetDev = crate::gpu::CosetScalePlan;
-#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
 type GateCosetDev = ();
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn gate_coset_dev<F: FftField>(u: usize, mu: F, delta_inv: &[F]) -> Option<GateCosetDev> {
     use std::any::TypeId;
     if TypeId::of::<F>() != TypeId::of::<Fr>()
@@ -2344,12 +2344,12 @@ fn gate_coset_dev<F: FftField>(u: usize, mu: F, delta_inv: &[F]) -> Option<GateC
     }
 }
 
-#[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+#[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
 fn gate_coset_dev<F: FftField>(_u: usize, _mu: F, _delta_inv: &[F]) -> Option<GateCosetDev> {
     None
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 #[allow(clippy::type_complexity)]
 fn interp_gate_cosets_resident<F: FftField>(
     plan: &GateInterpDev,
@@ -2428,7 +2428,7 @@ fn interpolate_on_gate_cosets<F: FftField>(
         }
     });
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if let (Some(dev), Some(ctx)) = (dev, crate::gpu::GpuContext::global()) {
         // SAFETY: a plan only exists when `F` is `Fr` (see `gate_interp_dev`).
         let raw =
@@ -2437,7 +2437,7 @@ fn interpolate_on_gate_cosets<F: FftField>(
             return DensePolynomial::from_coefficients_vec(vals);
         }
     }
-    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
     let _ = dev;
 
     let slice_polys: Vec<Vec<F>> = (0..u)
@@ -2788,7 +2788,7 @@ pub fn poly_div_rem<F: FftField>(
 }
 
 /// Multiplies `v[i]` by `c * g^i`.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn scale_by_powers<F: Field>(v: &mut [F], c: F, g: F) {
     const CHUNK: usize = 1 << 12;
     v.par_chunks_mut(CHUNK).enumerate().for_each(|(k, chunk)| {
@@ -2802,7 +2802,7 @@ fn scale_by_powers<F: Field>(v: &mut [F], c: F, g: F) {
 
 /// Runs a large BN254 radix-2 NTT on the CUDA device. Returns `false`, leaving `v` untouched,
 /// when the field, domain or device does not qualify.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn cuda_ntt<F: FftField>(
     domain: &GeneralEvaluationDomain<F>,
     v: &mut Vec<F>,
@@ -2852,11 +2852,11 @@ fn cuda_ntt<F: FftField>(
 
 /// Domain for a product with `len` coefficients when it is large enough for the device NTT.
 #[cfg_attr(
-    not(all(feature = "cuda", not(target_os = "macos"))),
+    not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))),
     allow(unused_variables)
 )]
 fn gpu_mul_domain<F: FftField>(len: usize) -> Option<GeneralEvaluationDomain<F>> {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if len >= CUDA_NTT_MIN && std::any::TypeId::of::<F>() == std::any::TypeId::of::<Fr>() {
         return GeneralEvaluationDomain::<F>::new(len);
     }
@@ -2868,7 +2868,7 @@ fn gpu_mul_domain<F: FftField>(len: usize) -> Option<GeneralEvaluationDomain<F>>
 /// `bx = z0 * p1b + P_delta(X^U) * p0b`, from the cosets `offsets.0` and `offsets.1` of
 /// `domain` (see `cuda_fr_quotient`). `None` when the field, domain or device does not
 /// qualify.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 fn quotient_dev_resident<F: FftField>(
     domain: &GeneralEvaluationDomain<F>,
     dev_polys: [&crate::gpu::DeviceFrBuf; 3],
@@ -2910,7 +2910,7 @@ fn quotient_dev_resident<F: FftField>(
 }
 
 #[cfg_attr(
-    not(all(feature = "cuda", not(target_os = "macos"))),
+    not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))),
     allow(unused_variables)
 )]
 fn quotient_dev<F: FftField>(
@@ -2919,7 +2919,7 @@ fn quotient_dev<F: FftField>(
     (p_delta, u): (&DensePolynomial<F>, usize),
     offsets: (F, F),
 ) -> Option<(Vec<F>, bool, bool)> {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     {
         use std::any::TypeId;
         if TypeId::of::<F>() != TypeId::of::<Fr>()
@@ -2953,17 +2953,17 @@ fn quotient_dev<F: FftField>(
             Some((ho, z_zero, nonzero))
         }
     }
-    #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
+    #[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
     None
 }
 
 /// Smallest transform worth a device round-trip.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const CUDA_NTT_MIN: usize = 1 << 13;
 
 /// `domain.fft_in_place(v)`, on the CUDA device when available.
 fn coset_fft<F: FftField>(domain: &GeneralEvaluationDomain<F>, v: &mut Vec<F>) {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if cuda_ntt(domain, v, false) {
         return;
     }
@@ -2972,7 +2972,7 @@ fn coset_fft<F: FftField>(domain: &GeneralEvaluationDomain<F>, v: &mut Vec<F>) {
 
 /// `domain.ifft_in_place(v)`, on the CUDA device when available.
 fn coset_ifft<F: FftField>(domain: &GeneralEvaluationDomain<F>, v: &mut Vec<F>) {
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if cuda_ntt(domain, v, true) {
         return;
     }
@@ -2986,7 +2986,7 @@ mod tests {
     use ark_ff::One;
     use std::time::Instant;
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn cuda_ntt_matches_cpu() {
         use ark_ff::UniformRand;
@@ -3485,7 +3485,7 @@ mod tests {
         ));
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn device_quotient_matches_cpu() {
         use ark_ff::UniformRand;
@@ -3583,7 +3583,7 @@ mod tests {
         assert!(run(&z0, &r, &z).1);
     }
 
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn device_gate_interpolation_matches_cpu() {
         use ark_ff::UniformRand;

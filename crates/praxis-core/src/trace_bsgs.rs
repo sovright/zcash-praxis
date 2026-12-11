@@ -27,10 +27,10 @@ const WINDOW: usize = 12;
 /// Values per walker and batch on the CPU.
 const CHAIN: usize = 682 * WINDOW;
 /// Values per walker and launch on a device.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEVICE_CHAIN: usize = 85 * WINDOW;
 /// Most walkers in a device launch.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 const DEVICE_WALKERS: usize = 1 << 14;
 /// Bytes per table slot.
 const SLOT_BYTES: u64 = 8;
@@ -456,7 +456,7 @@ impl Engine for CpuEngine {
 
 /// Chains on a device, which also keeps the table: the host only checks the few values a
 /// giant batch finds in it.
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 struct CudaEngine {
     ctx: &'static crate::gpu::GpuContext,
     sess: Option<crate::gpu::TraceSession>,
@@ -465,7 +465,7 @@ struct CudaEngine {
     raw: Vec<u64>,
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 impl CudaEngine {
     fn new(ctx: &'static crate::gpu::GpuContext, walkers: usize, steps: usize) -> Self {
         Self {
@@ -478,7 +478,7 @@ impl CudaEngine {
     }
 }
 
-#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 impl Engine for CudaEngine {
     fn shape(&self) -> (usize, usize) {
         (self.walkers, self.steps)
@@ -552,7 +552,7 @@ pub(crate) fn find_t(
     let m_target = m_ideal.min(m_cap) as usize;
 
     // A device keeps the table in its own memory, as far as that has room for the budget.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     if m_target >= 1 << 20
         && let Some(ctx) = crate::gpu::GpuContext::global()
     {
@@ -667,7 +667,7 @@ mod tests {
 
     /// A search on the device, with shapes small enough to run several batches of both
     /// passes, finds what the same search on the CPU does.
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
     fn cuda_search_matches_cpu_search() {
         let Some(ctx) = crate::gpu::GpuContext::global() else {

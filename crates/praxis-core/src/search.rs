@@ -323,8 +323,11 @@ where
     find_t_kangaroo_parallel_staged::<B>(target, base, max_abs, num_threads, step_factor, false)
 }
 
-/// Whether the device Kangaroo of this build is the CUDA one.
-const CUDA_KANGAROO: bool = cfg!(all(feature = "cuda", not(target_os = "macos")));
+/// Whether this build uses the shared CUDA/HIP Kangaroo kernels.
+const CUDA_KANGAROO: bool = cfg!(all(
+    any(feature = "cuda", feature = "hip"),
+    not(target_os = "macos")
+));
 
 /// `last_stage` marks the search after which nothing else is tried.
 fn find_t_kangaroo_parallel_staged<B: BilinearGroups>(
