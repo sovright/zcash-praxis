@@ -330,7 +330,20 @@ pub fn cuda_fixed_base(
     g2: bool,
     out: &mut Vec<u64>,
 ) -> Option<()> {
-    ctx.cuda.comb_compressed(scalars, g2, out)
+    ctx.cuda.comb_compressed(scalars, g2, false, out)
+}
+
+/// Like [`cuda_fixed_base`], with ZCPX v5 Koshelev encoding. G1 takes whole
+/// triples, G2 takes individual points. Returns `None` on an exceptional comb
+/// addition or device failure so the caller can retry the batch on the CPU.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+pub fn cuda_fixed_base_koshelev(
+    ctx: &GpuContext,
+    scalars: &[u64],
+    g2: bool,
+    out: &mut Vec<u64>,
+) -> Option<()> {
+    ctx.cuda.comb_compressed(scalars, g2, true, out)
 }
 
 /// Group sums of a device row fold: `None` for a group with a strip the device rejected.

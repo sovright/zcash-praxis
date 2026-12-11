@@ -203,6 +203,41 @@ __device__ __forceinline__ U256 block_batch_inv(U256 val, bool ok, const U256 *c
     return s_dm[tid];
 }
 
+// The encoder uses these same denominators to select the standard fallback whenever
+// the sixth-root decoder would have to invert zero.
+__device__ __forceinline__ U256 kosh_g1_den(U256 u2, U256 u3, U256 s, const U256 *consts,
+                                             U256 &d, U256 &nv, U256 &rn, U256 &m) {
+    U256 one = consts[8];
+    U256 b_val = fq_sub(fq_mul(fq_sqr(u2), u2), one);
+    U256 a_val = fq_sub(fq_mul(fq_sqr(u3), u3), one);
+    U256 s2 = fq_sqr(s);
+    d = fq_sub(a_val, fq_mul(s2, b_val));
+    nv = fq_sub(fq_mul(fq_sub(fq_dbl(s), s2), b_val), a_val);
+    U256 t = fq_mul(fq_mul(s, fq_sub(one, s)), fq_sub(fq_mul(s, b_val), a_val));
+    rn = fq_dbl(fq_dbl(t));
+    U256 d2 = fq_sqr(d);
+    m = fq_mul(fq_sqr(rn), fq_sub(d2, rn));
+    return fq_mul(d, m);
+}
+
+__device__ __forceinline__ U256 kosh_g2_den(U256 alpha, U256 beta, const U256 *consts,
+                                             U256 &a1, U256 &b1, U256 &m) {
+    U256 one = consts[8];
+    U256 three = consts[0];
+    U256 omb2 = fq_sub(one, fq_sqr(beta));
+    U256 a0 = fq_sub(fq_mul9(omb2), fq_dbl(beta));
+    a1 = fq_add(omb2, fq_dbl(fq_mul9(beta)));
+    U256 a2 = fq_sqr(alpha);
+    U256 c0 = fq_sub(one, fq_add(fq_dbl(a2), a2));
+    U256 c1 = fq_mul(alpha, fq_sub(three, a2));
+    U256 b0 = fq_sub(fq_mul9(c0), c1);
+    b1 = fq_add(c0, fq_mul9(c1));
+    U256 diff = fq_sub(fq_mul(a0, b1), fq_mul(a1, b0));
+    U256 b1_3 = fq_mul(fq_sqr(b1), b1);
+    m = fq_mul(fq_mul(fq_sqr(a1), diff), b1_3);
+    return fq_mul(b1, m);
+}
+
 // Launch with blockDim.x == 128. Decompresses `n_rec` 96-byte Koshelev G1 triples into
 // `3 * n_rec` affine Montgomery points; non-Koshelev/invalid triples get status = 1.
 extern "C" __global__ void g1_koshelev_decompress(const U256 *recs, const U256 *consts,
@@ -235,17 +270,7 @@ extern "C" __global__ void g1_koshelev_decompress(const U256 *recs, const U256 *
             && from_slot(w0, consts, &u2)
             && from_slot(w1, consts, &u3)
             && from_slot(w2, consts, &s)) {
-            U256 one = consts[8];
-            U256 b_val = fq_sub(fq_mul(fq_sqr(u2), u2), one);
-            U256 a_val = fq_sub(fq_mul(fq_sqr(u3), u3), one);
-            U256 s2 = fq_sqr(s);
-            d = fq_sub(a_val, fq_mul(s2, b_val));
-            nv = fq_sub(fq_mul(fq_sub(fq_dbl(s), s2), b_val), a_val);
-            U256 t = fq_mul(fq_mul(s, fq_sub(one, s)), fq_sub(fq_mul(s, b_val), a_val));
-            rn = fq_dbl(fq_dbl(t));
-            U256 d2 = fq_sqr(d);
-            m = fq_mul(fq_sqr(rn), fq_sub(d2, rn));
-            dm = fq_mul(d, m);
+            dm = kosh_g1_den(u2, u3, s, consts, d, nv, rn, m);
             ok = !is_zero(dm);
         }
     }
@@ -309,20 +334,7 @@ extern "C" __global__ void g2_koshelev_decompress(const Fq2 *slots, const U256 *
         if ((f0 & 2ull) != 0ull && k < 6u
             && from_slot(w.c0, consts, &alpha)
             && from_slot(w.c1, consts, &beta)) {
-            U256 one = consts[8];
-            U256 three = consts[0];
-            U256 omb2 = fq_sub(one, fq_sqr(beta));
-            U256 a0 = fq_sub(fq_mul9(omb2), fq_dbl(beta));
-            a1 = fq_add(omb2, fq_dbl(fq_mul9(beta)));
-            U256 a2 = fq_sqr(alpha);
-            U256 c0 = fq_sub(one, fq_add(fq_dbl(a2), a2));
-            U256 c1 = fq_mul(alpha, fq_sub(three, a2));
-            U256 b0 = fq_sub(fq_mul9(c0), c1);
-            b1 = fq_add(c0, fq_mul9(c1));
-            U256 diff = fq_sub(fq_mul(a0, b1), fq_mul(a1, b0));
-            U256 b1_3 = fq_mul(fq_sqr(b1), b1);
-            m = fq_mul(fq_mul(fq_sqr(a1), diff), b1_3);
-            d = fq_mul(b1, m);
+            d = kosh_g2_den(alpha, beta, consts, a1, b1, m);
             ok = !is_zero(d);
         }
     }

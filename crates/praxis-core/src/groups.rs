@@ -264,9 +264,28 @@ pub(crate) struct CombBatch {
     pub(crate) exps: Vec<Fr>,
     /// Four limbs per exponent, as the device takes them.
     scalars: Vec<u64>,
-    /// The device's compressed encoding of every `exps[i] * G` once it has run (see
-    /// [`enc_from_raw`]); empty if it failed, in which case the batch is encoded on the CPU.
+    /// Compressed slots or v5 records, empty on device failure for a CPU retry.
     pub(crate) raw: Vec<u64>,
+}
+
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+impl CombBatch {
+    /// The device has already resolved fallback records and checked the final
+    /// flags. In v5, flags inside a record are data, not per-point status bits.
+    pub(crate) fn koshelev_into(
+        &self,
+        out: &mut Vec<u8>,
+        retry: impl FnOnce(&[Fr], &mut Vec<u8>) -> Result<(), SerializationError>,
+    ) -> Result<(), SerializationError> {
+        if self.raw.is_empty() {
+            return retry(&self.exps, out);
+        }
+        out.resize(self.raw.len() * 8, 0);
+        for (bytes, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(&self.raw) {
+            *bytes = w.to_le_bytes();
+        }
+        Ok(())
+    }
 }
 
 /// Background CUDA fixed-base worker: batches are submitted and collected in FIFO order, so
@@ -283,7 +302,7 @@ pub(crate) struct CudaEncPipe {
 #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
 impl CudaEncPipe {
     /// A worker for the G1 comb, or the G2 comb if `g2`.
-    pub(crate) fn new(g2: bool) -> Option<Self> {
+    pub(crate) fn new(g2: bool, koshelev: bool) -> Option<Self> {
         let ctx = crate::gpu::GpuContext::global()?;
         let (tx, job_rx) = std::sync::mpsc::sync_channel::<CombBatch>(1);
         let (res_tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -299,7 +318,11 @@ impl CudaEncPipe {
                     // Whatever happens on the device, the batch goes back to the caller.
                     let CombBatch { scalars, raw, .. } = &mut batch;
                     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::gpu::cuda_fixed_base(ctx, scalars, g2, raw)
+                        if koshelev {
+                            crate::gpu::cuda_fixed_base_koshelev(ctx, scalars, g2, raw)
+                        } else {
+                            crate::gpu::cuda_fixed_base(ctx, scalars, g2, raw)
+                        }
                     }));
                     if !matches!(done, Ok(Some(()))) {
                         batch.raw.clear();

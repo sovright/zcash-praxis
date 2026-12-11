@@ -49,11 +49,14 @@ __device__ __forceinline__ Fq2 encode(Fq2 x, Fq2 y, U256 half) {
 __device__ __forceinline__ U256 flagged(U256, u64 f) { U256 o = {}; o.l[3] = f; return o; }
 __device__ __forceinline__ Fq2 flagged(Fq2, u64 f) { Fq2 o = {}; o.c1.l[3] = f; return o; }
 
+// For v5, write affine x/y in place for the record kernel. Preserve the original z to
+// distinguish finite points from infinity and exceptional additions.
 // Each thread normalizes ENC_K consecutive points with one shared inversion. A point with
 // z == 0 is infinity when its x is zero too and is left to the host otherwise (see `comb_one`).
 template <class F>
 __device__ __forceinline__ void compress_chunk(const Jac<F> *in, const F *one_p,
-                                               const U256 *consts, F *out, u32 n) {
+                                               const U256 *consts, F *out, u32 n,
+                                               Jac<F> *normalized = nullptr) {
     u32 lo = (blockIdx.x * blockDim.x + threadIdx.x) * ENC_K;
     if (lo >= n) return;
     u32 cnt = n - lo < ENC_K ? n - lo : ENC_K;
@@ -69,13 +72,20 @@ __device__ __forceinline__ void compress_chunk(const Jac<F> *in, const F *one_p,
     for (int i = (int)cnt - 1; i >= 0; --i) {
         Jac<F> p = in[lo + i];
         if (is_zero(p.z)) {
-            out[lo + i] = flagged(p.x, is_zero(p.x) ? ENC_INF : (ENC_NEG | ENC_INF));
+            if (!normalized) out[lo + i] = flagged(p.x, is_zero(p.x) ? ENC_INF : (ENC_NEG | ENC_INF));
             continue;
         }
         F zi = i ? fmul(inv, pre[i - 1]) : inv;
         inv = fmul(inv, p.z);
         F z2 = fsqr(zi);
-        out[lo + i] = encode(fmul(p.x, z2), fmul(fmul(p.y, z2), zi), half);
+        F x = fmul(p.x, z2);
+        F y = fmul(fmul(p.y, z2), zi);
+        if (normalized) {
+            normalized[lo + i].x = x;
+            normalized[lo + i].y = y;
+        } else {
+            out[lo + i] = encode(x, y, half);
+        }
     }
 }
 
@@ -87,6 +97,17 @@ extern "C" __global__ void compress_g1(const Jac<U256> *in, const U256 *one_p, c
 extern "C" __global__ void compress_g2(const Jac<Fq2> *in, const Fq2 *one_p, const U256 *consts,
                                        Fq2 *out, u32 n) {
     compress_chunk<Fq2>(in, one_p, consts, out, n);
+}
+
+// Separate entry points keep v1/v3 compression free of a run-time format branch.
+extern "C" __global__ void normalize_g1(Jac<U256> *pts, const U256 *one_p,
+                                        const U256 *consts, u32 n) {
+    compress_chunk<U256>(pts, one_p, consts, nullptr, n, pts);
+}
+
+extern "C" __global__ void normalize_g2(Jac<Fq2> *pts, const Fq2 *one_p,
+                                        const U256 *consts, u32 n) {
+    compress_chunk<Fq2>(pts, one_p, consts, nullptr, n, pts);
 }
 
 // ---- Fixed-base comb tables, built on the device ----

@@ -754,6 +754,8 @@ struct G1BatchWriter<'a, W: Write> {
     proj: Vec<G1Projective>,
     z: Vec<ark_bn254::Fq>,
     out: Vec<u8>,
+    /// Up to two standard points after the oldest queued v5 batch.
+    tail: Vec<u8>,
     koshelev: bool,
     memory: MemoryPreset,
     #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
@@ -761,21 +763,9 @@ struct G1BatchWriter<'a, W: Write> {
 }
 
 impl<'a, W: Write> G1BatchWriter<'a, W> {
-    /// Writes ZCPX v5 Koshelev triples instead of plain compressed points.
-    fn with_koshelev(mut self, koshelev: bool) -> Self {
-        self.koshelev = koshelev;
+    fn with_koshelev(w: &'a mut W, memory: MemoryPreset, koshelev: bool) -> Self {
         #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
-        if koshelev {
-            // Triples are built from affine points on the host.
-            self.pipe = None;
-            self.chunk = G1_ENC_CHUNK_ELEMS;
-        }
-        self
-    }
-
-    fn new(w: &'a mut W, memory: MemoryPreset) -> Self {
-        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
-        let pipe = crate::groups::CudaEncPipe::new(false);
+        let pipe = crate::groups::CudaEncPipe::new(false, koshelev);
         #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let chunk = if pipe.is_some() {
             G1_ENC_DEVICE_CHUNK_ELEMS
@@ -792,17 +782,16 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
             proj: Vec::new(),
             z: Vec::new(),
             out: Vec::new(),
-            koshelev: false,
+            tail: Vec::new(),
+            koshelev,
             #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
             pipe,
         }
     }
 
-    /// Encode and write every buffered scalar, in order. In Koshelev mode the largest
-    /// multiple of 3 goes out as 96-byte triples and the 0..2 remainder is kept until
-    /// `flush_section()`.
+    /// Finish the final section and drain the device queue before switching to G2.
     fn flush(&mut self) -> Result<()> {
-        self.flush_chunk()?;
+        self.finish_section()?;
         #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         while self.collect_one()? {}
         Ok(())
@@ -822,7 +811,11 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
             .ok_or_else(|| PraxisError::EncryptionError("G1 CUDA encode worker stopped".into()))?;
         {
             let _s = prof::span("enc.g1.fixed_base_encode");
-            if batch.raw.is_empty() {
+            if self.koshelev {
+                batch.koshelev_into(&mut self.out, |exps, out| {
+                    crate::koshelev::batch_enc1_koshelev_into_with(exps, out, self.memory)
+                })
+            } else if batch.raw.is_empty() {
                 Bn254Groups::batch_enc1_compressed_into_cpu(
                     &batch.exps,
                     &mut self.proj,
@@ -840,6 +833,7 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         self.w
             .write_all(&self.out)
             .map_err(|e| PraxisError::EncryptionError(format!("G1 write failed: {e}")))?;
+        self.write_tail()?;
         Ok(true)
     }
 
@@ -847,18 +841,27 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         if self.exps.is_empty() {
             return Ok(());
         }
-        if self.koshelev {
-            return self.flush_triples();
-        }
         #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         if let Some(pipe) = self.pipe.as_mut() {
-            if self.exps.len() >= PAR_FOLD_THRESHOLD && pipe.submit(&mut self.exps) {
-                if pipe.inflight() >= 2 {
-                    self.collect_one()?;
+            // A v5 triple cannot straddle device jobs. Keep its first one or
+            // two scalars in the writer until the next chunk or section end.
+            let n = self.exps.len();
+            let ready = if self.koshelev { n - n % 3 } else { n };
+            if ready >= PAR_FOLD_THRESHOLD {
+                let tail = self.exps.split_off(ready);
+                let queued = pipe.submit(&mut self.exps);
+                self.exps.extend_from_slice(&tail);
+                if queued {
+                    if pipe.inflight() >= 2 {
+                        self.collect_one()?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             while self.collect_one()? {}
+        }
+        if self.koshelev {
+            return self.flush_triples();
         }
         {
             let _s = prof::span("enc.g1.fixed_base_encode");
@@ -880,7 +883,7 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
     }
 
     /// Koshelev mode: writes the largest multiple of 3 buffered points as 96-byte triples and
-    /// keeps the 0..2 remainder for `flush_section()`.
+    /// keeps the 0..2 remainder for `finish_section()`.
     fn flush_triples(&mut self) -> Result<()> {
         let triples_len = (self.exps.len() / 3) * 3;
         if triples_len > 0 {
@@ -902,23 +905,38 @@ impl<'a, W: Write> G1BatchWriter<'a, W> {
         Ok(())
     }
 
-    /// End of a logical `G1` section: flushes all remaining Koshelev triples plus any 0..2
-    /// standard compressed tail points.
-    fn flush_section(&mut self) -> Result<()> {
-        self.flush()?;
-        if !self.exps.is_empty() {
-            Bn254Groups::batch_enc1_compressed_into_with(
-                &self.exps,
-                &mut self.proj,
-                &mut self.z,
-                &mut self.out,
-                self.memory,
-            )
-            .map_err(|e| PraxisError::EncryptionError(format!("G1 tail serialize failed: {e}")))?;
+    /// End a v5 section without waiting for its last job. At most one job is
+    /// outstanding after flush_chunk, so its standard tail stays with the
+    /// writer until collect_one writes that job. Short CPU sections drain any
+    /// preceding job before encoding their own points.
+    fn finish_section(&mut self) -> Result<()> {
+        self.flush_chunk()?;
+        if self.exps.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(self.koshelev && self.exps.len() < 3 && self.tail.is_empty());
+        Bn254Groups::batch_enc1_compressed_into_with(
+            &self.exps,
+            &mut self.proj,
+            &mut self.z,
+            &mut self.tail,
+            self.memory,
+        )
+        .map_err(|e| PraxisError::EncryptionError(format!("G1 tail serialize failed: {e}")))?;
+        self.exps.clear();
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+        if self.pipe.as_ref().is_some_and(|p| p.inflight() != 0) {
+            return Ok(());
+        }
+        self.write_tail()
+    }
+
+    fn write_tail(&mut self) -> Result<()> {
+        if !self.tail.is_empty() {
             self.w
-                .write_all(&self.out)
+                .write_all(&self.tail)
                 .map_err(|e| PraxisError::EncryptionError(format!("G1 tail write failed: {e}")))?;
-            self.exps.clear();
+            self.tail.clear();
         }
         Ok(())
     }
@@ -986,13 +1004,8 @@ struct G2BatchWriter<'a, W: Write> {
 
 impl<'a, W: Write> G2BatchWriter<'a, W> {
     fn with_koshelev(w: &'a mut W, memory: MemoryPreset, koshelev: bool) -> Self {
-        // Koshelev records are built from affine points on the host.
         #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
-        let pipe = if koshelev {
-            None
-        } else {
-            crate::groups::CudaEncPipe::new(true)
-        };
+        let pipe = crate::groups::CudaEncPipe::new(true, koshelev);
         #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
         let chunk = if pipe.is_some() {
             G2_ENC_DEVICE_CHUNK_ELEMS
@@ -1037,7 +1050,11 @@ impl<'a, W: Write> G2BatchWriter<'a, W> {
             .ok_or_else(|| PraxisError::EncryptionError("G2 CUDA encode worker stopped".into()))?;
         {
             let _s = prof::span("enc.g2.fixed_base_encode");
-            if batch.raw.is_empty() {
+            if self.koshelev {
+                batch.koshelev_into(&mut self.out, |exps, out| {
+                    crate::koshelev::batch_enc2_koshelev_into_with(exps, out, self.memory)
+                })
+            } else if batch.raw.is_empty() {
                 Bn254Groups::batch_enc2_compressed_into_cpu(
                     &batch.exps,
                     &mut self.proj,
@@ -3568,8 +3585,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     // stream's short jobs would queue behind the evaluation.
     let koshelev = rows.is_koshelev();
     let (g1_done, early_masks) = std::thread::scope(|sc| {
-        // Koshelev triples are encoded on the host, which then has no cores to spare.
-        let early = (!koshelev && can_overlap_device_work())
+        let early = can_overlap_device_work()
             .then(|| form_oracle.as_sync())
             .flatten()
             .map(|oracle| {
@@ -3777,7 +3793,7 @@ fn stream_bn254_g1<W: Write>(
     let n_cols = p.n_vars + 1;
     let s_g1 = prof::span("enc.g1");
     let s_ph = prof::span("enc.g1.L1");
-    let mut g1_writer = G1BatchWriter::new(w, memory).with_koshelev(koshelev);
+    let mut g1_writer = G1BatchWriter::with_koshelev(w, memory, koshelev);
     let y_slice = &coins.y[..n_cols];
     let sum_y: Fr = y_slice.iter().copied().sum();
     let mut tot_l1_exps = Vec::with_capacity(p.k1);
@@ -3786,7 +3802,7 @@ fn stream_bn254_g1<W: Write>(
         tot_l1_exps.push(pk1 * sum_y);
         g1_writer.push_scaled(pk1, &y_slice[..wire_cols])?;
         if koshelev {
-            g1_writer.flush_section()?;
+            g1_writer.finish_section()?;
         }
     }
     drop(s_ph);
@@ -3799,7 +3815,7 @@ fn stream_bn254_g1<W: Write>(
         tot_l2_exps.push(pk1 * l2_base.total);
         g1_writer.push_scaled(pk1, &l2_base.values)?;
         if koshelev {
-            g1_writer.flush_section()?;
+            g1_writer.finish_section()?;
         }
     }
     drop(l2_base);
@@ -3807,7 +3823,7 @@ fn stream_bn254_g1<W: Write>(
     g1_writer.extend_from_slice(&tot_l1_exps)?;
     g1_writer.extend_from_slice(&tot_l2_exps)?;
     if koshelev {
-        g1_writer.flush_section()?;
+        g1_writer.finish_section()?;
     }
     drop(s_ph);
 
@@ -3818,7 +3834,7 @@ fn stream_bn254_g1<W: Write>(
         tau_pow *= coins.s.tau;
     }
     if koshelev {
-        g1_writer.flush_section()?;
+        g1_writer.finish_section()?;
     }
     drop(s_ph);
 
@@ -3831,13 +3847,13 @@ fn stream_bn254_g1<W: Write>(
         tau_pow *= coins.s.tau;
     }
     if koshelev {
-        g1_writer.flush_section()?;
+        g1_writer.finish_section()?;
     }
     drop(s_ph);
 
     let s_ph = prof::span("enc.g1.GY");
     g1_writer.push_scaled(coins.s.zeta4, &y_slice[..wire_cols])?;
-    g1_writer.flush_section()?;
+    g1_writer.flush()?;
     drop(g1_writer);
     drop(s_ph);
     drop(s_g1);
@@ -8388,7 +8404,7 @@ mod msm_u128_tests {
 
         let mut got = Vec::new();
         {
-            let mut w = G1BatchWriter::new(&mut got, MemoryPreset::Low);
+            let mut w = G1BatchWriter::with_koshelev(&mut got, MemoryPreset::Low, false);
             assert!(w.pipe.is_some());
             w.chunk = chunk;
             w.extend_from_slice(&exps).unwrap();
@@ -8424,6 +8440,70 @@ mod msm_u128_tests {
         )
         .unwrap();
         assert!(got == want, "G2 bytes differ from the CPU encoder");
+    }
+
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+    #[test]
+    fn koshelev_writers_keep_triples_and_section_tails_in_order() {
+        use rand::{SeedableRng, rngs::StdRng};
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(!crate::groups::test_device_required(), "no device");
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0x5c0da);
+        let mut exps: Vec<Fr> = (0..3101).map(|_| Fr::rand(&mut rng)).collect();
+        exps[0] = Fr::zero();
+        exps[1024] = exps[1023];
+        exps[2047] = Fr::zero();
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        let mut buf = Vec::new();
+        {
+            let mut w = G1BatchWriter::with_koshelev(&mut got, MemoryPreset::Low, true);
+            // Cover both possible chunk remainders and all three section
+            // remainders. Follow long sections with adjacent queued rows,
+            // interrupted by a row consisting of just one standard point.
+            for (chunk, n) in [
+                (1024, 3099),
+                (1025, 3100),
+                (1024, 3101),
+                (1024, 997),
+                (1024, 998),
+                (1024, 1),
+                (1024, 999),
+                (1024, 998),
+            ] {
+                w.chunk = chunk;
+                w.extend_from_slice(&exps[..n]).unwrap();
+                if n >= chunk {
+                    assert_eq!(w.pipe.as_ref().unwrap().inflight(), 1);
+                }
+                w.finish_section().unwrap();
+                if n < chunk {
+                    assert_eq!(w.pipe.as_ref().unwrap().inflight(), usize::from(n > 1));
+                }
+                let pts = Bn254Groups::batch_enc1_affine_cpu(&exps[..n]);
+                let whole = n - n % 3;
+                crate::koshelev::compress_g1_triples_into(&pts[..whole], &mut buf).unwrap();
+                want.extend_from_slice(&buf);
+                for pt in &pts[whole..] {
+                    pt.serialize_compressed(&mut want).unwrap();
+                }
+            }
+            w.flush().unwrap();
+        }
+        assert!(got == want, "v5 G1 sections differ");
+        got.clear();
+        {
+            let mut w = G2BatchWriter::with_koshelev(&mut got, MemoryPreset::Low, true);
+            w.chunk = 1024;
+            w.extend_from_slice(&exps).unwrap();
+            assert_eq!(w.pipe.as_ref().unwrap().inflight(), 1);
+            w.flush().unwrap();
+        }
+        let pts = Bn254Groups::batch_enc2_affine_cpu(&exps);
+        crate::koshelev::compress_g2_into(&pts, &mut want).unwrap();
+        assert!(got == want, "v5 G2 records differ");
     }
 
     /// Several scalar vectors over the same points in one launch, with a repeated point and

@@ -39,7 +39,8 @@ const KANGAROO_SRC: &str = concat!(
     include_str!("cuda/enc.cu"),
     include_str!("cuda/msm.cu"),
     include_str!("cuda/ntt.cu"),
-    include_str!("cuda/fold.cu")
+    include_str!("cuda/fold.cu"),
+    include_str!("cuda/koshelev.cu")
 );
 
 /// A device table of `omega^k` for `k < n/2`, with its `(n, omega)`.
@@ -130,6 +131,10 @@ pub(crate) struct CudaBackend {
     comb_g2_fn: CudaFunction,
     compress_g1_fn: CudaFunction,
     compress_g2_fn: CudaFunction,
+    normalize_g1_fn: CudaFunction,
+    normalize_g2_fn: CudaFunction,
+    g1_koshelev_encode_fn: CudaFunction,
+    g2_koshelev_encode_fn: CudaFunction,
     table_extend_g1_fn: CudaFunction,
     table_extend_g2_fn: CudaFunction,
     table_affine_g1_fn: CudaFunction,
@@ -608,6 +613,10 @@ impl CudaBackend {
             comb_g2_fn: module.load_function("comb_g2").ok()?,
             compress_g1_fn: module.load_function("compress_g1").ok()?,
             compress_g2_fn: module.load_function("compress_g2").ok()?,
+            normalize_g1_fn: module.load_function("normalize_g1").ok()?,
+            normalize_g2_fn: module.load_function("normalize_g2").ok()?,
+            g1_koshelev_encode_fn: module.load_function("g1_koshelev_encode").ok()?,
+            g2_koshelev_encode_fn: module.load_function("g2_koshelev_encode").ok()?,
             table_extend_g1_fn: module.load_function("table_extend_g1").ok()?,
             table_extend_g2_fn: module.load_function("table_extend_g2").ok()?,
             table_affine_g1_fn: module.load_function("table_affine_g1").ok()?,
@@ -922,17 +931,21 @@ impl CudaBackend {
     /// arkworks compressed encoding of each `scalars[i] * G` as little-endian words (`4` for
     /// G1, `8` for G2). A slot with both flag bits set (the top two bits of its last word) is
     /// not an encoding: the device met an exceptional addition and the host computes that
-    /// point.
+    /// point. In Koshelev mode, retry the entire batch on an exceptional addition.
     pub(crate) fn comb_compressed(
         &self,
         scalars: &[u64],
         g2: bool,
+        koshelev: bool,
         out: &mut Vec<u64>,
     ) -> Option<()> {
         if scalars.is_empty() || !scalars.len().is_multiple_of(4) {
             return None;
         }
         let n = scalars.len() / 4;
+        if koshelev && !g2 && !n.is_multiple_of(3) {
+            return None;
+        }
         let n32 = dim(n)?;
         let words = if g2 { 8 } else { 4 };
         let out_words = n.checked_mul(words)?;
@@ -984,21 +997,60 @@ impl CudaBackend {
                 block_dim: (bd, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut l = s.launch_builder(compress);
-            l.arg(&sc.jac)
-                .arg(one)
-                .arg(&t.enc_consts)
-                .arg(&mut sc.enc)
-                .arg(&n32);
-            // SAFETY: matches `compress_g1`/`compress_g2` in cuda/enc.cu; buffers sized for
-            // `n`.
-            unsafe { l.launch(cfg) }.ok()?;
-            drop(l);
+            if koshelev {
+                let normalize = if g2 {
+                    &self.normalize_g2_fn
+                } else {
+                    &self.normalize_g1_fn
+                };
+                let mut l = s.launch_builder(normalize);
+                l.arg(&mut sc.jac).arg(one).arg(&t.enc_consts).arg(&n32);
+                // SAFETY: normalize_* updates x and y in place for n points.
+                unsafe { l.launch(cfg) }.ok()?;
+                drop(l);
+                let mut constants = lock_or_clear_opt(&self.curve_consts);
+                let consts = self.curve_consts(&mut constants)?;
+                let (encode, records) = if g2 {
+                    (&self.g2_koshelev_encode_fn, n32)
+                } else {
+                    (&self.g1_koshelev_encode_fn, n32 / 3)
+                };
+                let mut l = s.launch_builder(encode);
+                l.arg(&sc.jac).arg(consts).arg(&mut sc.enc).arg(&records);
+                // SAFETY: block_batch_inv requires 128 threads. Each record consumes
+                // three G1 points or one G2 point and fills the corresponding slots.
+                unsafe {
+                    l.launch(LaunchConfig {
+                        grid_dim: (records.div_ceil(128), 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .ok()?;
+            } else {
+                let mut l = s.launch_builder(compress);
+                l.arg(&sc.jac)
+                    .arg(one)
+                    .arg(&t.enc_consts)
+                    .arg(&mut sc.enc)
+                    .arg(&n32);
+                // SAFETY: matches compress_g1/compress_g2 in cuda/enc.cu, sized for n.
+                unsafe { l.launch(cfg) }.ok()?;
+            }
             out.resize(out_words, 0);
             s.memcpy_dtoh(&sc.enc, out.as_mut_slice()).ok()?;
             if s.synchronize().is_err() {
                 // The copy may still be writing to `out`; leaking it is the safe way out.
                 std::mem::forget(std::mem::take(out));
+                return None;
+            }
+            // Both flags on the final word are reserved in either v5 format, even
+            // for standard fallback records. Never send an exceptional result to the wire.
+            if koshelev
+                && out
+                    .chunks_exact(if g2 { 8 } else { 12 })
+                    .any(|r| r[r.len() - 1] >> 62 == 3)
+            {
                 return None;
             }
             Some(())
@@ -2633,7 +2685,8 @@ mod tests {
             |slot: &[u64]| -> Vec<u8> { slot.iter().flat_map(|w| w.to_le_bytes()).collect() };
 
         let mut raw = Vec::new();
-        dev.comb_compressed(&sc, false, &mut raw).expect("G1 comb");
+        dev.comb_compressed(&sc, false, false, &mut raw)
+            .expect("G1 comb");
         assert_eq!(raw.len(), exps.len() * 4);
         let mut redo = 0;
         for (slot, e) in raw.as_chunks::<4>().0.iter().zip(&exps) {
@@ -2650,7 +2703,8 @@ mod tests {
         }
         assert!(redo <= 2, "{redo} G1 results left to the host");
 
-        dev.comb_compressed(&sc, true, &mut raw).expect("G2 comb");
+        dev.comb_compressed(&sc, true, false, &mut raw)
+            .expect("G2 comb");
         assert_eq!(raw.len(), exps.len() * 8);
         let mut redo = 0;
         for (slot, e) in raw.as_chunks::<8>().0.iter().zip(&exps) {
@@ -2668,8 +2722,69 @@ mod tests {
         assert!(redo <= 2, "{redo} G2 results left to the host");
 
         // Malformed input never reaches the device.
-        assert!(dev.comb_compressed(&sc[..5], false, &mut raw).is_none());
-        assert!(dev.comb_compressed(&[], true, &mut raw).is_none());
+        assert!(
+            dev.comb_compressed(&sc[..5], false, false, &mut raw)
+                .is_none()
+        );
+        assert!(dev.comb_compressed(&[], true, false, &mut raw).is_none());
+    }
+
+    #[test]
+    fn koshelev_comb_matches_cpu_records() {
+        let Some(dev) = device() else { return };
+        let mut exps: Vec<_> = (0..3 * 261).map(fr).collect();
+        // Include infinity in every position, equal y, and a zero sixth-root
+        // denominator with distinct first and second points. End in a partial block.
+        for (i, triple) in [[0u64, 1, 2], [1, 0, 3], [2, 3, 0], [3, 3, 1], [3, 4, 3]]
+            .into_iter()
+            .enumerate()
+        {
+            exps[3 * i..3 * i + 3].copy_from_slice(&triple.map(Fr::from));
+        }
+        exps[15] = -Fr::one();
+        let sc: Vec<u64> = exps.iter().flat_map(|e| e.into_bigint().0).collect();
+        let mut raw = Vec::new();
+        assert!(
+            dev.comb_compressed(&sc[4..], false, true, &mut raw)
+                .is_none()
+        );
+        assert!(
+            dev.comb_compressed(&sc[1..], true, true, &mut raw)
+                .is_none()
+        );
+        // The group order forces a final exceptional addition in the comb.
+        // Even in the middle of a triple this must request a CPU retry.
+        let mut exceptional = sc[4..16].to_vec();
+        exceptional[4..8].copy_from_slice(&Fr::MODULUS.0);
+        for g2 in [false, true] {
+            assert!(
+                dev.comb_compressed(&exceptional, g2, true, &mut raw)
+                    .is_none()
+            );
+        }
+        let g1: Vec<_> = exps
+            .iter()
+            .map(|e| (G1Projective::generator() * e).into_affine())
+            .collect();
+        let g2: Vec<_> = exps
+            .iter()
+            .map(|e| (G2Projective::generator() * e).into_affine())
+            .collect();
+        let cases = [
+            (
+                false,
+                crate::koshelev::koshelev_compress_g1_triples(&g1).unwrap(),
+            ),
+            (true, crate::koshelev::koshelev_compress_g2(&g2).unwrap()),
+        ];
+        for (g2, want) in cases {
+            dev.comb_compressed(&sc, g2, true, &mut raw)
+                .expect("v5 device comb");
+            assert_eq!(raw.len() * 8, want.len());
+            for (i, (word, expected)) in raw.iter().zip(want.as_chunks::<8>().0).enumerate() {
+                assert_eq!(&word.to_le_bytes(), expected, "g2={g2} word {i}");
+            }
+        }
     }
 
     /// A compressed G1 point as the device takes it: four little-endian words.
@@ -3395,7 +3510,7 @@ mod tests {
         let Some(dev) = device() else { return };
         let comb = |n: u64| {
             let sc: Vec<u64> = (0..n).flat_map(|k| fr(k).into_bigint().0).collect();
-            dev.comb_compressed(&sc, false, &mut Vec::new())
+            dev.comb_compressed(&sc, false, false, &mut Vec::new())
                 .expect("comb");
         };
         let sess = dev.trace_session(2, 12, 10).expect("session");
