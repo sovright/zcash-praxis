@@ -6,6 +6,7 @@
 //! dispatches to Metal GPU (`ark_bn254_metal::koshelev_decompress_g1_triples`) when the
 //! `gpu` feature is enabled and a Metal device is available.
 
+use crate::MemoryPreset;
 use ark_bn254::{Fq, Fq2, Fr, G1Affine, G2Affine};
 #[cfg(not(feature = "gpu"))]
 use ark_ec::AffineRepr;
@@ -286,7 +287,7 @@ pub fn decompress_g1_triples(records: &[u8]) -> Result<Vec<G1Affine>, Serializat
         return Ok(Vec::new());
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     if let Some(ctx) = crate::gpu::GpuContext::global() {
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
         return crate::gpu::koshelev_decompress_g1_triples(&backend, records);
@@ -405,22 +406,34 @@ pub fn decompress_g1_triples(records: &[u8]) -> Result<Vec<G1Affine>, Serializat
 }
 
 /// Direct fixed-base `G1` scalar encoding into 96-byte Koshelev triples (`3 * k` scalars -> `96 * k` bytes).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn batch_enc1_koshelev_into(
     scalars: &[Fr],
     out: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    batch_enc1_koshelev_into_with(scalars, out, MemoryPreset::ENCRYPT_DEFAULT)
+}
+
+/// [`batch_enc1_koshelev_into`] for a stream: without the `gpu` feature the points come from
+/// the comb tables of a given memory preset.
+pub(crate) fn batch_enc1_koshelev_into_with(
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+    memory: MemoryPreset,
 ) -> Result<(), SerializationError> {
     if !scalars.len().is_multiple_of(3) {
         return Err(SerializationError::InvalidData);
     }
     #[cfg(feature = "gpu")]
     {
+        let _ = memory;
         let backend = crate::gpu::GpuBackend::auto();
         crate::gpu::batch_enc1_koshelev_into(&backend, scalars, out)
     }
 
     #[cfg(not(feature = "gpu"))]
     {
-        let aff = crate::groups::Bn254Groups::batch_enc1_affine(scalars);
+        let aff = crate::groups::Bn254Groups::batch_enc1_affine_with(scalars, memory);
         compress_g1_triples_into(&aff, out)
     }
 }
@@ -530,19 +543,31 @@ pub fn compress_g2_into(pts: &[G2Affine], out: &mut Vec<u8>) -> Result<(), Seria
 }
 
 /// Direct fixed-base `G2` scalar encoding into 64-byte Koshelev `G2` records (`k` scalars -> `64 * k` bytes).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn batch_enc2_koshelev_into(
     scalars: &[Fr],
     out: &mut Vec<u8>,
 ) -> Result<(), SerializationError> {
-    #[cfg(feature = "gpu")]
+    batch_enc2_koshelev_into_with(scalars, out, MemoryPreset::ENCRYPT_DEFAULT)
+}
+
+/// [`batch_enc2_koshelev_into`] for a stream: off Metal the points come from the comb tables
+/// of a given memory preset, with the `gpu` feature too, where that is the faster path.
+pub(crate) fn batch_enc2_koshelev_into_with(
+    scalars: &[Fr],
+    out: &mut Vec<u8>,
+    memory: MemoryPreset,
+) -> Result<(), SerializationError> {
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     {
+        let _ = memory;
         let backend = crate::gpu::GpuBackend::auto();
         crate::gpu::batch_enc2_koshelev_into(&backend, scalars, out)
     }
 
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(not(all(feature = "gpu", target_os = "macos")))]
     {
-        let aff = crate::groups::Bn254Groups::batch_enc2_affine(scalars);
+        let aff = crate::groups::Bn254Groups::batch_enc2_affine_with(scalars, memory);
         compress_g2_into(&aff, out)
     }
 }
@@ -561,7 +586,7 @@ pub fn decompress_g2(
         return Ok(Vec::new());
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", target_os = "macos"))]
     if let Some(ctx) = crate::gpu::GpuContext::global() {
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
         return crate::gpu::koshelev_decompress_g2(&backend, records, skip_subgroup_check);

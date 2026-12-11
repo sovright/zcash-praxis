@@ -22,9 +22,10 @@ use ark_snark::SNARK;
 use group::Group;
 use pasta_curves::pallas;
 use praxis_core::{
-    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, CurveId, Msg, Params, PraxisError,
-    Relation, RowPoints, SparsePublicParams, SparseQap, WIRE_VERSION_V2, decrypt_streaming_bn254,
-    encrypt_streaming_bn254, find_t_kangaroo_parallel, params_fingerprint_v2,
+    BilinearGroups, Blake3FormOracle, Blake3Kdf, Bn254Groups, CurveId, MemoryPreset, Msg, Params,
+    PraxisError, Relation, RowPoints, SparsePublicParams, SparseQap, WIRE_VERSION_V2,
+    decrypt_streaming_bn254, encrypt_streaming_bn254, encrypt_streaming_bn254_with_memory,
+    find_t_kangaroo_parallel, params_fingerprint_v2,
     published::{count_g1, count_g2},
     read_ciphertext_bn254,
     wire::WIRE_MAGIC,
@@ -100,7 +101,9 @@ CORE COMMANDS:
     arch-a-demo              Run end-to-end Architecture A streaming BN254 Witness Encryption
                              locked directly to an Fr2 pairing-verifier Relation (N=2816, ~8.8 MiB)
     bench                    Benchmark BN254 streaming ZCPX throughput, multi-threaded Kangaroo
-    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--in-memory] [--skip-g2-subgroup] [--keep-files] [--json]
+    prod-e2e [--tier <small|medium|main|all|padded-fr2>] [--compact|--koshelev] [--inverse-miller|--compact-miller] [--in-memory] [--skip-g2-subgroup] [--complement-sums] [--keep-files] [--json]
+             [--profile] [--ct-dir <DIR>] [--reuse-ct] [--skip-decrypt] [--hash-ct]
+             [--encrypt-memory <low|medium|high>] [--decrypt-memory <low|medium|high>]
                              Run streaming WE end-to-end. --compact omits public padding in ZCPX v3;
                              --koshelev uses ZCPX v5 (compact columns + Koshelev 3-point G1 records).
                              --in-memory keeps the ciphertext in RAM (zero disk I/O); --skip-g2-subgroup
@@ -108,6 +111,14 @@ CORE COMMANDS:
                              --compact-miller uses fewer witness variables in the main benchmark.
                              --inverse-miller selects the original reciprocal layout.
                              padded-fr2 runs the medium relation in the full main parameters.
+                             --ct-dir creates the directory and keeps per-tier ciphertexts there.
+                             --reuse-ct reuses existing files in that directory or creates missing ones.
+                             --hash-ct reports the BLAKE3 digest even with --skip-decrypt.
+                             Memory traded for speed, set separately for each side:
+                               --encrypt-memory  fixed-base tables: low ~10 MiB,
+                                                 medium ~30 MiB, high ~100 MiB (default)
+                               --decrypt-memory  discrete-log table: low none (default),
+                                                 medium up to 1 GiB, high up to 4 GiB
     demo-we [--out <FILE>]   Run streaming BN254 Praxis WE demo on a small Ironwood predicate
     demo-usecases            Run both Use Case 1 (Atomic Swap) & Use Case 2 (Pay-to-Decrypt)
                              end-to-end on real BN254 pairings with negative tamper tests
@@ -136,7 +147,7 @@ SINGLE-CIPHERTEXT ZK-POCE (PRE-PAYMENT BUYER VERIFICATION, ZVP2 k=1):
     zkpoce-lock   --out <SWAP.zvp2> --out-witness <WIT.json> --out-key <ADAPTOR_Y.json>
                   [--seed <U64>] [--adaptor-curve <pallas|secp256k1|ed25519>] [--json]
     zkpoce-verify --in <SWAP.zvp2> [--expected-y <HEX>]
-                  [--adaptor-curve <pallas|secp256k1>] [--json]
+                  [--adaptor-curve <pallas|secp256k1|ed25519>] [--json]
     zkpoce-claim  --in <SWAP.zvp2> --witness <WIT.json> [--json]
 
 CUT-AND-CHOOSE VERIFIABLE WITNESS ENCRYPTION (PRE-PAYMENT BUYER VERIFICATION):
@@ -840,19 +851,33 @@ fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
     Ok(())
 }
 
+fn print_gpu_backend() {
+    #[cfg(feature = "gpu")]
+    {
+        let backend = if cfg!(target_os = "macos") {
+            "Metal"
+        } else if cfg!(feature = "cuda") {
+            "CUDA"
+        } else {
+            println!("  GPU backend: unavailable (CPU fallback)");
+            return;
+        };
+        match praxis_core::gpu::GpuContext::global() {
+            Some(ctx) => println!("  GPU backend: {backend} ({})", ctx.device_name()),
+            None => println!("  GPU backend: {backend} unavailable (CPU fallback)"),
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    println!("  GPU backend: disabled (CPU-only build)");
+}
+
 fn cmd_bench() -> Result<(), String> {
     println!("=== zcash-praxis Hardware Benchmark ===");
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     println!("  CPU logical threads    : {threads}");
-    #[cfg(feature = "gpu")]
-    {
-        match praxis_core::gpu::GpuContext::global() {
-            Some(ctx) => println!("  Metal GPU backend      : ACTIVE ({})", ctx.device_name()),
-            None => println!("  Metal GPU backend      : unavailable (CPU fallback)"),
-        }
-    }
+    print_gpu_backend();
 
     let t0 = Instant::now();
     let (rel, wit, cm) = compile_native_2chain_groth16_in_params_main()
@@ -1105,10 +1130,91 @@ struct ProdE2eTierReport {
     encrypt_mib_s: f64,
     decrypt_ms: f64,
     decrypt_mib_s: f64,
-    recovered_exact_msg: bool,
+    /// `null` when decryption was skipped (`--skip-decrypt`).
+    recovered_exact_msg: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ct_blake3: Option<String>,
+    relation_build_ms: f64,
+    setup_cpu_s: f64,
+    encrypt_cpu_s: f64,
+    decrypt_cpu_s: f64,
+    encrypt_memory: &'static str,
+    /// CPU comb table budget for this preset, not measured RSS. Null for reused ciphertext.
+    encrypt_table_bytes: Option<u64>,
+    decrypt_memory: &'static str,
+    /// Upper bound on the discrete-log table; `null` when decryption was skipped.
+    decrypt_table_max_bytes: Option<u64>,
+    peak_rss_mib: f64,
+    threads: usize,
+    profile: Vec<ProfEntry>,
 }
 
+#[derive(Serialize)]
+struct ProfEntry {
+    name: &'static str,
+    total_ms: f64,
+    count: u64,
+}
+
+/// CPU time and peak memory of this process so far.
 #[derive(Clone, Copy, Default)]
+struct ProcessUsage {
+    /// User plus system CPU seconds.
+    cpu_secs: f64,
+    /// Peak resident set size in MiB.
+    peak_rss_mib: f64,
+}
+
+/// Reads [`ProcessUsage`] from `getrusage`; all zeros where that is unavailable.
+#[cfg(unix)]
+fn process_usage() -> ProcessUsage {
+    // SAFETY: `rusage` is plain data, valid when zeroed, and `getrusage` only writes to it.
+    let ru = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
+            return ProcessUsage::default();
+        }
+        ru
+    };
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    // `ru_maxrss` is in kilobytes on Linux and the BSDs, in bytes on Apple platforms.
+    let rss_unit = if cfg!(target_vendor = "apple") {
+        1.0
+    } else {
+        1024.0
+    };
+    ProcessUsage {
+        cpu_secs: secs(ru.ru_utime) + secs(ru.ru_stime),
+        peak_rss_mib: ru.ru_maxrss as f64 * rss_unit / (1024.0 * 1024.0),
+    }
+}
+
+#[cfg(not(unix))]
+fn process_usage() -> ProcessUsage {
+    ProcessUsage::default()
+}
+
+/// `Read`/`Write` adapter that attributes raw I/O time to `io.read` / `io.write` spans.
+struct TimedIo<T>(T);
+
+impl<T: std::io::Read> std::io::Read for TimedIo<T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let _s = praxis_core::prof::span("io.read");
+        self.0.read(buf)
+    }
+}
+
+impl<T: std::io::Write> std::io::Write for TimedIo<T> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _s = praxis_core::prof::span("io.write");
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _s = praxis_core::prof::span("io.write");
+        self.0.flush()
+    }
+}
+
 struct ProdE2eOptions {
     compact: bool,
     koshelev: bool,
@@ -1117,6 +1223,38 @@ struct ProdE2eOptions {
     complement_sums: bool,
     keep_files: bool,
     json_out: bool,
+    /// Write/keep ciphertexts as `<dir>/<tier>.zcpx` (`<tier>-compact.zcpx` with `--compact`,
+    /// `<tier>-koshelev.zcpx` with `--koshelev`).
+    ct_dir: Option<String>,
+    /// Skip encryption when the ciphertext file in `ct_dir` already exists (decrypt-only
+    /// benchmark); an existing file of the wrong size is an error, never overwritten.
+    reuse_ct: bool,
+    skip_decrypt: bool,
+    hash_ct: bool,
+    /// Size of the fixed-base tables encryption builds.
+    encrypt_memory: MemoryPreset,
+    /// Cap on the discrete-log table decryption may allocate.
+    decrypt_memory: MemoryPreset,
+}
+
+impl Default for ProdE2eOptions {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            koshelev: false,
+            in_memory: false,
+            skip_g2_subgroup: false,
+            complement_sums: false,
+            keep_files: false,
+            json_out: false,
+            ct_dir: None,
+            reuse_ct: false,
+            skip_decrypt: false,
+            hash_ct: false,
+            encrypt_memory: MemoryPreset::ENCRYPT_DEFAULT,
+            decrypt_memory: MemoryPreset::DECRYPT_DEFAULT,
+        }
+    }
 }
 
 fn run_prod_e2e_tier(
@@ -1124,8 +1262,10 @@ fn run_prod_e2e_tier(
     params: Params,
     mut rel: praxis_core::Relation<Fr>,
     wit: Vec<Fr>,
-    options: ProdE2eOptions,
+    relation_build_ms: f64,
+    options: &ProdE2eOptions,
 ) -> Result<ProdE2eTierReport, String> {
+    use praxis_core::prof;
     use std::io::{BufReader, BufWriter, Cursor, Write};
     let ProdE2eOptions {
         compact,
@@ -1133,14 +1273,18 @@ fn run_prod_e2e_tier(
         in_memory,
         skip_g2_subgroup,
         complement_sums,
-        keep_files,
         json_out,
-    } = options;
+        ..
+    } = *options;
+    let keep_files = options.keep_files || options.ct_dir.is_some();
     let dec_opts = praxis_core::DecryptOptions {
         skip_g2_subgroup_check: skip_g2_subgroup,
         use_complement_sums: complement_sums,
+        memory: options.decrypt_memory,
     };
 
+    let _ = prof::take();
+    let s_pad = prof::span("setup.pad_and_check_witness");
     params
         .validate_bn254()
         .map_err(|e| format!("{tier_name}: invalid BN254 params: {e}"))?;
@@ -1151,6 +1295,7 @@ fn run_prod_e2e_tier(
     if !rel.is_witness(&full_wit) {
         return Err(format!("{tier_name}: padded witness rejected by relation"));
     }
+    drop(s_pad);
 
     let full_wire_bytes = wire_byte_len(&params);
     let (wire_version, wire_bytes) = if koshelev {
@@ -1174,22 +1319,89 @@ fn run_prod_e2e_tier(
     }
 
     let t_setup = Instant::now();
-    let pts = RowPoints::construct_bn254(&params)
+    let c_setup = process_usage().cpu_secs;
+    let pts = prof::time("setup.row_points", || RowPoints::construct_bn254(&params))
         .map_err(|e| format!("{tier_name}: RowPoints failed: {e}"))?;
-    let qap = SparseQap::new(&params, pts)
+    let qap = prof::time("setup.sparse_qap", || SparseQap::new(&params, pts))
         .map_err(|e| format!("{tier_name}: SparseQap::new failed: {e}"))?;
-    let pp = SparsePublicParams::setup(params.clone(), rel, qap)
-        .map_err(|e| format!("{tier_name}: SparsePublicParams::setup failed: {e}"))?;
+    let pp = prof::time("setup.public_params", || {
+        SparsePublicParams::setup(params.clone(), rel, qap)
+    })
+    .map_err(|e| format!("{tier_name}: SparsePublicParams::setup failed: {e}"))?;
     let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
+    let setup_cpu_s = process_usage().cpu_secs - c_setup;
     if !json_out {
         println!("  SparseQap setup  : {:.2}s", setup_ms / 1000.0);
         let _ = std::io::stdout().flush();
     }
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "zcash_praxis_prod_e2e_{tier_name}_{}.zcpx",
-        std::process::id()
-    ));
+    let tmp_path = match &options.ct_dir {
+        Some(dir) => {
+            let suffix = if koshelev {
+                "-koshelev"
+            } else if compact {
+                "-compact"
+            } else {
+                ""
+            };
+            std::path::Path::new(dir).join(format!("{tier_name}{suffix}.zcpx"))
+        }
+        None => std::env::temp_dir().join(format!(
+            "zcash_praxis_prod_e2e_{tier_name}_{}.zcpx",
+            std::process::id()
+        )),
+    };
+    let reuse_ct = match fs::metadata(&tmp_path) {
+        Ok(meta) if options.reuse_ct => {
+            if !meta.is_file() || meta.len() != wire_bytes as u64 {
+                return Err(format!(
+                    "{tier_name}: --reuse-ct: {} is {} bytes, expected {wire_bytes}; remove it or drop --reuse-ct",
+                    tmp_path.display(),
+                    meta.len()
+                ));
+            }
+            true
+        }
+        Err(e) if options.reuse_ct && e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{tier_name}: inspect {} failed: {e}",
+                tmp_path.display()
+            ));
+        }
+        _ => false,
+    };
+    let encrypt_table_bytes = (!reuse_ct).then(|| options.encrypt_memory.encrypt_table_bytes());
+    let decrypt_table_max_bytes = (!options.skip_decrypt).then(|| {
+        praxis_core::search::dlog_table_max_bytes(
+            params.n_vars,
+            params.g,
+            params.t_bound,
+            options.decrypt_memory.decrypt_table_cap_bytes(),
+        )
+    });
+    if !json_out {
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        if let Some(bytes) = encrypt_table_bytes {
+            println!(
+                "  Encrypt memory   : {} ({:.0} MiB CPU table budget)",
+                options.encrypt_memory,
+                mib(bytes)
+            );
+        }
+        match decrypt_table_max_bytes {
+            Some(0) => println!(
+                "  Decrypt memory   : {} (no discrete-log table)",
+                options.decrypt_memory
+            ),
+            Some(bytes) => println!(
+                "  Decrypt memory   : {} (discrete-log table of up to {:.0} MiB)",
+                options.decrypt_memory,
+                mib(bytes)
+            ),
+            None => {}
+        }
+        let _ = std::io::stdout().flush();
+    }
     let mut rng = StdRng::seed_from_u64(0x2026_100B ^ (params.n_vars as u64));
     let mut secret_msg: Msg = [0u8; 32];
     rng.fill_bytes(&mut secret_msg);
@@ -1201,19 +1413,24 @@ fn run_prod_e2e_tier(
     };
 
     let t_enc = Instant::now();
+    let c_enc = process_usage().cpu_secs;
     if in_memory {
-        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+        let _s = prof::span("enc");
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _, _) -> _, _) = if koshelev {
             (
-                praxis_core::encrypt_streaming_bn254_koshelev,
+                praxis_core::encrypt_streaming_bn254_koshelev_with_memory,
                 "encrypt_streaming_bn254_koshelev",
             )
         } else if compact {
             (
-                praxis_core::encrypt_streaming_bn254_compact,
+                praxis_core::encrypt_streaming_bn254_compact_with_memory,
                 "encrypt_streaming_bn254_compact",
             )
         } else {
-            (encrypt_streaming_bn254, "encrypt_streaming_bn254")
+            (
+                encrypt_streaming_bn254_with_memory,
+                "encrypt_streaming_bn254",
+            )
         };
         encrypt(
             &mut mem_buf,
@@ -1222,24 +1439,34 @@ fn run_prod_e2e_tier(
             &Blake3Kdf,
             &secret_msg,
             &mut rng,
+            options.encrypt_memory,
         )
         .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
-    } else {
-        let file = fs::File::create(&tmp_path)
-            .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
-        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
+    } else if !reuse_ct {
+        let _s = prof::span("enc");
+        let file = if options.reuse_ct {
+            // A concurrent benchmark may have created this file since the metadata check.
+            fs::File::create_new(&tmp_path)
+        } else {
+            fs::File::create(&tmp_path)
+        }
+        .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, TimedIo(file));
+        let (encrypt, encrypt_name): (fn(_, _, _, _, _, _, _) -> _, _) = if koshelev {
             (
-                praxis_core::encrypt_streaming_bn254_koshelev,
+                praxis_core::encrypt_streaming_bn254_koshelev_with_memory,
                 "encrypt_streaming_bn254_koshelev",
             )
         } else if compact {
             (
-                praxis_core::encrypt_streaming_bn254_compact,
+                praxis_core::encrypt_streaming_bn254_compact_with_memory,
                 "encrypt_streaming_bn254_compact",
             )
         } else {
-            (encrypt_streaming_bn254, "encrypt_streaming_bn254")
+            (
+                encrypt_streaming_bn254_with_memory,
+                "encrypt_streaming_bn254",
+            )
         };
         encrypt(
             &mut writer,
@@ -1248,14 +1475,26 @@ fn run_prod_e2e_tier(
             &Blake3Kdf,
             &secret_msg,
             &mut rng,
+            options.encrypt_memory,
         )
         .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
         writer
             .flush()
             .map_err(|e| format!("{tier_name}: flush failed: {e}"))?;
     }
-    let encrypt_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-    let encrypt_mib_s = wire_mib / (encrypt_ms / 1000.0);
+    let (encrypt_ms, encrypt_cpu_s) = if reuse_ct {
+        (0.0, 0.0)
+    } else {
+        (
+            t_enc.elapsed().as_secs_f64() * 1000.0,
+            process_usage().cpu_secs - c_enc,
+        )
+    };
+    let encrypt_mib_s = if reuse_ct {
+        0.0
+    } else {
+        wire_mib / (encrypt_ms / 1000.0)
+    };
     let actual_len = if in_memory {
         mem_buf.len()
     } else {
@@ -1272,21 +1511,47 @@ fn run_prod_e2e_tier(
         ));
     }
     if !json_out {
-        let dest = if in_memory {
-            "<in-memory RAM>".to_string()
+        if reuse_ct {
+            println!(
+                "  Streaming encrypt: reused {} (--reuse-ct)",
+                tmp_path.display()
+            );
         } else {
-            tmp_path.display().to_string()
-        };
-        println!(
-            "  Streaming encrypt: {:.2}s ({:.2} MiB/s) -> {dest}",
-            encrypt_ms / 1000.0,
-            encrypt_mib_s,
-        );
+            let dest = if in_memory {
+                "<in-memory RAM>".to_string()
+            } else {
+                tmp_path.display().to_string()
+            };
+            println!(
+                "  Streaming encrypt: {:.2}s ({:.2} MiB/s) -> {dest}",
+                encrypt_ms / 1000.0,
+                encrypt_mib_s,
+            );
+        }
         let _ = std::io::stdout().flush();
     }
 
+    let ct_blake3 = if options.hash_ct && in_memory {
+        Some(blake3::hash(&mem_buf).to_hex().to_string())
+    } else if options.hash_ct {
+        let mut h = blake3::Hasher::new();
+        let mut f = fs::File::open(&tmp_path).map_err(|e| format!("{tier_name}: open: {e}"))?;
+        std::io::copy(&mut f, &mut h).map_err(|e| format!("{tier_name}: hash: {e}"))?;
+        Some(h.finalize().to_hex().to_string())
+    } else {
+        None
+    };
+
+    if !json_out && let Some(hash) = &ct_blake3 {
+        println!("  Ciphertext BLAKE3: {hash}");
+    }
+
     let t_dec = Instant::now();
-    let recovered = if in_memory {
+    let c_dec = process_usage().cpu_secs;
+    let recovered = if options.skip_decrypt {
+        None
+    } else if in_memory {
+        let _s = prof::span("dec");
         let mut reader = Cursor::new(&mem_buf);
         let (decrypt, decrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
             (
@@ -1304,19 +1569,22 @@ fn run_prod_e2e_tier(
                 "decrypt_streaming_bn254_with_options",
             )
         };
-        decrypt(
-            &mut reader,
-            &pp,
-            &Blake3FormOracle,
-            &Blake3Kdf,
-            &full_wit,
-            dec_opts,
+        Some(
+            decrypt(
+                &mut reader,
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &full_wit,
+                dec_opts,
+            )
+            .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?,
         )
-        .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?
     } else {
+        let _s = prof::span("dec");
         let file = fs::File::open(&tmp_path)
             .map_err(|e| format!("{tier_name}: open {} failed: {e}", tmp_path.display()))?;
-        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
+        let mut reader = BufReader::with_capacity(4 * 1024 * 1024, TimedIo(file));
         let (decrypt, decrypt_name): (fn(_, _, _, _, _, _) -> _, _) = if koshelev {
             (
                 praxis_core::decrypt_streaming_bn254_koshelev_with_options,
@@ -1333,35 +1601,52 @@ fn run_prod_e2e_tier(
                 "decrypt_streaming_bn254_with_options",
             )
         };
-        decrypt(
-            &mut reader,
-            &pp,
-            &Blake3FormOracle,
-            &Blake3Kdf,
-            &full_wit,
-            dec_opts,
+        Some(
+            decrypt(
+                &mut reader,
+                &pp,
+                &Blake3FormOracle,
+                &Blake3Kdf,
+                &full_wit,
+                dec_opts,
+            )
+            .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?,
         )
-        .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?
     };
-    let decrypt_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-    let decrypt_mib_s = wire_mib / (decrypt_ms / 1000.0);
+    let (decrypt_ms, decrypt_cpu_s) = if options.skip_decrypt {
+        (0.0, 0.0)
+    } else {
+        (
+            t_dec.elapsed().as_secs_f64() * 1000.0,
+            process_usage().cpu_secs - c_dec,
+        )
+    };
+    let decrypt_mib_s = if recovered.is_some() {
+        wire_mib / (decrypt_ms / 1000.0)
+    } else {
+        0.0
+    };
 
     if !in_memory && !keep_files {
         let _ = fs::remove_file(&tmp_path);
     }
 
-    let recovered_exact_msg = recovered == Some(secret_msg);
-    if !recovered_exact_msg {
+    let recovered_exact_msg = recovered.map(|msg| msg == Some(secret_msg));
+    if recovered_exact_msg == Some(false) {
         return Err(format!(
             "{tier_name}: decrypted message did not match original 256-bit secret"
         ));
     }
     if !json_out {
-        println!(
-            "  Streaming decrypt: {:.2}s ({:.2} MiB/s, incl. Kangaroo) — EXACT 256-BIT SECRET RECOVERED!",
-            decrypt_ms / 1000.0,
-            decrypt_mib_s
-        );
+        if recovered_exact_msg.is_some() {
+            println!(
+                "  Streaming decrypt: {:.2}s ({:.2} MiB/s, incl. discrete log) — EXACT 256-BIT SECRET RECOVERED!",
+                decrypt_ms / 1000.0,
+                decrypt_mib_s
+            );
+        } else {
+            println!("  Streaming decrypt: skipped (--skip-decrypt)");
+        }
         let _ = std::io::stdout().flush();
     }
 
@@ -1380,7 +1665,62 @@ fn run_prod_e2e_tier(
         decrypt_ms,
         decrypt_mib_s,
         recovered_exact_msg,
+        ct_blake3,
+        relation_build_ms,
+        setup_cpu_s,
+        encrypt_cpu_s,
+        decrypt_cpu_s,
+        encrypt_memory: options.encrypt_memory.name(),
+        encrypt_table_bytes,
+        decrypt_memory: options.decrypt_memory.name(),
+        decrypt_table_max_bytes,
+        peak_rss_mib: process_usage().peak_rss_mib,
+        threads: rayon::current_num_threads(),
+        profile: prof::take()
+            .into_iter()
+            .map(|s| ProfEntry {
+                name: s.name,
+                total_ms: s.total.as_secs_f64() * 1000.0,
+                count: s.count,
+            })
+            .collect(),
     })
+}
+
+fn print_prod_e2e_profile(r: &ProdE2eTierReport) {
+    let par = |cpu: f64, ms: f64| if ms > 0.0 { cpu / (ms / 1000.0) } else { 0.0 };
+    println!(
+        "  -- profile [{}] threads={} peak_rss={:.1} MiB relation_build={:.2}s",
+        r.tier,
+        r.threads,
+        r.peak_rss_mib,
+        r.relation_build_ms / 1000.0
+    );
+    println!(
+        "     setup {:.2}s (cpu {:.1}s, {:.2}x) | enc {:.2}s (cpu {:.1}s, {:.2}x) | dec {:.2}s (cpu {:.1}s, {:.2}x)",
+        r.setup_ms / 1000.0,
+        r.setup_cpu_s,
+        par(r.setup_cpu_s, r.setup_ms),
+        r.encrypt_ms / 1000.0,
+        r.encrypt_cpu_s,
+        par(r.encrypt_cpu_s, r.encrypt_ms),
+        r.decrypt_ms / 1000.0,
+        r.decrypt_cpu_s,
+        par(r.decrypt_cpu_s, r.decrypt_ms),
+    );
+    let phase_ms = |name: &str| match name.split('.').next() {
+        Some("setup") => r.setup_ms,
+        Some("enc") => r.encrypt_ms,
+        Some("dec") => r.decrypt_ms,
+        _ => r.encrypt_ms + r.decrypt_ms,
+    };
+    for e in &r.profile {
+        let pct = 100.0 * e.total_ms / phase_ms(e.name).max(1e-9);
+        println!(
+            "     {:<40} {:>11.1} ms {:>6.1}% x{}",
+            e.name, e.total_ms, pct, e.count
+        );
+    }
 }
 
 fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
@@ -1402,8 +1742,28 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--keep-files" => options.keep_files = true,
             "--json" => options.json_out = true,
+            "--ct-dir" => options.ct_dir = Some(req_opt(args.next(), "--ct-dir")?),
+            "--reuse-ct" => options.reuse_ct = true,
+            "--skip-decrypt" => options.skip_decrypt = true,
+            "--hash-ct" => options.hash_ct = true,
+            "--encrypt-memory" => {
+                options.encrypt_memory = req_opt(args.next(), "--encrypt-memory")?.parse()?
+            }
+            "--decrypt-memory" => {
+                options.decrypt_memory = req_opt(args.next(), "--decrypt-memory")?.parse()?
+            }
+            "--profile" => praxis_core::prof::set_enabled(true),
             other => return Err(format!("unknown option '{other}' for prod-e2e")),
         }
+    }
+    if options.in_memory && (options.ct_dir.is_some() || options.reuse_ct) {
+        return Err(
+            "--in-memory keeps the ciphertext in RAM: it cannot be combined with --ct-dir or --reuse-ct"
+                .into(),
+        );
+    }
+    if options.reuse_ct && options.ct_dir.is_none() {
+        return Err("--reuse-ct requires --ct-dir <DIR> so the ciphertext path is stable".into());
     }
     if !matches!(
         tier.as_str(),
@@ -1418,24 +1778,20 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     if layout != MillerLoopLayout::Forward && !matches!(tier.as_str(), "main" | "all") {
         return Err("the reciprocal Miller layouts apply to the main tier".into());
     }
+    if let Some(dir) = &options.ct_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create --ct-dir {dir}: {e}"))?;
+    }
     let mut reports = Vec::new();
 
     if !options.json_out {
         println!("=== zcash-praxis Production 100-Bit End-to-End Experiment ===");
-        #[cfg(feature = "gpu")]
-        {
-            match praxis_core::gpu::GpuContext::global() {
-                Some(ctx) => println!("  Metal GPU backend: ACTIVE ({})", ctx.device_name()),
-                None => println!("  Metal GPU backend: unavailable (CPU fallback)"),
-            }
-        }
-        #[cfg(not(feature = "gpu"))]
-        println!("  Metal GPU backend: disabled (CPU-only build)");
+        print_gpu_backend();
     }
 
     if tier == "small" || tier == "all" {
         let params = Params::for_bn254_circuit(256, 33, 32, 4608, 64, 192, 12, 11, 11, g_prod)
             .map_err(|e| format!("small 100-bit params failed: {e}"))?;
+        let t_rel = Instant::now();
         let mut b = praxis_ironwood::BooleanRelationBuilder::new();
         let x = b.alloc_bit(true);
         let y = b.alloc_bit(true);
@@ -1449,7 +1805,8 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             params,
             rel,
             wit,
-            options,
+            t_rel.elapsed().as_secs_f64() * 1000.0,
+            &options,
         )?);
     }
 
@@ -1461,6 +1818,7 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
                 .map_err(|e| format!("medium 100-bit params failed: {e}"))?;
             ("medium-arch-a-100bit", params)
         };
+        let t_rel = Instant::now();
         let iw = FullIronwoodActionWitness::sample(2026, 120_000_000, 45_000_000, true);
         let action_pub = iw
             .derive_public(true, true)
@@ -1474,11 +1832,19 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
         if tier == "padded-fr2" {
             rel.n_vars = params.n_vars;
         }
-        reports.push(run_prod_e2e_tier(name, params, rel, wit, options)?);
+        reports.push(run_prod_e2e_tier(
+            name,
+            params,
+            rel,
+            wit,
+            t_rel.elapsed().as_secs_f64() * 1000.0,
+            &options,
+        )?);
     }
 
     if tier == "main" || tier == "all" {
         let params = Params::main_bn254();
+        let t_rel = Instant::now();
         let (rel, wit, _cm) = layout
             .compile_native_2chain_in_params_main()
             .map_err(|e| format!("Params.main 2-chain compile failed: {e}"))?;
@@ -1487,7 +1853,14 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             MillerLoopLayout::Reciprocal => "params-main-bn254-reciprocal",
             MillerLoopLayout::CompactReciprocal => "params-main-bn254-compact-reciprocal",
         };
-        reports.push(run_prod_e2e_tier(name, params, rel, wit, options)?);
+        reports.push(run_prod_e2e_tier(
+            name,
+            params,
+            rel,
+            wit,
+            t_rel.elapsed().as_secs_f64() * 1000.0,
+            &options,
+        )?);
     }
 
     if options.json_out {
@@ -1495,6 +1868,10 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
             "{}",
             serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
         );
+    } else if praxis_core::prof::enabled() {
+        for r in &reports {
+            print_prod_e2e_profile(r);
+        }
     }
     Ok(())
 }
@@ -5170,7 +5547,11 @@ mod tests {
             parse_adaptor_curve("secp256k1").unwrap(),
             AdaptorCurveId::Secp256k1
         );
-        assert!(parse_adaptor_curve("ed25519").is_err());
+        assert_eq!(
+            parse_adaptor_curve("ed25519").unwrap(),
+            AdaptorCurveId::Ed25519
+        );
+        assert!(parse_adaptor_curve("unknown-curve").is_err());
 
         let mut empty = std::iter::empty::<String>();
         assert!(ensure_no_extra_args("params-info", &mut empty).is_ok());
