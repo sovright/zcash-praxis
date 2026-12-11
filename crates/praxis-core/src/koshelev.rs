@@ -406,6 +406,7 @@ pub fn decompress_g1_triples(records: &[u8]) -> Result<Vec<G1Affine>, Serializat
 }
 
 /// Direct fixed-base `G1` scalar encoding into 96-byte Koshelev triples (`3 * k` scalars -> `96 * k` bytes).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn batch_enc1_koshelev_into(
     scalars: &[Fr],
     out: &mut Vec<u8>,
@@ -542,6 +543,7 @@ pub fn compress_g2_into(pts: &[G2Affine], out: &mut Vec<u8>) -> Result<(), Seria
 }
 
 /// Direct fixed-base `G2` scalar encoding into 64-byte Koshelev `G2` records (`k` scalars -> `64 * k` bytes).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn batch_enc2_koshelev_into(
     scalars: &[Fr],
     out: &mut Vec<u8>,

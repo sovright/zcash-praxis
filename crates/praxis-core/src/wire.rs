@@ -1787,6 +1787,7 @@ fn prepare_g2_row_bases<F: PrimeField, H: FormOracle<F>>(
 /// True streaming BN254 encryption directly to any `Write` sink using `SparsePublicParams`
 /// and `rayon` row-level parallelism — produces the exact byte-for-byte canonical `ZCPX`
 /// stream without holding the full ciphertext in RAM or materializing dense QAP polynomials.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -1810,6 +1811,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
 
 /// Deterministic raw ZCPX v3 encryption with explicit randomness. For fixed coins, the
 /// body is the corresponding v1 body with publicly unused column suffixes deleted.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_compact_with_coins<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -1834,6 +1836,7 @@ pub fn encrypt_streaming_bn254_compact_with_coins<W: Write, H: FormOracle, K: Kd
 
 /// Deterministic raw ZCPX v5 encryption with explicit randomness: compact column projection
 /// plus Koshelev 96-byte 3-point `G1` batch compression (exact same byte length as v3).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_koshelev_with_coins<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -2111,6 +2114,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
 }
 
 /// Randomized streaming BN254 encryption directly to a `Write` sink.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -2146,6 +2150,7 @@ pub fn encrypt_streaming_bn254_with_memory<W: Write, H: FormOracle, K: Kdf, R: R
 
 /// Randomized ZCPX v3 encryption for a BN254 relation, preserving full-size cryptographic
 /// parameters while omitting unused trailing columns. This format requires the v3 reader.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_compact<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -2167,6 +2172,7 @@ pub fn encrypt_streaming_bn254_compact<W: Write, H: FormOracle, K: Kdf, R: Rng>(
 
 /// Randomized ZCPX v5 encryption for a BN254 relation: compact column projection plus
 /// Koshelev 96-byte 3-point `G1` batch compression (exact same byte length as v3).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_koshelev<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
