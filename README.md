@@ -43,7 +43,7 @@ Because Ironwood's Pasta curve cycle (**Pallas / Vesta**) is non-pairing-friendl
 
 ## Binary Wire Formats
 
-- **`ZCPX` v1 (`praxis-core::wire`)**: Canonical BN254 Praxis ciphertext stream (`102`-byte header, `8,483,999,110` bytes = **`7.90 GiB`** at `Params::main_bn254()`), produced by coalesced `1–2 MiB` `rayon`-parallel streaming encryption (`encrypt_streaming_bn254` / `encrypt_streaming_bn254_with_coins`) with 10-bit signed Booth comb tables and opened in constant RAM (`56.3 MiB` RSS for streaming forms at `Params.main`) by parallel streaming decryption (`decrypt_streaming_bn254`, using Pippenger `VariableBaseMSM`, mixed projective+affine folding, batched 128-bit RLC `G2` subgroup checks, and byte-skipping for unused or `x[i] == 0` entries).
+- **`ZCPX` v1 (`praxis-core::wire`)**: Canonical BN254 Praxis ciphertext stream (`102`-byte header, `8,483,999,110` bytes = **`7.90 GiB`** at `Params::main_bn254()`), produced by coalesced `1–2 MiB` `rayon`-parallel streaming encryption (`encrypt_streaming_bn254` / `encrypt_streaming_bn254_with_coins`) with batch-affine fixed-base comb tables (16-bit windows by default) and opened in constant RAM (`56.3 MiB` RSS for streaming forms at `Params.main`) by parallel streaming decryption (`decrypt_streaming_bn254`, using Pippenger `VariableBaseMSM`, mixed projective+affine folding, batched 128-bit RLC `G2` subgroup checks, and byte-skipping for unused or `x[i] == 0` entries).
 - **`ZCPX` v2 (`praxis-core::wire`)**: Dual-curve streaming ciphertext format (`WIRE_VERSION_V2 = 2`, **`103`-byte header** `WIRE_HEADER_BYTES_V2` with explicit `CurveId` byte `1 = Bn254` / `2 = Bw6761` and `params_fingerprint_v2`). Supports both BN254 and **BW6-761** (`G1 = 96 B`, `G2 = 96 B`, `GT = 576 B`, `39.06 GiB` at `Params::main_bw6_761()`), with `encrypt_streaming_bw6_761[_with_coins]` and `decrypt_streaming_bw6_761` using a 128-trial Four-Russians (`w = 5`) batched `Bw6SubgroupChecker` for BW6-761 `G1`/`G2` cofactor rejection.
 - **`ZCPX` v3** is an opt-in raw BN254 format. It stores witness columns through the last index used by any public gate. It keeps the original parameters, full row totals, and every auxiliary point. See [Compact ciphertexts](#compact-ciphertexts).
 - **`ZCPX` v4** applies the same projection to raw BW6-761 streams and keeps the v2 header with its curve id.
@@ -153,6 +153,17 @@ The following table reports the original benchmarks on a 10-core Apple M1 Max wi
 | Parallel Streaming `ZCPX` (`bench`, `N = 256`, `0.86 MiB`) | Encrypt **`94.3ms` (`9.08 MiB/s`)**, parallel decrypt **`274.6ms` (`3.12 MiB/s`)**; BN254 `GT` **`544k ops/s`/core** (`~5.44M ops/s` on 10 cores); GPR 3-Kangaroo `|t| <= 150k` in **`2.07ms`** |
 | Hardened v2 Demo Apps (`demo-secure`) | App 1 Swap (`0.85 MiB`): **`1.36s`** (**4/4 attacks rejected**); App 2 Marketplace (`Hardened`, `0.98 MiB`): **`830ms`** (**5/5 attacks rejected**, pinned VK + finality enforcement) |
 | Cut-and-Choose VWE (`vwe-demo --rounds 6`, `13.82 MiB` `ZVWE`) | Create **`1.67s`**, buyer **pre-pay verify** **`572ms`** (0-alloc streaming BLAKE3 replay, **4/4 seller cheats caught**), post-pay claim **`226ms` (8.0× faster!, `s · SpendAuthG == Y`)** |
+
+### BN254 benchmark memory and profiling
+
+`prod-e2e` accepts independent `--encrypt-memory` and `--decrypt-memory` presets. The CPU comb tables use about 9 MiB (`low`), 31 MiB (`medium`) or 104 MiB (`high`, the default). Large batches build these tables on demand. Each preset stays cached until process exit. Library callers can choose a smaller preset from the first call with the `_with_memory` encryption functions. The decryption search uses no table by default (`low`), up to 1 GiB (`medium`) or up to 4 GiB (`high`). These amounts cover the tables alone.
+
+Use `--profile` for phase timings and `--hash-ct` to compare ciphertexts. The second command reuses the first ciphertext to measure decryption separately.
+
+```sh
+cargo run --release --bin zcash-praxis -- prod-e2e --tier medium --compact --ct-dir target/praxis-ct --hash-ct --profile
+cargo run --release --bin zcash-praxis -- prod-e2e --tier medium --compact --ct-dir target/praxis-ct --reuse-ct --decrypt-memory medium --profile
+```
 
 ### Live Measured Production 100-Bit End-to-End Results (`prod-e2e --features gpu`)
 

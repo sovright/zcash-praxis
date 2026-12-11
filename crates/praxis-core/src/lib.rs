@@ -1,23 +1,28 @@
 //! Core implementation of the Praxis practical witness encryption scheme,
 //! aligned with the Lean 4 formalization `psivesely/praxis-lean`.
 
+mod coop;
 pub mod dec;
 pub mod enc;
 pub mod error;
 pub mod forms;
 #[cfg(feature = "gpu")]
 pub use ark_bn254_metal as gpu;
+mod decompress;
 pub mod grid;
 pub mod groups;
 pub mod keys;
 pub mod koshelev;
 pub mod kummer;
+mod memory;
 pub mod params;
+pub mod prof;
 pub mod published;
 pub mod qap;
 pub mod relation;
 pub mod search;
 pub mod stack;
+mod trace_bsgs;
 pub mod wire;
 
 pub use dec::decrypt;
@@ -28,6 +33,7 @@ pub use groups::{
     BilinearGroups, Bn254Groups, Bw6761Groups, ExpGroups, ExpGroupsBw6761, ExpGroupsFor,
 };
 pub use keys::{Blake3Kdf, Header, Kdf, Msg};
+pub use memory::MemoryPreset;
 pub use params::{CurveId, MAX_SAFE_D_DEG, MAX_SAFE_GATES, MAX_SAFE_N, MAX_SAFE_VARS, Params};
 pub use qap::{QapData, QapTauEval, RowPoints, SparseQap};
 pub use relation::{Gate, Relation, SparseForm};
@@ -40,14 +46,16 @@ pub use wire::{
     decrypt_streaming_bn254_koshelev, decrypt_streaming_bn254_koshelev_with_options,
     decrypt_streaming_bn254_with_options, decrypt_streaming_bw6_761,
     decrypt_streaming_bw6_761_compact, encrypt_streaming_bn254, encrypt_streaming_bn254_compact,
-    encrypt_streaming_bn254_compact_with_coins, encrypt_streaming_bn254_koshelev,
-    encrypt_streaming_bn254_koshelev_with_coins, encrypt_streaming_bn254_with_coins,
-    encrypt_streaming_bw6_761, encrypt_streaming_bw6_761_compact,
-    encrypt_streaming_bw6_761_compact_with_coins, encrypt_streaming_bw6_761_with_coins,
-    params_fingerprint, params_fingerprint_v2, read_ciphertext_bn254, read_ciphertext_bn254_v2,
-    read_ciphertext_bw6_761, transcode_bn254_v1_to_compact, wire_byte_len,
-    wire_byte_len_bn254_compact, wire_byte_len_bn254_koshelev, wire_byte_len_bw6_761_compact,
-    wire_byte_len_v2, write_ciphertext_bn254, write_ciphertext_bn254_v2, write_ciphertext_bw6_761,
+    encrypt_streaming_bn254_compact_with_coins, encrypt_streaming_bn254_compact_with_memory,
+    encrypt_streaming_bn254_koshelev, encrypt_streaming_bn254_koshelev_with_coins,
+    encrypt_streaming_bn254_koshelev_with_memory, encrypt_streaming_bn254_with_coins,
+    encrypt_streaming_bn254_with_memory, encrypt_streaming_bw6_761,
+    encrypt_streaming_bw6_761_compact, encrypt_streaming_bw6_761_compact_with_coins,
+    encrypt_streaming_bw6_761_with_coins, params_fingerprint, params_fingerprint_v2,
+    read_ciphertext_bn254, read_ciphertext_bn254_v2, read_ciphertext_bw6_761,
+    transcode_bn254_v1_to_compact, wire_byte_len, wire_byte_len_bn254_compact,
+    wire_byte_len_bn254_koshelev, wire_byte_len_bw6_761_compact, wire_byte_len_v2,
+    write_ciphertext_bn254, write_ciphertext_bn254_v2, write_ciphertext_bw6_761,
 };
 
 #[cfg(test)]

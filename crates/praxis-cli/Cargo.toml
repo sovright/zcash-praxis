@@ -29,5 +29,9 @@ blake3.workspace = true
 group.workspace = true
 pasta_curves.workspace = true
 rand.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

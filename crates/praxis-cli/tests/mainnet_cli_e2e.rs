@@ -70,6 +70,46 @@ fn assert_failure_no_panic(out: &Output, ctx: &str) {
     );
 }
 
+#[test]
+fn prod_e2e_hashes_reused_ciphertext_and_preserves_wrong_size_files() {
+    let tmp = TempDir::new("prod_e2e");
+    let dir = tmp.path().join("nested/ct");
+    let args = [
+        "prod-e2e",
+        "--tier",
+        "small",
+        "--compact",
+        "--encrypt-memory",
+        "low",
+        "--ct-dir",
+        dir.to_str().unwrap(),
+        "--reuse-ct",
+        "--hash-ct",
+        "--skip-decrypt",
+    ];
+    let first = run_cli(&args);
+    assert_success(&first, "create ciphertext");
+    let path = dir.join("small-100bit-compact.zcpx");
+    let hash = blake3::hash(&fs::read(&path).unwrap()).to_hex().to_string();
+    assert!(String::from_utf8_lossy(&first.stdout).contains(&hash));
+
+    let reused = run_cli(&[&args[..], &["--json"]].concat());
+    assert_success(&reused, "reuse ciphertext");
+    let reports: serde_json::Value = serde_json::from_slice(&reused.stdout).unwrap();
+    let report = &reports[0];
+    assert_eq!(report["ct_blake3"], hash);
+    assert_eq!(report["encrypt_ms"], 0.0);
+    assert_eq!(report["decrypt_ms"], 0.0);
+    assert!(report["encrypt_table_bytes"].is_null());
+    assert!(report["recovered_exact_msg"].is_null());
+
+    fs::write(&path, b"partial").unwrap();
+    let bad = run_cli(&args);
+    assert_failure_no_panic(&bad, "reuse incomplete ciphertext");
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--reuse-ct"));
+    assert_eq!(fs::read(path).unwrap(), b"partial");
+}
+
 // ===========================================================================
 // Tier 1: Feature Coverage (Feature 6 — 5 tests)
 // ===========================================================================

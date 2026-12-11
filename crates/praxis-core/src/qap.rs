@@ -663,6 +663,7 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         let gates_max = params.gates_max;
         let n_gate_pts = gates_max * u;
 
+        let _s_ph = crate::prof::span("dec.quot.s1_evals");
         // Step 1: Populate S_0 evaluations (Ax, Bx) and S_1 evaluations (R, P_{1,A}, P_{1,B}).
         let mut ax_s0 = Vec::with_capacity(n_cols + 1);
         let mut bx_s0 = Vec::with_capacity(n_cols + 1);
@@ -711,6 +712,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
                 },
             );
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s2_gate_interp");
         // Step 2: Build G-leaf CosetSubproductTree on {delta_t^U} and interpolate R, P_{1,A}, P_{1,B}.
         let delta_u: Vec<F> = self
             .points
@@ -782,27 +785,22 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         drop(delta_u);
         drop(coset_tree);
 
-        // Step 3: Build (N+2)-leaf S0SubproductTree and interpolate P_{0,A}, P_{0,B}.
-        let s0_tree = SubproductTree::new(&self.all_pts[..=rho_idx], false);
-        let u_a: Vec<F> = ax_s0
-            .par_iter()
-            .zip(&self.bary_weights[..=rho_idx])
-            .map(|(&v, &w)| v * w)
-            .collect();
-        drop(ax_s0);
-        let p0a = s0_tree.interpolate_with_weights(&u_a, true);
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s3_s0_interp");
+        // Step 3: Interpolate P_{0,A}, P_{0,B} over the (N+2) S0 points.
+        let weighted = |vals: Vec<F>| -> Vec<F> {
+            vals.par_iter()
+                .zip(&self.bary_weights[..=rho_idx])
+                .map(|(&v, &w)| v * w)
+                .collect()
+        };
+        let (u_a, u_b) = (weighted(ax_s0), weighted(bx_s0));
+        let (p0a, p0b) = interpolate_pair(&self.all_pts[..=rho_idx], &u_a, &u_b);
         drop(u_a);
-
-        let u_b: Vec<F> = bx_s0
-            .par_iter()
-            .zip(&self.bary_weights[..=rho_idx])
-            .map(|(&v, &w)| v * w)
-            .collect();
-        drop(bx_s0);
-        let p0b = s0_tree.interpolate_with_weights(&u_b, true);
         drop(u_b);
-        drop(s0_tree);
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s4_reconstruct");
         // Step 4: Reconstruct Ax = Z0 * P_{1,A} + P_delta(X^U) * P_{0,A} and Bx = Z0 * P_{1,B} + P_delta(X^U) * P_{0,B}.
         let (mut ax_coeffs, mut bx_coeffs) =
             if let Some(domain_d) = GeneralEvaluationDomain::<F>::new(d_deg) {
@@ -851,6 +849,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         let ax = DensePolynomial::from_coefficients_vec(ax_coeffs);
         let bx = DensePolynomial::from_coefficients_vec(bx_coeffs);
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s5_quotient");
         // Step 5: Compute ho = (Ax * Bx - Z0 * R) / Z via two disjoint cosets of size M >= D
         // (degree 2M >= 2D > 2D - 2), cutting peak FFT RAM in half vs a single 2M-size domain.
         let ho = if let Some(domain_m) = GeneralEvaluationDomain::<F>::new(d_deg) {
@@ -988,6 +988,8 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             ho
         };
 
+        drop(_s_ph);
+        let _s_ph = crate::prof::span("dec.quot.s6_hk");
         // Step 6: Compute hk(X) = (ho(X) - Z(rho)^{-1}) / (X - rho) in a single O(D) pass.
         let (hk, ho_at_rho) = poly_div_linear(&ho, self.points.rho);
         if ho_at_rho != self.bary_weights[rho_idx] {
@@ -1002,6 +1004,168 @@ impl<F: PrimeField + FftField> SparseQap<F> {
 
 const TREE_BASE: usize = 64;
 const TREE_BASE_CACHED: usize = 16;
+
+/// The polynomials `sum_i w[i] * prod_{j != i} (X - xs[j])` for the weights `wa` and for the
+/// weights `wb`. One pass over a subproduct tree that is never stored: each node multiplies
+/// out its vanishing polynomial from the same transforms of its children's that both
+/// interpolants need.
+fn interpolate_pair<F: FftField>(
+    xs: &[F],
+    wa: &[F],
+    wb: &[F],
+) -> (DensePolynomial<F>, DensePolynomial<F>) {
+    debug_assert!(wa.len() == xs.len() && wb.len() == xs.len());
+    if xs.is_empty() {
+        return (DensePolynomial::zero(), DensePolynomial::zero());
+    }
+    let [_, a, b] = interpolate_pair_node(xs, wa, wb, false);
+    (
+        DensePolynomial::from_coefficients_vec(a),
+        DensePolynomial::from_coefficients_vec(b),
+    )
+}
+
+/// For the points `xs`: their vanishing polynomial (left empty unless `with_vanishing`) and
+/// the interpolants of [`interpolate_pair`], as coefficients; empty for zero.
+fn interpolate_pair_node<F: FftField>(
+    xs: &[F],
+    wa: &[F],
+    wb: &[F],
+    with_vanishing: bool,
+) -> [Vec<F>; 3] {
+    let len = xs.len();
+    if len <= TREE_BASE {
+        let t = poly_from_roots(xs).coeffs;
+        let a = leaf_interpolant(&t, xs, wa);
+        let b = leaf_interpolant(&t, xs, wb);
+        return [t, a, b];
+    }
+    let mid = len / 2;
+    let left = || interpolate_pair_node(&xs[..mid], &wa[..mid], &wb[..mid], true);
+    let right = || interpolate_pair_node(&xs[mid..], &wa[mid..], &wb[mid..], true);
+    let ([tl, al, bl], [tr, ar, br]) = if len >= 512 {
+        rayon::join(left, right)
+    } else {
+        (left(), right())
+    };
+    // Both cross terms have degree below `len`. The vanishing product has one
+    // extra coefficient, always 1, which we can restore after the inverse FFT.
+    let domain = (mid.min(len - mid) > TREE_BASE)
+        .then(|| GeneralEvaluationDomain::<F>::new(len))
+        .flatten();
+    let Some(domain) = domain else {
+        let cross = |l: &[F], r: &[F]| {
+            let mut out = poly_mul_schoolbook(l, &tr).coeffs;
+            add_into(&mut out, &poly_mul_schoolbook(r, &tl).coeffs);
+            out
+        };
+        let t = if with_vanishing {
+            poly_mul_schoolbook(&tl, &tr).coeffs
+        } else {
+            Vec::new()
+        };
+        return [t, cross(&al, &ar), cross(&bl, &br)];
+    };
+    let mut evals: Vec<Vec<F>> = [tl, tr, al, ar, bl, br]
+        .into_par_iter()
+        .map(|mut v| {
+            if !v.is_empty() {
+                domain.fft_in_place(&mut v);
+            }
+            v
+        })
+        .collect();
+    let (te, rest) = evals.split_at_mut(2);
+    let (tle, tre) = (&te[0], &te[1]);
+    // `l * tr + r * tl` from the transforms, overwriting those of `l` and `r`.
+    let cross = |l: &mut Vec<F>, r: &mut Vec<F>| -> Vec<F> {
+        let mut out = match (l.is_empty(), r.is_empty()) {
+            (true, true) => return Vec::new(),
+            (false, true) => {
+                l.par_iter_mut().zip(tre).for_each(|(x, &y)| *x *= y);
+                std::mem::take(l)
+            }
+            (true, false) => {
+                r.par_iter_mut().zip(tle).for_each(|(x, &y)| *x *= y);
+                std::mem::take(r)
+            }
+            (false, false) => {
+                l.par_iter_mut()
+                    .zip(r.par_iter().zip(tre.par_iter().zip(tle)))
+                    .for_each(|(x, (&rv, (&trv, &tlv)))| *x = *x * trv + rv * tlv);
+                std::mem::take(l)
+            }
+        };
+        domain.ifft_in_place(&mut out);
+        trim_zeros(&mut out);
+        out
+    };
+    let (ab, bb) = rest.split_at_mut(2);
+    let (a, b) = rayon::join(
+        || {
+            let (l, r) = ab.split_at_mut(1);
+            cross(&mut l[0], &mut r[0])
+        },
+        || {
+            let (l, r) = bb.split_at_mut(1);
+            cross(&mut l[0], &mut r[0])
+        },
+    );
+    let t = if with_vanishing {
+        let mut t: Vec<F> = tle.par_iter().zip(tre).map(|(&x, &y)| x * y).collect();
+        domain.ifft_in_place(&mut t);
+        if domain.size() == len {
+            // Modulo X^len - 1 the leading monomial wrapped into the constant.
+            t[0] -= F::one();
+            t.push(F::one());
+        } else {
+            trim_zeros(&mut t);
+        }
+        t
+    } else {
+        Vec::new()
+    };
+    [t, a, b]
+}
+
+/// `sum_i w[i] * t / (X - xs[i])` for `t` the vanishing polynomial of the leaf points `xs`;
+/// empty when every weight is zero.
+fn leaf_interpolant<F: Field>(t: &[F], xs: &[F], w: &[F]) -> Vec<F> {
+    if w.iter().all(|w| w.is_zero()) {
+        return Vec::new();
+    }
+    let n = t.len();
+    let mut acc = vec![F::zero(); xs.len()];
+    for (&a, &w) in xs.iter().zip(w) {
+        if w.is_zero() {
+            continue;
+        }
+        let mut carry = t[n - 1];
+        acc[n - 2] += w * carry;
+        for k in (1..n - 1).rev() {
+            carry = t[k] + carry * a;
+            acc[k - 1] += w * carry;
+        }
+    }
+    trim_zeros(&mut acc);
+    acc
+}
+
+fn add_into<F: Field>(acc: &mut Vec<F>, other: &[F]) {
+    if acc.len() < other.len() {
+        acc.resize(other.len(), F::zero());
+    }
+    for (a, &b) in acc.iter_mut().zip(other) {
+        *a += b;
+    }
+    trim_zeros(acc);
+}
+
+fn trim_zeros<F: Field>(v: &mut Vec<F>) {
+    while v.last().is_some_and(|c| c.is_zero()) {
+        v.pop();
+    }
+}
 
 fn horner_eval_serial<F: Field>(coeffs: &[F], x: F) -> F {
     let mut acc = F::zero();
@@ -1631,14 +1795,6 @@ impl<F: FftField> SubproductTree<F> {
         }
     }
 
-    fn interpolate_with_weights(&self, u_weights: &[F], parallel: bool) -> DensePolynomial<F> {
-        debug_assert_eq!(u_weights.len(), self.xs.len());
-        if self.xs.is_empty() {
-            return DensePolynomial::zero();
-        }
-        Self::interp_node(&self.root, &self.xs, u_weights, parallel)
-    }
-
     fn interpolate_with_weights_scratch(
         &self,
         u_weights: &[F],
@@ -1770,127 +1926,6 @@ impl<F: FftField> SubproductTree<F> {
                     out.pop();
                 }
                 scratch.layers[depth] = layer;
-            }
-        }
-    }
-
-    fn interp_node(
-        node: &SubproductNode<F>,
-        xs: &[F],
-        u_weights: &[F],
-        parallel: bool,
-    ) -> DensePolynomial<F> {
-        match node {
-            SubproductNode::Leaf { start, end, poly } => {
-                let m = end - start;
-                if m == 0 || u_weights[*start..*end].iter().all(|w| w.is_zero()) {
-                    return DensePolynomial::zero();
-                }
-                let t_poly = match poly {
-                    Some(p) => Cow::Borrowed(p),
-                    None => Cow::Owned(poly_from_roots(&xs[*start..*end])),
-                };
-                let t_coeffs = &t_poly.coeffs;
-                let n = t_coeffs.len();
-                let mut acc = vec![F::zero(); m];
-                for i in 0..m {
-                    let w = u_weights[*start + i];
-                    if w.is_zero() {
-                        continue;
-                    }
-                    let a = xs[*start + i];
-                    let mut carry = t_coeffs[n - 1];
-                    acc[n - 2] += w * carry;
-                    for k in (1..n - 1).rev() {
-                        carry = t_coeffs[k] + carry * a;
-                        acc[k - 1] += w * carry;
-                    }
-                }
-                DensePolynomial::from_coefficients_vec(acc)
-            }
-            SubproductNode::Internal {
-                start,
-                end,
-                left,
-                right,
-                cached_fft,
-                ..
-            } => {
-                let len = end - start;
-                let (n_l, n_r) = if parallel && len >= 512 {
-                    rayon::join(
-                        || Self::interp_node(left, xs, u_weights, parallel),
-                        || Self::interp_node(right, xs, u_weights, parallel),
-                    )
-                } else {
-                    (
-                        Self::interp_node(left, xs, u_weights, parallel),
-                        Self::interp_node(right, xs, u_weights, parallel),
-                    )
-                };
-                if n_l.is_zero() && n_r.is_zero() {
-                    return DensePolynomial::zero();
-                }
-                if let Some(cf) = cached_fft {
-                    let mut buf = vec![F::zero(); cf.fft_size];
-                    if !n_l.is_zero() {
-                        let mut nl_fft = n_l.coeffs;
-                        nl_fft.resize(cf.fft_size, F::zero());
-                        cf.plan.forward_in_place(&mut nl_fft);
-                        for (b, (&nl, &tr)) in buf.iter_mut().zip(nl_fft.iter().zip(&cf.right_fft))
-                        {
-                            *b += nl * tr;
-                        }
-                    }
-                    if !n_r.is_zero() {
-                        let mut nr_fft = n_r.coeffs;
-                        nr_fft.resize(cf.fft_size, F::zero());
-                        cf.plan.forward_in_place(&mut nr_fft);
-                        for (b, (&nr, &tl)) in buf.iter_mut().zip(nr_fft.iter().zip(&cf.left_fft)) {
-                            *b += nr * tl;
-                        }
-                    }
-                    cf.plan.inverse_in_place(&mut buf);
-                    return DensePolynomial::from_coefficients_vec(buf);
-                }
-                if !n_l.is_zero() && !n_r.is_zero() {
-                    let t_r = right.poly_or_compute(xs);
-                    let t_l = left.poly_or_compute(xs);
-                    if n_l.coeffs.len().min(t_r.coeffs.len()) > TREE_BASE
-                        && n_r.coeffs.len().min(t_l.coeffs.len()) > TREE_BASE
-                        && let Some(domain) = GeneralEvaluationDomain::<F>::new(len)
-                    {
-                        let mut a = n_l.coeffs;
-                        domain.fft_in_place(&mut a);
-                        let mut b = t_r.coeffs.clone();
-                        domain.fft_in_place(&mut b);
-                        a.par_iter_mut().zip(&b).for_each(|(x, &y)| *x *= y);
-                        drop(b);
-
-                        let mut c = n_r.coeffs;
-                        domain.fft_in_place(&mut c);
-                        let mut d = t_l.coeffs.clone();
-                        domain.fft_in_place(&mut d);
-                        a.par_iter_mut()
-                            .zip(c.par_iter().zip(&d))
-                            .for_each(|(dst, (&cv, &dv))| *dst += cv * dv);
-                        drop(c);
-                        drop(d);
-
-                        domain.ifft_in_place(&mut a);
-                        return DensePolynomial::from_coefficients_vec(a);
-                    }
-                    let p1 = poly_mul_fast(&n_l, &t_r);
-                    let p2 = poly_mul_fast(&n_r, &t_l);
-                    return &p1 + &p2;
-                }
-                if !n_l.is_zero() {
-                    let t_r = right.poly_or_compute(xs);
-                    poly_mul_fast(&n_l, &t_r)
-                } else {
-                    let t_l = left.poly_or_compute(xs);
-                    poly_mul_fast(&n_r, &t_l)
-                }
             }
         }
     }
@@ -2468,6 +2503,52 @@ mod tests {
         let mut inv = fwd;
         plan.inverse_in_place(&mut inv);
         assert_eq!(inv, input, "Bluestein inverse round-trip failed");
+    }
+
+    #[test]
+    fn interpolate_pair_takes_the_weighted_values() {
+        use ark_ff::UniformRand;
+        let mut rng = ark_std::test_rng();
+        // Leaf only, schoolbook nodes, transform nodes, and sizes with uneven halves; weights
+        // with zeros and with whole zero subtrees.
+        for n in [1usize, 2, 64, 65, 130, 131, 256, 512, 513, 600, 3000] {
+            let xs: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+            let wa: Vec<Fr> = (0..n)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        Fr::zero()
+                    } else {
+                        Fr::rand(&mut rng)
+                    }
+                })
+                .collect();
+            let wb: Vec<Fr> = (0..n)
+                .map(|i| {
+                    if i < n / 2 {
+                        Fr::zero()
+                    } else {
+                        Fr::rand(&mut rng)
+                    }
+                })
+                .collect();
+            let (a, b) = interpolate_pair(&xs, &wa, &wb);
+            assert!(a.coeffs.len() <= n && b.coeffs.len() <= n);
+            for (k, &x) in xs.iter().enumerate() {
+                // At its own point only term `k` survives: `w[k] * prod_{j != k} (x - xs[j])`.
+                let others: Fr = xs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != k)
+                    .map(|(_, &xj)| x - xj)
+                    .product();
+                assert_eq!(a.evaluate(&x), wa[k] * others, "a, n = {n}, k = {k}");
+                assert_eq!(b.evaluate(&x), wb[k] * others, "b, n = {n}, k = {k}");
+            }
+        }
+        assert_eq!(
+            interpolate_pair::<Fr>(&[], &[], &[]),
+            (DensePolynomial::zero(), DensePolynomial::zero())
+        );
     }
 
     #[test]
