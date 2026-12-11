@@ -3559,7 +3559,7 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     let koshelev = rows.is_koshelev();
     let (g1_done, early_masks) = std::thread::scope(|sc| {
         // Koshelev triples are encoded on the host, which then has no cores to spare.
-        let early = (!koshelev && device_encodes())
+        let early = (!koshelev && can_overlap_device_work())
             .then(|| form_oracle.as_sync())
             .flatten()
             .map(|oracle| {
@@ -3719,11 +3719,12 @@ fn encrypt_bn254_rows<W: Write, H: FormOracle, K: Kdf>(
     Ok(header)
 }
 
-/// True if a device encodes the fixed-base streams, leaving host cores idle meanwhile.
-fn device_encodes() -> bool {
+/// A device leaves cores free for form evaluation. Inside a Rayon worker the
+/// caller owns the thread budget, so keep that work inline on the same pool.
+fn can_overlap_device_work() -> bool {
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]
     {
-        crate::gpu::GpuContext::global().is_some()
+        rayon::current_thread_index().is_none() && crate::gpu::GpuContext::global().is_some()
     }
     #[cfg(not(all(feature = "cuda", not(target_os = "macos"))))]
     {
@@ -4263,7 +4264,7 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             // While a device folds L1 and L2 the host has cores to spare: an oracle that
             // threads can share computes the witness scalars meanwhile, on a pool of its own.
             // A zero key weight still ends the decryption before any fold error is reported.
-            let shared = (!koshelev && device_encodes())
+            let shared = (!koshelev && can_overlap_device_work())
                 .then(|| form_oracle.as_sync())
                 .flatten();
             let (scalars, folded) = match shared {
@@ -6490,6 +6491,7 @@ mod tests {
             .build()
             .unwrap();
         let got = pool.install(|| {
+            assert!(!can_overlap_device_work());
             let mut cur = g1.as_slice();
             let mut buf = vec![0u8; DEC_ROW_FOLD_CHUNK_PTS * BN254_G1_COMPRESSED_BYTES];
             fold_g1_rows(&mut cur, &bits, rows, &mut buf).unwrap()

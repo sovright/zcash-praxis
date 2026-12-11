@@ -851,19 +851,33 @@ fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
     Ok(())
 }
 
+fn print_gpu_backend() {
+    #[cfg(feature = "gpu")]
+    {
+        let backend = if cfg!(target_os = "macos") {
+            "Metal"
+        } else if cfg!(feature = "cuda") {
+            "CUDA"
+        } else {
+            println!("  GPU backend: unavailable (CPU fallback)");
+            return;
+        };
+        match praxis_core::gpu::GpuContext::global() {
+            Some(ctx) => println!("  GPU backend: {backend} ({})", ctx.device_name()),
+            None => println!("  GPU backend: {backend} unavailable (CPU fallback)"),
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    println!("  GPU backend: disabled (CPU-only build)");
+}
+
 fn cmd_bench() -> Result<(), String> {
     println!("=== zcash-praxis Hardware Benchmark ===");
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     println!("  CPU logical threads    : {threads}");
-    #[cfg(feature = "gpu")]
-    {
-        match praxis_core::gpu::GpuContext::global() {
-            Some(ctx) => println!("  Metal GPU backend      : ACTIVE ({})", ctx.device_name()),
-            None => println!("  Metal GPU backend      : unavailable (CPU fallback)"),
-        }
-    }
+    print_gpu_backend();
 
     let t0 = Instant::now();
     let (rel, wit, cm) = compile_native_2chain_groth16_in_params_main()
@@ -1771,15 +1785,7 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
 
     if !options.json_out {
         println!("=== zcash-praxis Production 100-Bit End-to-End Experiment ===");
-        #[cfg(feature = "gpu")]
-        {
-            match praxis_core::gpu::GpuContext::global() {
-                Some(ctx) => println!("  Metal GPU backend: ACTIVE ({})", ctx.device_name()),
-                None => println!("  Metal GPU backend: unavailable (CPU fallback)"),
-            }
-        }
-        #[cfg(not(feature = "gpu"))]
-        println!("  Metal GPU backend: disabled (CPU-only build)");
+        print_gpu_backend();
     }
 
     if tier == "small" || tier == "all" {

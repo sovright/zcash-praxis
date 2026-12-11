@@ -165,6 +165,12 @@ cargo run --release --bin zcash-praxis -- prod-e2e --tier medium --compact --ct-
 cargo run --release --bin zcash-praxis -- prod-e2e --tier medium --compact --ct-dir target/praxis-ct --reuse-ct --decrypt-memory medium --profile
 ```
 
+### Optional BN254 GPU backends
+
+On macOS use `--features gpu` for Metal. On other platforms use `--features cuda` for NVIDIA with the CUDA driver and NVRTC available at runtime. For example, run `cargo run --release -p praxis-cli --features cuda -- prod-e2e --tier small --compact --hash-ct`. The terminal report names the initialized backend. Individual operations can still fall back to CPU.
+
+Set `PRAXIS_DISABLE_GPU=1` to compare against the CPU path or `PRAXIS_CUDA_DEBUG=1` to diagnose initialization. On a GPU runner use `PRAXIS_REQUIRE_CUDA=1 cargo test --release -p ark-bn254-metal --features cuda` to fail device tests if the backend cannot initialize.
+
 ### Live Measured Production 100-Bit End-to-End Results (`prod-e2e --features gpu`)
 
 Measured **end-to-end on disk** on an Apple M1 Max laptop (10 CPU cores + 32-core Metal GPU, `cargo run --release --features gpu --bin zcash-praxis -- prod-e2e --tier <small|medium|main>`) at full **100-bit Praxis security** (`n = 4608, K1 = 192, K2 = 12, g = 1,736,375,024,658,487`), streaming real `ZCPX` v1 ciphertexts to disk and recovering the exact 256-bit secret via constant-RAM streaming decrypt + live 100-bit Metal GPU Kangaroo:
