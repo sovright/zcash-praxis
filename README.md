@@ -154,6 +154,23 @@ The following table reports the original benchmarks on a 10-core Apple M1 Max wi
 | Hardened v2 Demo Apps (`demo-secure`) | App 1 Swap (`0.85 MiB`): **`1.36s`** (**4/4 attacks rejected**); App 2 Marketplace (`Hardened`, `0.98 MiB`): **`830ms`** (**5/5 attacks rejected**, pinned VK + finality enforcement) |
 | Cut-and-Choose VWE (`vwe-demo --rounds 6`, `13.82 MiB` `ZVWE`) | Create **`1.67s`**, buyer **pre-pay verify** **`572ms`** (0-alloc streaming BLAKE3 replay, **4/4 seller cheats caught**), post-pay claim **`226ms` (8.0× faster!, `s · SpendAuthG == Y`)** |
 
+### BN254 benchmark memory and profiling
+
+`prod-e2e` accepts independent `--encrypt-memory` and `--decrypt-memory` presets. The CPU comb tables use about 9 MiB (`low`), 31 MiB (`medium`) or 104 MiB (`high`, the default). Large batches build these tables on demand. Each preset stays cached until process exit. Library callers can choose a smaller preset from the first call with the `_with_memory` encryption functions. The decryption search uses no table by default (`low`), up to 1 GiB (`medium`) or up to 4 GiB (`high`). These amounts cover the tables alone.
+
+Use `--profile` for phase timings and `--hash-ct` to compare ciphertexts. The second command reuses the first ciphertext to measure decryption separately.
+
+```sh
+cargo run --release --bin zcash-praxis -- prod-e2e --tier medium --compact --ct-dir target/praxis-ct --hash-ct --profile
+cargo run --release --bin zcash-praxis -- prod-e2e --tier medium --compact --ct-dir target/praxis-ct --reuse-ct --decrypt-memory medium --profile
+```
+
+### Optional BN254 GPU backends
+
+On macOS use `--features gpu` for Metal. On other platforms use `--features cuda` for NVIDIA with the CUDA driver and NVRTC available at runtime. For example, run `cargo run --release -p praxis-cli --features cuda -- prod-e2e --tier small --compact --hash-ct`. The terminal report names the initialized backend. Individual operations can still fall back to CPU.
+
+Set `PRAXIS_DISABLE_GPU=1` to compare against the CPU path or `PRAXIS_CUDA_DEBUG=1` to diagnose initialization. On a GPU runner use `PRAXIS_REQUIRE_CUDA=1 cargo test --release -p ark-bn254-metal --features cuda` to fail device tests if the backend cannot initialize.
+
 ### Live Measured Production 100-Bit End-to-End Results (`prod-e2e --features gpu`)
 
 Measured **end-to-end on disk** on an Apple M1 Max laptop (10 CPU cores + 32-core Metal GPU, `cargo run --release --features gpu --bin zcash-praxis -- prod-e2e --tier <small|medium|main>`) at full **100-bit Praxis security** (`n = 4608, K1 = 192, K2 = 12, g = 1,736,375,024,658,487`), streaming real `ZCPX` v1 ciphertexts to disk and recovering the exact 256-bit secret via constant-RAM streaming decrypt + live 100-bit Metal GPU Kangaroo:

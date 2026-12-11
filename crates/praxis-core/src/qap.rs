@@ -1286,9 +1286,10 @@ fn interpolate_pair_node<F: FftField>(
     } else {
         (left(), right())
     };
-    // The vanishing polynomial has degree `len`, the interpolants less.
+    // Both cross terms have degree below `len`. The vanishing product has one
+    // extra coefficient, always 1, which we can restore after the inverse FFT.
     let domain = (mid.min(len - mid) > TREE_BASE)
-        .then(|| GeneralEvaluationDomain::<F>::new(len + 1))
+        .then(|| GeneralEvaluationDomain::<F>::new(len))
         .flatten();
     let Some(domain) = domain else {
         let cross = |l: &[F], r: &[F]| {
@@ -1351,7 +1352,13 @@ fn interpolate_pair_node<F: FftField>(
     let t = if with_vanishing {
         let mut t: Vec<F> = tle.par_iter().zip(tre).map(|(&x, &y)| x * y).collect();
         coset_ifft(&domain, &mut t);
-        trim_zeros(&mut t);
+        if domain.size() == len {
+            // Modulo X^len - 1 the leading monomial wrapped into the constant.
+            t[0] -= F::one();
+            t.push(F::one());
+        } else {
+            trim_zeros(&mut t);
+        }
         t
     } else {
         Vec::new()
@@ -3184,7 +3191,7 @@ mod tests {
         let mut rng = ark_std::test_rng();
         // Leaf only, schoolbook nodes, transform nodes, and sizes with uneven halves; weights
         // with zeros and with whole zero subtrees.
-        for n in [1usize, 2, 64, 65, 130, 131, 600, 3000] {
+        for n in [1usize, 2, 64, 65, 130, 131, 256, 512, 513, 600, 3000] {
             let xs: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
             let wa: Vec<Fr> = (0..n)
                 .map(|i| {

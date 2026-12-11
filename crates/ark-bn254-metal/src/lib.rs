@@ -1,9 +1,6 @@
-//! Optional Metal GPU compute backend for BN254 field arithmetic, fixed-base
-//! 10-bit signed Booth point encoding, and parallel `Fq12` Pollard's Kangaroo.
-//!
-//! Automatically falls back to the CPU `Bn254Groups` backend when Metal is unavailable
-//! (e.g., non-macOS hosts, sandboxed environments without IOKit GPU access, or when
-//! `PRAXIS_DISABLE_GPU` is set).
+//! Optional BN254 GPU acceleration for Metal on macOS and CUDA on other
+//! platforms with the `cuda` feature. The CPU fallback remains available
+//! when the device cannot initialize or `PRAXIS_DISABLE_GPU=1` is set.
 
 pub mod aarch64_fq;
 pub mod booth;
@@ -48,8 +45,7 @@ fn gpu_disabled_by_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Handle to an initialized Metal compute context (macOS) or an unconstructible
-/// zero-sized stub on non-macOS platforms.
+/// Handle to an initialized Metal compute context.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Debug)]
 pub struct GpuContext {
@@ -69,10 +65,9 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    /// Attempt to initialize the Metal GPU backend.
-    ///
-    /// Returns `None` if `PRAXIS_DISABLE_GPU` is truthy (`"1"|"true"|"yes"`),
-    /// on non-macOS targets, if no Metal device is exposed, or if shader compilation fails.
+    /// Initialize the platform's GPU backend. Returns `None` when disabled
+    /// (`PRAXIS_DISABLE_GPU=1`, `true`, or `yes`), unavailable, or if kernel
+    /// compilation fails.
     pub fn try_init() -> Option<Self> {
         if gpu_disabled_by_env() {
             return None;

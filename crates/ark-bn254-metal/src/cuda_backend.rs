@@ -470,6 +470,9 @@ impl CudaBackend {
                         .is_ok()
             };
             if !libs_present {
+                if std::env::var_os("PRAXIS_CUDA_DEBUG").is_some() {
+                    eprintln!("praxis-cuda: CUDA driver or NVRTC library unavailable");
+                }
                 return None;
             }
         }
@@ -481,7 +484,18 @@ impl CudaBackend {
         // The first device the kernels can be built for and loaded on.
         #[cfg(not(feature = "hip"))]
         let (ctx, module) = {
-            let devices = usize::try_from(CudaContext::device_count().ok()?).ok()?;
+            let debug_cuda = std::env::var_os("PRAXIS_CUDA_DEBUG").is_some();
+            let devices = CudaContext::device_count()
+                .inspect_err(|e| {
+                    if debug_cuda {
+                        eprintln!("praxis-cuda: device discovery failed: {e}");
+                    }
+                })
+                .ok()?;
+            if debug_cuda && devices == 0 {
+                eprintln!("praxis-cuda: no devices found");
+            }
+            let devices = usize::try_from(devices).ok()?;
             let supported = nvrtc_archs();
             (0..devices).find_map(|ordinal| {
                 let ctx = CudaContext::new(ordinal).ok()?;
@@ -507,7 +521,6 @@ impl CudaBackend {
                     options: vec![format!("--gpu-architecture=compute_{arch}")],
                     ..Default::default()
                 };
-                let debug_cuda = std::env::var_os("PRAXIS_CUDA_DEBUG").is_some();
                 let ptx = match compile_ptx_with_opts(KANGAROO_SRC, opts) {
                     Ok(ptx) => ptx,
                     Err(e) => {

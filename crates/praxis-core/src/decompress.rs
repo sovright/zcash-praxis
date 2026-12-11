@@ -99,6 +99,9 @@ fn parse_fq(bytes: &[u8]) -> Option<Fq> {
 }
 
 fn split_flags(slot: &[u8], buf: &mut [u8]) -> Option<bool> {
+    if slot.len() != buf.len() {
+        return None;
+    }
     buf.copy_from_slice(slot);
     let last = buf.len() - 1;
     let flags = buf[last] >> 6;
@@ -119,10 +122,10 @@ fn g2_err(e: ark_serialize::SerializationError) -> PraxisError {
 }
 
 fn g1_reference(slot: &[u8]) -> Result<G1Affine> {
-    if slot.len() == 32
-        && (slot[31] & 0x40) != 0
-        && (slot[31] != 0x40 || slot[..31].iter().any(|&b| b != 0))
-    {
+    if slot.len() != 32 {
+        return Err(g1_err(ark_serialize::SerializationError::InvalidData));
+    }
+    if (slot[31] & 0x40) != 0 && (slot[31] != 0x40 || slot[..31].iter().any(|&b| b != 0)) {
         return Err(PraxisError::DecryptionError(
             "G1 deserialize failed: non-canonical infinity encoding".into(),
         ));
@@ -131,10 +134,10 @@ fn g1_reference(slot: &[u8]) -> Result<G1Affine> {
 }
 
 fn g2_reference(slot: &[u8]) -> Result<G2Affine> {
-    if slot.len() == 64
-        && (slot[63] & 0x40) != 0
-        && (slot[63] != 0x40 || slot[..63].iter().any(|&b| b != 0))
-    {
+    if slot.len() != 64 {
+        return Err(g2_err(ark_serialize::SerializationError::InvalidData));
+    }
+    if (slot[63] & 0x40) != 0 && (slot[63] != 0x40 || slot[..63].iter().any(|&b| b != 0)) {
         return Err(PraxisError::DecryptionError(
             "G2 deserialize failed: non-canonical infinity encoding".into(),
         ));
@@ -255,6 +258,26 @@ mod tests {
         for ok in [true, false] {
             assert!(g1.iter().any(|s| g1_reference(s).is_ok() == ok));
             assert!(g2.iter().any(|s| g2_reference(s).is_ok() == ok));
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_slot_lengths_even_after_a_valid_infinity() {
+        let mut g1 = [0; 33];
+        g1[31] = 0x40;
+        let mut g2 = [0; 65];
+        g2[63] = 0x40;
+        for len in [0, 31, 33] {
+            assert!(matches!(
+                g1_decompress(&g1[..len]),
+                Err(PraxisError::DecryptionError(_))
+            ));
+        }
+        for len in [0, 63, 65] {
+            assert!(matches!(
+                g2_decompress(&g2[..len]),
+                Err(PraxisError::DecryptionError(_))
+            ));
         }
     }
 

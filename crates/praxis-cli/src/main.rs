@@ -111,6 +111,9 @@ CORE COMMANDS:
                              --compact-miller uses fewer witness variables in the main benchmark.
                              --inverse-miller selects the original reciprocal layout.
                              padded-fr2 runs the medium relation in the full main parameters.
+                             --ct-dir creates the directory and keeps per-tier ciphertexts there.
+                             --reuse-ct reuses existing files in that directory or creates missing ones.
+                             --hash-ct reports the BLAKE3 digest even with --skip-decrypt.
                              Memory traded for speed, set separately for each side:
                                --encrypt-memory  fixed-base tables: low ~10 MiB,
                                                  medium ~30 MiB, high ~100 MiB (default)
@@ -848,19 +851,33 @@ fn cmd_groth16_fused(args: &mut impl Iterator<Item = String>) -> Result<(), Stri
     Ok(())
 }
 
+fn print_gpu_backend() {
+    #[cfg(feature = "gpu")]
+    {
+        let backend = if cfg!(target_os = "macos") {
+            "Metal"
+        } else if cfg!(feature = "cuda") {
+            "CUDA"
+        } else {
+            println!("  GPU backend: unavailable (CPU fallback)");
+            return;
+        };
+        match praxis_core::gpu::GpuContext::global() {
+            Some(ctx) => println!("  GPU backend: {backend} ({})", ctx.device_name()),
+            None => println!("  GPU backend: {backend} unavailable (CPU fallback)"),
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    println!("  GPU backend: disabled (CPU-only build)");
+}
+
 fn cmd_bench() -> Result<(), String> {
     println!("=== zcash-praxis Hardware Benchmark ===");
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     println!("  CPU logical threads    : {threads}");
-    #[cfg(feature = "gpu")]
-    {
-        match praxis_core::gpu::GpuContext::global() {
-            Some(ctx) => println!("  Metal GPU backend      : ACTIVE ({})", ctx.device_name()),
-            None => println!("  Metal GPU backend      : unavailable (CPU fallback)"),
-        }
-    }
+    print_gpu_backend();
 
     let t0 = Instant::now();
     let (rel, wit, cm) = compile_native_2chain_groth16_in_params_main()
@@ -1122,7 +1139,7 @@ struct ProdE2eTierReport {
     encrypt_cpu_s: f64,
     decrypt_cpu_s: f64,
     encrypt_memory: &'static str,
-    /// Size of the CPU fixed-base tables; `null` when the ciphertext was reused.
+    /// CPU comb table budget for this preset, not measured RSS. Null for reused ciphertext.
     encrypt_table_bytes: Option<u64>,
     decrypt_memory: &'static str,
     /// Upper bound on the discrete-log table; `null` when decryption was skipped.
@@ -1336,7 +1353,7 @@ fn run_prod_e2e_tier(
     };
     let reuse_ct = match fs::metadata(&tmp_path) {
         Ok(meta) if options.reuse_ct => {
-            if meta.len() as usize != wire_bytes {
+            if !meta.is_file() || meta.len() != wire_bytes as u64 {
                 return Err(format!(
                     "{tier_name}: --reuse-ct: {} is {} bytes, expected {wire_bytes}; remove it or drop --reuse-ct",
                     tmp_path.display(),
@@ -1344,6 +1361,12 @@ fn run_prod_e2e_tier(
                 ));
             }
             true
+        }
+        Err(e) if options.reuse_ct && e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{tier_name}: inspect {} failed: {e}",
+                tmp_path.display()
+            ));
         }
         _ => false,
     };
@@ -1360,7 +1383,7 @@ fn run_prod_e2e_tier(
         let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
         if let Some(bytes) = encrypt_table_bytes {
             println!(
-                "  Encrypt memory   : {} ({:.0} MiB fixed-base tables)",
+                "  Encrypt memory   : {} ({:.0} MiB CPU table budget)",
                 options.encrypt_memory,
                 mib(bytes)
             );
@@ -1421,8 +1444,13 @@ fn run_prod_e2e_tier(
         .map_err(|e| format!("{tier_name}: {encrypt_name} failed: {e}"))?;
     } else if !reuse_ct {
         let _s = prof::span("enc");
-        let file = fs::File::create(&tmp_path)
-            .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
+        let file = if options.reuse_ct {
+            // A concurrent benchmark may have created this file since the metadata check.
+            fs::File::create_new(&tmp_path)
+        } else {
+            fs::File::create(&tmp_path)
+        }
+        .map_err(|e| format!("{tier_name}: create {} failed: {e}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, TimedIo(file));
         let (encrypt, encrypt_name): (fn(_, _, _, _, _, _, _) -> _, _) = if koshelev {
             (
@@ -1454,8 +1482,14 @@ fn run_prod_e2e_tier(
             .flush()
             .map_err(|e| format!("{tier_name}: flush failed: {e}"))?;
     }
-    let encrypt_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-    let encrypt_cpu_s = process_usage().cpu_secs - c_enc;
+    let (encrypt_ms, encrypt_cpu_s) = if reuse_ct {
+        (0.0, 0.0)
+    } else {
+        (
+            t_enc.elapsed().as_secs_f64() * 1000.0,
+            process_usage().cpu_secs - c_enc,
+        )
+    };
     let encrypt_mib_s = if reuse_ct {
         0.0
     } else {
@@ -1507,6 +1541,10 @@ fn run_prod_e2e_tier(
     } else {
         None
     };
+
+    if !json_out && let Some(hash) = &ct_blake3 {
+        println!("  Ciphertext BLAKE3: {hash}");
+    }
 
     let t_dec = Instant::now();
     let c_dec = process_usage().cpu_secs;
@@ -1575,8 +1613,14 @@ fn run_prod_e2e_tier(
             .map_err(|e| format!("{tier_name}: {decrypt_name} failed: {e}"))?,
         )
     };
-    let decrypt_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-    let decrypt_cpu_s = process_usage().cpu_secs - c_dec;
+    let (decrypt_ms, decrypt_cpu_s) = if options.skip_decrypt {
+        (0.0, 0.0)
+    } else {
+        (
+            t_dec.elapsed().as_secs_f64() * 1000.0,
+            process_usage().cpu_secs - c_dec,
+        )
+    };
     let decrypt_mib_s = if recovered.is_some() {
         wire_mib / (decrypt_ms / 1000.0)
     } else {
@@ -1734,19 +1778,14 @@ fn cmd_prod_e2e(args: &mut impl Iterator<Item = String>) -> Result<(), String> {
     if layout != MillerLoopLayout::Forward && !matches!(tier.as_str(), "main" | "all") {
         return Err("the reciprocal Miller layouts apply to the main tier".into());
     }
+    if let Some(dir) = &options.ct_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create --ct-dir {dir}: {e}"))?;
+    }
     let mut reports = Vec::new();
 
     if !options.json_out {
         println!("=== zcash-praxis Production 100-Bit End-to-End Experiment ===");
-        #[cfg(feature = "gpu")]
-        {
-            match praxis_core::gpu::GpuContext::global() {
-                Some(ctx) => println!("  Metal GPU backend: ACTIVE ({})", ctx.device_name()),
-                None => println!("  Metal GPU backend: unavailable (CPU fallback)"),
-            }
-        }
-        #[cfg(not(feature = "gpu"))]
-        println!("  Metal GPU backend: disabled (CPU-only build)");
+        print_gpu_backend();
     }
 
     if tier == "small" || tier == "all" {
