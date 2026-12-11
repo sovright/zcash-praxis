@@ -1,5 +1,6 @@
-//! Optional BN254 GPU acceleration for Metal on macOS and CUDA on other
-//! platforms with the `cuda` feature. The CPU fallback remains available
+//! Optional BN254 GPU acceleration for Metal on macOS and CUDA or HIP on
+//! other platforms. The `hip` feature selects ROCm in place of CUDA.
+//! The CPU fallback remains available
 //! when the device cannot initialize or `PRAXIS_DISABLE_GPU=1` is set.
 
 pub mod aarch64_fq;

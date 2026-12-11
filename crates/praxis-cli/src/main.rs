@@ -856,6 +856,8 @@ fn print_gpu_backend() {
     {
         let backend = if cfg!(target_os = "macos") {
             "Metal"
+        } else if cfg!(feature = "hip") {
+            "HIP"
         } else if cfg!(feature = "cuda") {
             "CUDA"
         } else {

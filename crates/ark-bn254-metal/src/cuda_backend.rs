@@ -449,8 +449,8 @@ fn dim(len: usize) -> Option<u32> {
 }
 
 impl CudaBackend {
-    /// Returns `None` if `libcuda`/`libnvrtc` are missing, no device is present, or the
-    /// kernel fails to compile.
+    /// Returns `None` if the selected runtime or compiler is missing, no device
+    /// is present, or the kernels fail to compile.
     pub(crate) fn try_init() -> Option<Self> {
         #[cfg(not(feature = "hip"))]
         {
@@ -549,13 +549,28 @@ impl CudaBackend {
         );
         #[cfg(feature = "hip")]
         let (ctx, module) = {
-            let devices = CudaContext::device_count().ok()?;
             let debug_hip = std::env::var_os("PRAXIS_CUDA_DEBUG").is_some();
+            let devices = CudaContext::device_count()
+                .inspect_err(|e| {
+                    if debug_hip {
+                        eprintln!("praxis-hip: device discovery failed: {e}");
+                    }
+                })
+                .ok()?;
+            if debug_hip && devices == 0 {
+                eprintln!("praxis-hip: no devices found");
+            }
             // Prefer the device with the most total VRAM (e.g. a discrete RX GPU over an iGPU),
             // falling back across all reported HIP devices if compilation fails.
             let mut candidates: Vec<(usize, usize, Arc<CudaContext>)> = (0..devices)
                 .filter_map(|ordinal| {
-                    let ctx = CudaContext::new(ordinal).ok()?;
+                    let ctx = CudaContext::new(ordinal)
+                        .inspect_err(|e| {
+                            if debug_hip {
+                                eprintln!("praxis-hip: cannot initialize device {ordinal}: {e}");
+                            }
+                        })
+                        .ok()?;
                     let total_mem = ctx.mem_get_info().map(|(_, total)| total).unwrap_or(0);
                     Some((total_mem, ordinal, ctx))
                 })
@@ -577,7 +592,7 @@ impl CudaBackend {
         let kangaroo_walkers = KANGAROO_WALKERS;
         let kangaroo_fn = module.load_function("kangaroo_step").ok()?;
         let fq12_mul_fn = module.load_function("fq12_mul_batch").ok()?;
-        let device_name = ctx.name().unwrap_or_else(|_| "CUDA device".into());
+        let device_name = ctx.name().unwrap_or_else(|_| "GPU device".into());
         #[cfg(not(feature = "hip"))]
         let fold_stream = ctx.new_stream().ok()?;
         #[cfg(feature = "hip")]
@@ -2545,9 +2560,9 @@ mod tests {
         if dev.is_none() {
             assert!(
                 !test_device_required(),
-                "PRAXIS_REQUIRE_CUDA is set but the CUDA backend did not initialize"
+                "PRAXIS_REQUIRE_CUDA is set but the GPU backend did not initialize"
             );
-            eprintln!("no CUDA device; skipping");
+            eprintln!("no GPU device; skipping");
         }
         dev
     }
