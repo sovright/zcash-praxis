@@ -2429,11 +2429,13 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     // A side thread computes it and then consumes the QP/RP points, which this thread
     // decompresses and hands over in bounded chunks between the L1/L2 folds and the G2 sectors.
     type G1Msms = (Vec<G1Projective>, Vec<G1Projective>, Vec<G1Projective>);
-    let scoped = std::thread::scope(|s| -> Result<Option<_>> {
+    let scoped = coop::pipeline_scope(|s, pool| -> Result<Option<_>> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<G1Affine>>(DEC_G1_STREAM_DEPTH);
         // `Ok(None)` means the stream ended before every QP/RP point arrived.
         let g1_handle = s.spawn(move || -> Result<Option<G1Msms>> {
-            let quot = prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x))?;
+            let mut quot = coop::compute(pool, move || {
+                prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x))
+            })?;
             let mut g1_scalars = Vec::with_capacity(DEC_G1_MSM_CHUNK_PTS);
 
             // QP[a]: accumulate hk_qp[j], ho_qp[j] via VariableBaseMSM, one chunk at a time.
@@ -2444,36 +2446,39 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 let Ok(pts) = rx.recv() else {
                     return Ok(None);
                 };
-                let _s_ph = prof::span("dec.g1.QP_msm");
                 let len = pts.len();
-                debug_assert!(len > 0 && start + len <= p.e1);
-                for j in 0..p.mq {
-                    g1_scalars.clear();
-                    let mut any_nz = false;
-                    for a in start..start + len {
-                        let ck = poly_coeff(&quot.hk, a + p.e1 * j);
-                        if !ck.is_zero() {
-                            any_nz = true;
+                (quot, g1_scalars, hk_qp, ho_qp) = coop::compute(pool, move || {
+                    let _s_ph = prof::span("dec.g1.QP_msm");
+                    debug_assert!(len > 0 && start + len <= p.e1);
+                    for j in 0..p.mq {
+                        g1_scalars.clear();
+                        let mut any_nz = false;
+                        for a in start..start + len {
+                            let ck = poly_coeff(&quot.hk, a + p.e1 * j);
+                            if !ck.is_zero() {
+                                any_nz = true;
+                            }
+                            g1_scalars.push(-ck);
                         }
-                        g1_scalars.push(-ck);
-                    }
-                    if any_nz {
-                        hk_qp[j] += msm_g1(&pts, &g1_scalars);
-                    }
+                        if any_nz {
+                            hk_qp[j] += msm_g1(&pts, &g1_scalars);
+                        }
 
-                    g1_scalars.clear();
-                    let mut any_nz_ho = false;
-                    for a in start..start + len {
-                        let co = poly_coeff(&quot.ho, a + p.e1 * j);
-                        if !co.is_zero() {
-                            any_nz_ho = true;
+                        g1_scalars.clear();
+                        let mut any_nz_ho = false;
+                        for a in start..start + len {
+                            let co = poly_coeff(&quot.ho, a + p.e1 * j);
+                            if !co.is_zero() {
+                                any_nz_ho = true;
+                            }
+                            g1_scalars.push(-co);
                         }
-                        g1_scalars.push(-co);
+                        if any_nz_ho {
+                            ho_qp[j] += msm_g1(&pts, &g1_scalars);
+                        }
                     }
-                    if any_nz_ho {
-                        ho_qp[j] += msm_g1(&pts, &g1_scalars);
-                    }
-                }
+                    (quot, g1_scalars, hk_qp, ho_qp)
+                });
                 start += len;
             }
 
@@ -2487,31 +2492,34 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 let Ok(pts) = rx.recv() else {
                     return Ok(None);
                 };
-                let _s_ph = prof::span("dec.g1.RP_msm");
                 let len = pts.len();
-                debug_assert!(len > 0 && len <= remaining_rp);
-                a_indices.clear();
-                for _ in 0..len {
-                    while a_cursor.is_multiple_of(p.u) {
+                (quot, g1_scalars, r_rp, a_cursor, a_indices) = coop::compute(pool, move || {
+                    let _s_ph = prof::span("dec.g1.RP_msm");
+                    debug_assert!(len > 0 && len <= remaining_rp);
+                    a_indices.clear();
+                    for _ in 0..len {
+                        while a_cursor.is_multiple_of(p.u) {
+                            a_cursor += 1;
+                        }
+                        a_indices.push(a_cursor);
                         a_cursor += 1;
                     }
-                    a_indices.push(a_cursor);
-                    a_cursor += 1;
-                }
-                for (j, acc) in r_rp.iter_mut().enumerate().take(p.wr) {
-                    g1_scalars.clear();
-                    let mut any_nz = false;
-                    for &a in &a_indices {
-                        let c = poly_coeff(&quot.r, a + p.u * p.e1p * j);
-                        if !c.is_zero() {
-                            any_nz = true;
+                    for (j, acc) in r_rp.iter_mut().enumerate().take(p.wr) {
+                        g1_scalars.clear();
+                        let mut any_nz = false;
+                        for &a in &a_indices {
+                            let c = poly_coeff(&quot.r, a + p.u * p.e1p * j);
+                            if !c.is_zero() {
+                                any_nz = true;
+                            }
+                            g1_scalars.push(-c);
                         }
-                        g1_scalars.push(-c);
+                        if any_nz {
+                            *acc += msm_g1(&pts, &g1_scalars);
+                        }
                     }
-                    if any_nz {
-                        *acc += msm_g1(&pts, &g1_scalars);
-                    }
-                }
+                    (quot, g1_scalars, r_rp, a_cursor, a_indices)
+                });
                 remaining_rp -= len;
             }
             Ok(Some((hk_qp, ho_qp, r_rp)))
