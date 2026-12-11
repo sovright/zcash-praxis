@@ -18,6 +18,36 @@ fn on_pool_thread() -> bool {
     rayon::current_thread_index().is_some()
 }
 
+/// Keep blocking channel receives on an OS thread. If the caller is a Rayon worker,
+/// give that thread a way to submit individual compute jobs to the caller's pool.
+/// Spawning the entire consumer on Rayon would deadlock if the only worker ran
+/// it while the producer was still filling the channel.
+pub(crate) fn pipeline_scope<'env, R>(
+    f: impl for<'s, 'e> FnOnce(&'s std::thread::Scope<'s, 'e>, Option<&'s rayon::Scope<'env>>) -> R,
+) -> R {
+    if on_pool_thread() {
+        rayon::in_place_scope(|pool| std::thread::scope(|s| f(s, Some(pool))))
+    } else {
+        std::thread::scope(|s| f(s, None))
+    }
+}
+
+/// Called only from the pipeline's OS thread. The caller cooperatively serves
+/// the pool during sends and joins, including on an early return or panic.
+pub(crate) fn compute<'env, T: Send + 'env>(
+    pool: Option<&rayon::Scope<'env>>,
+    f: impl FnOnce() -> T + Send + 'env,
+) -> T {
+    let Some(pool) = pool else { return f() };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    pool.spawn(move |_| {
+        let _ = tx.send(catch_unwind(AssertUnwindSafe(f)));
+    });
+    rx.recv()
+        .expect("compute job dropped")
+        .unwrap_or_else(|panic| resume_unwind(panic))
+}
+
 /// Polls `done` on a pool worker, running queued jobs between polls.
 fn wait(mut done: impl FnMut() -> bool) {
     while !done() {
@@ -101,6 +131,28 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn pipeline_compute_stays_in_the_callers_pool() {
+        for workers in [1, 2] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                pipeline_scope(|s, caller| {
+                    let pool = &pool;
+                    let side = s.spawn(move || {
+                        compute(caller, move || {
+                            assert!(pool.current_thread_index().is_some());
+                            (0..100_u64).into_par_iter().sum::<u64>()
+                        })
+                    });
+                    assert_eq!(join(side).unwrap(), 4950);
+                });
+            });
+        }
+    }
 
     /// A side thread that needs the pool, joined from the pool's only worker.
     #[test]

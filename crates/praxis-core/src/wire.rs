@@ -3439,6 +3439,7 @@ fn prepare_g2_row_bases<F: PrimeField>(
 /// True streaming BN254 encryption directly to any `Write` sink using `SparsePublicParams`
 /// and `rayon` row-level parallelism — produces the exact byte-for-byte canonical `ZCPX`
 /// stream without holding the full ciphertext in RAM or materializing dense QAP polynomials.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -3462,6 +3463,7 @@ pub fn encrypt_streaming_bn254_with_coins<W: Write, H: FormOracle, K: Kdf>(
 
 /// Deterministic raw ZCPX v3 encryption with explicit randomness. For fixed coins, the
 /// body is the corresponding v1 body with publicly unused column suffixes deleted.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_compact_with_coins<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -3486,6 +3488,7 @@ pub fn encrypt_streaming_bn254_compact_with_coins<W: Write, H: FormOracle, K: Kd
 
 /// Deterministic raw ZCPX v5 encryption with explicit randomness: compact column projection
 /// plus Koshelev 96-byte 3-point `G1` batch compression (exact same byte length as v3).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_koshelev_with_coins<W: Write, H: FormOracle, K: Kdf>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -3831,6 +3834,7 @@ fn stream_bn254_g1<W: Write>(
 }
 
 /// Randomized streaming BN254 encryption directly to a `Write` sink.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -3866,6 +3870,7 @@ pub fn encrypt_streaming_bn254_with_memory<W: Write, H: FormOracle, K: Kdf, R: R
 
 /// Randomized ZCPX v3 encryption for a BN254 relation, preserving full-size cryptographic
 /// parameters while omitting unused trailing columns. This format requires the v3 reader.
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_compact<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -3887,6 +3892,7 @@ pub fn encrypt_streaming_bn254_compact<W: Write, H: FormOracle, K: Kdf, R: Rng>(
 
 /// Randomized ZCPX v5 encryption for a BN254 relation: compact column projection plus
 /// Koshelev 96-byte 3-point `G1` batch compression (exact same byte length as v3).
+/// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
 pub fn encrypt_streaming_bn254_koshelev<W: Write, H: FormOracle, K: Kdf, R: Rng>(
     w: &mut W,
     pp: &SparsePublicParams,
@@ -4143,14 +4149,16 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
     // A side thread computes it and then consumes the QP/RP points, which this thread
     // decompresses and hands over in bounded chunks between the L1/L2 folds and the G2 sectors.
     type G1Msms = (Vec<G1Projective>, Vec<G1Projective>, Vec<G1Projective>);
-    let scoped = std::thread::scope(|s| -> Result<Option<_>> {
+    let scoped = coop::pipeline_scope(|s, pool| -> Result<Option<_>> {
         let g1_chunks = p.e1.div_ceil(DEC_G1_MSM_CHUNK_PTS)
             + ((p.u - 1) * p.e1p).div_ceil(DEC_G1_MSM_CHUNK_PTS);
         let (tx, rx) =
             std::sync::mpsc::sync_channel::<Vec<G1Affine>>(dec_g1_stream_depth(g1_chunks));
         // `Ok(None)` means the stream ended before every QP/RP point arrived.
         let g1_handle = s.spawn(move || -> Result<Option<G1Msms>> {
-            let quot = prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x))?;
+            let mut quot = coop::compute(pool, move || {
+                prof::time("dec.quot", || pp.qap.honest_quot(p, &pp.relation, x))
+            })?;
             // QP[a]: accumulate hk_qp[j] and ho_qp[j] (interleaved here), one chunk at a time.
             let mut g1_scalars = Vec::new();
             let mut qp = vec![G1Projective::zero(); 2 * p.mq];
@@ -4159,12 +4167,15 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 let Ok(pts) = rx.recv() else {
                     return Ok(None);
                 };
-                let _s_ph = prof::span("dec.g1.QP_msm");
                 let len = pts.len();
-                debug_assert!(len > 0 && start + len <= p.e1);
-                msm_g1_accumulate(&pts, &mut qp, &mut g1_scalars, |k, i| {
-                    let poly = if k % 2 == 0 { &quot.hk } else { &quot.ho };
-                    -poly_coeff(poly, start + i + p.e1 * (k / 2))
+                (quot, g1_scalars, qp) = coop::compute(pool, move || {
+                    let _s_ph = prof::span("dec.g1.QP_msm");
+                    debug_assert!(len > 0 && start + len <= p.e1);
+                    msm_g1_accumulate(&pts, &mut qp, &mut g1_scalars, |k, i| {
+                        let poly = if k % 2 == 0 { &quot.hk } else { &quot.ho };
+                        -poly_coeff(poly, start + i + p.e1 * (k / 2))
+                    });
+                    (quot, g1_scalars, qp)
                 });
                 start += len;
             }
@@ -4180,19 +4191,22 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
                 let Ok(pts) = rx.recv() else {
                     return Ok(None);
                 };
-                let _s_ph = prof::span("dec.g1.RP_msm");
                 let len = pts.len();
-                debug_assert!(len > 0 && len <= remaining_rp);
-                a_indices.clear();
-                for _ in 0..len {
-                    while a_cursor.is_multiple_of(p.u) {
+                (quot, g1_scalars, r_rp, a_cursor, a_indices) = coop::compute(pool, move || {
+                    let _s_ph = prof::span("dec.g1.RP_msm");
+                    debug_assert!(len > 0 && len <= remaining_rp);
+                    a_indices.clear();
+                    for _ in 0..len {
+                        while a_cursor.is_multiple_of(p.u) {
+                            a_cursor += 1;
+                        }
+                        a_indices.push(a_cursor);
                         a_cursor += 1;
                     }
-                    a_indices.push(a_cursor);
-                    a_cursor += 1;
-                }
-                msm_g1_accumulate(&pts, &mut r_rp, &mut g1_scalars, |j, i| {
-                    -poly_coeff(&quot.r, a_indices[i] + p.u * p.e1p * j)
+                    msm_g1_accumulate(&pts, &mut r_rp, &mut g1_scalars, |j, i| {
+                        -poly_coeff(&quot.r, a_indices[i] + p.u * p.e1p * j)
+                    });
+                    (quot, g1_scalars, r_rp, a_cursor, a_indices)
                 });
                 remaining_rp -= len;
             }

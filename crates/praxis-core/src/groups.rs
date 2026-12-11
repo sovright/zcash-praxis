@@ -819,7 +819,7 @@ impl Bn254Groups {
     /// CPU tables of a given memory preset, whose points come out normalized.
     #[cfg_attr(feature = "gpu", allow(dead_code))]
     pub(crate) fn batch_enc1_affine_with(exps: &[Fr], memory: MemoryPreset) -> Vec<G1Affine> {
-        if cfg!(target_os = "macos") || exps.len() < PAR_THRESHOLD {
+        if cfg!(all(feature = "gpu", target_os = "macos")) || exps.len() < PAR_THRESHOLD {
             return Self::batch_enc1_affine(exps);
         }
         let comb = g1_comb(memory);
@@ -869,7 +869,7 @@ impl Bn254Groups {
     /// [`Self::batch_enc2_affine`] for a stream, as [`Self::batch_enc1_affine_with`].
     #[cfg_attr(all(feature = "gpu", target_os = "macos"), allow(dead_code))]
     pub(crate) fn batch_enc2_affine_with(exps: &[Fr], memory: MemoryPreset) -> Vec<G2Affine> {
-        if cfg!(target_os = "macos") || exps.len() < PAR_THRESHOLD {
+        if cfg!(all(feature = "gpu", target_os = "macos")) || exps.len() < PAR_THRESHOLD {
             return Self::batch_enc2_affine(exps);
         }
         let comb = g2_comb(memory);
@@ -902,6 +902,7 @@ impl Bn254Groups {
     }
 
     /// Fused fixed-base `G1` batch encode + normalize + compressed serialize into reusable scratch.
+    /// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
     pub fn batch_enc1_compressed_into(
         exps: &[Fr],
         proj_scratch: &mut Vec<G1Projective>,
@@ -997,6 +998,7 @@ impl Bn254Groups {
     }
 
     /// Fused fixed-base `G2` batch encode + normalize + compressed serialize into reusable scratch.
+    /// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
     pub fn batch_enc2_compressed_into(
         exps: &[Fr],
         proj_scratch: &mut Vec<G2Projective>,

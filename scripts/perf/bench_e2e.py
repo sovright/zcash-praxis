@@ -24,7 +24,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tier", default="small")
-    ap.add_argument("--metric", default="total")
+    ap.add_argument(
+        "--metric", default="total", choices=["total", "encrypt", "decrypt", "det", "dlog"]
+    )
     ap.add_argument("--bin", default=os.path.join(ROOT, "target/release/zcash-praxis"))
     ap.add_argument("--out", help="write the raw JSON report here")
     ap.add_argument("--compact", action="store_true", help="ZCPX v3 (prod-e2e --compact)")

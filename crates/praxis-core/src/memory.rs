@@ -36,7 +36,12 @@ impl MemoryPreset {
     /// Every preset, smallest first.
     pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
 
-    /// Preset used by [`crate::encrypt_streaming_bn254`].
+    /// Default for streaming BN254 encryption and compressed batch encoding.
+    ///
+    /// Large CPU batches lazily build G1 and G2 comb tables (~104 MiB combined).
+    /// They stay allocated until process exit. Each additional preset used has its
+    /// own cache (~145 MiB combined for all three). To limit this cost, use e.g.
+    /// [`crate::encrypt_streaming_bn254_with_memory`] with [`Self::Low`] from the start.
     pub const ENCRYPT_DEFAULT: Self = Self::High;
 
     /// Preset used by [`crate::decrypt_streaming_bn254`]: no table, so decryption needs no
