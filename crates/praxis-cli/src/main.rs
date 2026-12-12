@@ -5174,7 +5174,11 @@ mod tests {
             parse_adaptor_curve("secp256k1").unwrap(),
             AdaptorCurveId::Secp256k1
         );
-        assert!(parse_adaptor_curve("ed25519").is_err());
+        assert_eq!(
+            parse_adaptor_curve("ed25519").unwrap(),
+            AdaptorCurveId::Ed25519
+        );
+        assert!(parse_adaptor_curve("bn254").is_err());
 
         let mut empty = std::iter::empty::<String>();
         assert!(ensure_no_extra_args("params-info", &mut empty).is_ok());
