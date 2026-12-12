@@ -436,12 +436,9 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         // Z_gates(X) = P_delta(X^U), where P_delta(Y) = prod_t (Y - delta_t^U).
         let delta_u: Vec<F> = points.delta.par_iter().map(|d| d.pow([u as u64])).collect();
         let p_delta = poly_from_roots(&delta_u);
-        let z_gates = expand_in_x_pow_u(&p_delta, u);
 
         // Z(X) = Z_col(X) * Z_gates(X), W_all(X) = Z(X) * (X - rho).
-        let z = poly_mul_fast(&z_col, &z_gates);
-        drop(z_col);
-        drop(z_gates);
+        let z = multiply_by_gate_poly(z_col, &p_delta, u);
         let w_all = mul_by_linear(&z, -points.rho);
 
         // Precompute z0_gate[t][j] = Z0(delta_t * mu^j) by reducing Z0(X) mod (X^U - delta_t^U)
@@ -1449,6 +1446,38 @@ fn poly_mul_fast<F: FftField>(
     }
 }
 
+/// Multiply Z_col(X) by P_delta(X^u). On an n-point domain, (omega^i)^u
+/// repeats after n/u points if u divides n. Transform P_delta on that smaller
+/// domain instead of materializing and transforming a mostly zero polynomial.
+fn multiply_by_gate_poly<F: FftField>(
+    z_col: DensePolynomial<F>,
+    p_delta: &DensePolynomial<F>,
+    u: usize,
+) -> DensePolynomial<F> {
+    let len = z_col.coeffs.len() + p_delta.degree() * u;
+    if u > 1
+        && len >= 1 << 13
+        && let Some(domain) = GeneralEvaluationDomain::<F>::new(len)
+        && domain.size().is_multiple_of(u)
+        && let Some(short) = GeneralEvaluationDomain::<F>::new(domain.size() / u)
+        && short.size() == domain.size() / u
+        && short.group_gen() == domain.group_gen().pow([u as u64])
+    {
+        let mut gates = p_delta.coeffs.clone();
+        coset_fft(&short, &mut gates);
+        let mut z = z_col.coeffs;
+        coset_fft(&domain, &mut z);
+        z.par_chunks_mut(gates.len()).for_each(|chunk| {
+            for (a, b) in chunk.iter_mut().zip(&gates) {
+                *a *= b;
+            }
+        });
+        coset_ifft(&domain, &mut z);
+        return DensePolynomial::from_coefficients_vec(z);
+    }
+    poly_mul_fast(&z_col, &expand_in_x_pow_u(p_delta, u))
+}
+
 fn mul_by_linear<F: Field>(p: &DensePolynomial<F>, c: F) -> DensePolynomial<F> {
     if p.is_zero() {
         return DensePolynomial::zero();
@@ -1456,8 +1485,11 @@ fn mul_by_linear<F: Field>(p: &DensePolynomial<F>, c: F) -> DensePolynomial<F> {
     let n = p.coeffs.len();
     let mut out = Vec::with_capacity(n + 1);
     out.push(p.coeffs[0] * c);
-    for i in 1..n {
-        out.push(p.coeffs[i - 1] + p.coeffs[i] * c);
+    let pair = |w: &[F]| w[0] + w[1] * c;
+    if n >= 1 << 14 {
+        out.par_extend(p.coeffs.par_windows(2).map(pair));
+    } else {
+        out.extend(p.coeffs.windows(2).map(pair));
     }
     out.push(p.coeffs[n - 1]);
     DensePolynomial::from_coefficients_vec(out)
@@ -3034,6 +3066,22 @@ mod tests {
     use crate::params::compute_bn254_primitive_root;
     use ark_ff::One;
     use std::time::Instant;
+
+    #[test]
+    fn gate_product_matches_expanded_polynomial() {
+        use ark_ff::UniformRand;
+        let mut rng = ark_std::test_rng();
+        let mut poly = |len| {
+            DensePolynomial::from_coefficients_vec((0..len).map(|_| Fr::rand(&mut rng)).collect())
+        };
+        // Exact fit, padding to the next domain, and a non-dividing u.
+        for (cols, gates, u) in [(128, 127, 64), (129, 127, 64), (17, 1365, 6)] {
+            let z_col = poly(cols);
+            let p_delta = poly(gates + 1);
+            let expected = &z_col * &expand_in_x_pow_u(&p_delta, u);
+            assert_eq!(multiply_by_gate_poly(z_col, &p_delta, u), expected);
+        }
+    }
 
     #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]
