@@ -14,8 +14,28 @@ ark-ec = { version = "0.5", features = ["parallel"] }
 ark-ff = { version = "0.5", features = ["parallel", "asm"] }
 ark-serialize = "0.5"
 blake3 = "1.8"
-bytemuck = { version = "1.25.2", features = ["derive"] }
+bytemuck = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
 rayon = "1.10"
+
+[features]
+# NVIDIA backend via NVRTC; libcuda/libnvrtc are loaded at runtime (CPU fallback if absent).
+# Has no effect on macOS, where the Metal backend is used.
+cuda = ["dep:cudarc"]
+# AMD backend via HIP and its run-time compiler (ROCm); libamdhip64/libhiprtc are loaded at
+# run time (CPU fallback if absent). Runs the same kernels as `cuda`, in its place.
+hip = ["dep:libloading"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libloading = { version = "0.9", optional = true }
+
+# The version feature only selects which NVRTC library names are looked for: the driver calls
+# the backend makes are the same in all of them. 13.x also finds libnvrtc.so.12; on Windows
+# it would look for the 13.x DLL alone, so the 12.x name is kept there.
+[target.'cfg(all(not(target_os = "macos"), not(windows)))'.dependencies]
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13040"] }
+
+[target.'cfg(windows)'.dependencies]
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"

@@ -9,8 +9,10 @@ use ark_ec::pairing::PairingOutput;
 use ark_ff::{One, Zero};
 
 use super::GpuBackend;
-#[cfg(target_os = "macos")]
-use super::fq_mont::{GpuFq12, GpuKangarooJump, GpuKangarooParams, GpuKangarooWalker};
+#[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
+use super::fq_mont::{
+    GpuFq12, GpuKangarooDp, GpuKangarooJump, GpuKangarooParams, GpuKangarooWalker,
+};
 
 #[inline(always)]
 fn splitmix64(mut x: u64) -> u64 {
@@ -64,7 +66,7 @@ impl Hash for DpKey {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
 fn parallel_kangaroo_layout(w: u128, num_threads: usize) -> (usize, u128, u128) {
     let half_threads = (num_threads / 2).max(1);
     let sqrt_w = (w as f64).sqrt().max(4.0);
@@ -344,20 +346,20 @@ pub fn find_t_kangaroo_parallel(
         return find_t_bsgs(target, base, max_abs as u64);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
     if let GpuBackend::Device(ctx) = backend
         && let Some(res) = try_gpu_kangaroo(ctx, target, base, max_abs, step_factor)
     {
         return res;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", feature = "cuda", feature = "hip")))]
     let _ = backend;
 
     find_t_kangaroo_cpu_fallback(target, base, max_abs, step_factor)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda", feature = "hip"))]
 fn try_gpu_kangaroo(
     ctx: &super::GpuContext,
     target: &PairingOutput<Bn254>,
@@ -373,7 +375,18 @@ fn try_gpu_kangaroo(
     let shifted = *target + shift;
 
     let sqrt_w = (w as f64).sqrt().max(4.0);
-    let target_walkers = ((sqrt_w / 16.0).round() as usize).clamp(16, 4096);
+    let dev = ctx.kangaroo_device();
+    // Walkers the device steps at once; past its capacity more walkers only add the per-walker
+    // cost of reaching a distinguished point.
+    #[cfg(target_os = "macos")]
+    let max_walkers = 4096;
+    #[cfg(not(target_os = "macos"))]
+    let max_walkers = dev.kangaroo_walkers();
+    // More than 4,096 walkers only where each still walks 256 steps or more: shorter walks
+    // need distinguished points so dense that the report buffer outgrows the search.
+    let target_walkers = ((sqrt_w / 16.0).round() as usize)
+        .clamp(16, max_walkers.min(4096))
+        .max(((sqrt_w / 256.0) as usize).min(max_walkers));
     let (half_walkers, mean_jump, stride) = parallel_kangaroo_layout(w, target_walkers);
     let n_walkers = 2 * half_walkers;
     let upper = (2 * mean_jump).max(4);
@@ -425,9 +438,31 @@ fn try_gpu_kangaroo(
         escape_points.push(*base * Fr::from(d));
     }
 
-    let dp_bits = ((sqrt_w.log2() / 2.0).floor() as u32).clamp(1, 20);
+    // Metal keeps the distinguished-point rate and launch length it was tuned with.
+    #[cfg(target_os = "macos")]
+    let (dp_bits, steps_per_dispatch) = {
+        let dp_bits = ((sqrt_w.log2() / 2.0).floor() as u32).clamp(1, 20);
+        let steps = (1u32 << dp_bits).saturating_mul(4).clamp(32, 4096);
+        (dp_bits, steps)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (dp_bits, steps_per_dispatch) = {
+        // Every walker runs about `2^dp_bits` steps past a collision before it reports one,
+        // so with many walkers the distinguished points must be denser: keep that cost below
+        // a quarter of `sqrt(w)`.
+        let per_walker = sqrt_w / (n_walkers as f64);
+        let dp_bits = ((sqrt_w.log2() / 2.0).floor() as u32)
+            .min((per_walker / 4.0).log2().floor().max(1.0) as u32)
+            .clamp(1, 20);
+        // A found collision is only seen at the end of a launch: keep one launch near 1/16
+        // of the expected walk.
+        let steps = (1u32 << dp_bits)
+            .saturating_mul(4)
+            .min((per_walker / 16.0).ceil() as u32)
+            .clamp(32, 4096);
+        (dp_bits, steps)
+    };
     let dp_mask: u64 = (1u64 << dp_bits) - 1;
-    let steps_per_dispatch = (1u32 << dp_bits).saturating_mul(4).clamp(32, 4096);
     let max_steps_per_walker = ((step_factor * sqrt_w / (n_walkers as f64)).ceil() as u64)
         .saturating_add((1u64 << dp_bits) * 8 + 512);
     let max_dps = (n_walkers * ((steps_per_dispatch as usize >> dp_bits).max(1) * 4 + 8)).max(1024);
@@ -480,24 +515,34 @@ fn try_gpu_kangaroo(
         _pad: 0,
     };
 
-    let session = ctx
-        .metal
-        .create_kangaroo_session(&walkers, &jumps, params)?;
-    let mut dps: HashMap<DpKey, (bool, u128)> = HashMap::new();
+    #[allow(unused_mut)]
+    let mut session = dev.create_kangaroo_session(&walkers, &jumps, params)?;
+    // Metal keys distinguished points by the element, as before. CUDA devices report
+    // many more of them and key them by a 128-bit fingerprint (the tag and one more limb): a
+    // false match only costs the check against `target` below, or a needless escape.
+    #[cfg(target_os = "macos")]
+    let dp_key = |rec: &GpuKangarooDp| DpKey(rec.tag, PairingOutput(rec.pt.to_fq12()));
+    #[cfg(not(target_os = "macos"))]
+    let dp_key = |rec: &GpuKangarooDp| {
+        (
+            rec.tag,
+            bytemuck::cast_ref::<GpuFq12, [u64; 48]>(&rec.pt)[44],
+        )
+    };
+    let mut dps = HashMap::new();
     let mut escapes_taken = vec![0usize; n_walkers];
     let mut steps_run = 0u64;
 
     while steps_run < max_steps_per_walker {
-        let emitted = ctx.metal.step_kangaroo_session(&session)?;
+        let emitted = dev.step_kangaroo_session(&mut session)?;
         steps_run = steps_run.saturating_add(steps_per_dispatch as u64);
 
         let mut need_escape = Vec::new();
         for rec in emitted {
-            let pt = PairingOutput(rec.pt.to_fq12());
             let is_tame = rec.is_tame != 0;
             let dist = ((rec.dist_hi as u128) << 64) | (rec.dist_lo as u128);
             let wid = rec.walker_id as usize;
-            let key = DpKey(rec.tag, pt);
+            let key = dp_key(&rec);
 
             if let Some(&(other_tame, other_val)) = dps.get(&key) {
                 if other_tame != is_tame {
@@ -526,7 +571,7 @@ fn try_gpu_kangaroo(
         if !need_escape.is_empty() {
             need_escape.sort_unstable();
             need_escape.dedup();
-            let mut cur_walkers = ctx.metal.read_walkers(&session)?;
+            let mut cur_walkers = dev.read_walkers(&mut session)?;
             for wid in need_escape {
                 let esc_idx =
                     (wid.wrapping_mul(13).wrapping_add(escapes_taken[wid])) & (NUM_ESCAPES - 1);
@@ -540,11 +585,42 @@ fn try_gpu_kangaroo(
                 cur_walkers[wid].dist_lo = next_dist as u64;
                 cur_walkers[wid].dist_hi = (next_dist >> 64) as u64;
             }
-            if !ctx.metal.write_walkers(&session, &cur_walkers) {
+            if !dev.write_walkers(&mut session, &cur_walkers) {
                 return None;
             }
         }
     }
 
     Some(None)
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+mod cuda_tests {
+    use super::*;
+    use ark_bn254::{Fr, G1Affine, G2Affine};
+    use ark_ec::{AffineRepr, pairing::Pairing};
+
+    /// The walk itself must find the logarithm on the device: `find_t_kangaroo_parallel`
+    /// would hide a broken kernel behind its CPU fallback.
+    #[test]
+    fn device_walk_finds_signed_offsets() {
+        let Some(ctx) = crate::GpuContext::global() else {
+            assert!(
+                !crate::cuda_backend::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but the CUDA backend did not initialize"
+            );
+            eprintln!("no CUDA device; skipping");
+            return;
+        };
+        let base = Bn254::pairing(G1Affine::generator(), G2Affine::generator());
+        let max_abs = 1u128 << 30;
+        for t in [123_456_789i64, -987_654_321] {
+            let target = base * Fr::from(t);
+            assert_eq!(
+                try_gpu_kangaroo(ctx, &target, &base, max_abs, 32.0),
+                Some(Some(t as i128)),
+                "t={t}"
+            );
+        }
+    }
 }

@@ -539,7 +539,7 @@ fn negative_tamper_and_arg_hygiene_reject_without_panic() {
             "--out-key",
             "c",
             "--adaptor-curve",
-            "ed25519",
+            "unknown-curve",
         ],
         &["zkpoce-verify"],
         &["zkpoce-verify", "--in"],

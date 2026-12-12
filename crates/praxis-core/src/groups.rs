@@ -7,6 +7,7 @@ use ark_bw6_761::{
     BW6_761, Fq as Bw6Fq, Fq6 as Bw6Fq6, Fr as Bw6Fr, G1Affine as Bw6G1Affine,
     G1Projective as Bw6G1Projective, G2Affine as Bw6G2Affine, G2Projective as Bw6G2Projective,
 };
+use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ec::{
     AffineRepr, CurveGroup, PrimeGroup,
     pairing::{MillerLoopOutput, Pairing, PairingOutput},
@@ -14,6 +15,8 @@ use ark_ec::{
 use ark_ff::{AdditiveGroup, FftField, Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalSerialize, SerializationError};
 use rayon::prelude::*;
+
+use crate::memory::MemoryPreset;
 
 /// Abstract Type-3 bilinear group over a prime scalar field `Self::Scalar`,
 /// mirroring `Praxis.BilinearGroups` (`Praxis/Setting.lean`).
@@ -93,6 +96,21 @@ pub trait BilinearGroups: Sized {
         bounds: &[u128],
     ) -> Option<Option<i128>> {
         let _ = (target, base, bounds);
+        None
+    }
+
+    /// Optional exact windowed discrete-log search specialised to the group structure, using
+    /// a lookup table of at most `table_bytes` bytes.
+    /// `None` means "not available"; `Some(None)` means "no solution in `[-max_abs, max_abs]`".
+    #[doc(hidden)]
+    fn try_structured_dlog(
+        target: &Self::GT,
+        base: &Self::GT,
+        max_abs: u128,
+        expected_abs: f64,
+        table_bytes: u64,
+    ) -> Option<Option<i128>> {
+        let _ = (target, base, max_abs, expected_abs, table_bytes);
         None
     }
 }
@@ -226,6 +244,400 @@ pub(crate) fn batch_inversion_serial<F: Field>(v: &mut [F]) {
             inv = next_inv;
         }
     }
+}
+
+/// Whether tests must find a working device: on a GPU runner, `PRAXIS_REQUIRE_CUDA` turns
+/// "no device, skipping" into a failure so the device paths cannot go untested unnoticed.
+#[cfg(test)]
+pub(crate) fn test_device_required() -> bool {
+    cfg!(all(
+        any(feature = "cuda", feature = "hip"),
+        not(target_os = "macos")
+    )) && std::env::var_os("PRAXIS_REQUIRE_CUDA").is_some()
+}
+
+/// One batch on its way through a [`CudaEncPipe`]. The buffers travel with it and are
+/// reused from batch to batch.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+#[derive(Default)]
+pub(crate) struct CombBatch {
+    pub(crate) exps: Vec<Fr>,
+    /// Four limbs per exponent, as the device takes them.
+    scalars: Vec<u64>,
+    /// Compressed slots or v5 records, empty on device failure for a CPU retry.
+    pub(crate) raw: Vec<u64>,
+}
+
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+impl CombBatch {
+    /// The device has already resolved fallback records and checked the final
+    /// flags. In v5, flags inside a record are data, not per-point status bits.
+    pub(crate) fn koshelev_into(
+        &self,
+        out: &mut Vec<u8>,
+        retry: impl FnOnce(&[Fr], &mut Vec<u8>) -> Result<(), SerializationError>,
+    ) -> Result<(), SerializationError> {
+        if self.raw.is_empty() {
+            return retry(&self.exps, out);
+        }
+        out.resize(self.raw.len() * 8, 0);
+        for (bytes, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(&self.raw) {
+            *bytes = w.to_le_bytes();
+        }
+        Ok(())
+    }
+}
+
+/// Background CUDA fixed-base worker: batches are submitted and collected in FIFO order, so
+/// the caller can write one batch while the device computes the next. The worker thread only
+/// moves words to the device and back; the scalars' limbs are the caller's part.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+pub(crate) struct CudaEncPipe {
+    tx: std::sync::mpsc::SyncSender<CombBatch>,
+    rx: std::sync::mpsc::Receiver<CombBatch>,
+    inflight: usize,
+    spare: Vec<CombBatch>,
+}
+
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+impl CudaEncPipe {
+    /// A worker for the G1 comb, or the G2 comb if `g2`.
+    pub(crate) fn new(g2: bool, koshelev: bool) -> Option<Self> {
+        let ctx = crate::gpu::GpuContext::global()?;
+        let (tx, job_rx) = std::sync::mpsc::sync_channel::<CombBatch>(1);
+        let (res_tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("praxis-cuda-enc".into())
+            .spawn(move || {
+                for mut batch in job_rx {
+                    let _s = crate::prof::span(if g2 {
+                        "enc.cuda_comb_g2"
+                    } else {
+                        "enc.cuda_comb_g1"
+                    });
+                    // Whatever happens on the device, the batch goes back to the caller.
+                    let CombBatch { scalars, raw, .. } = &mut batch;
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if koshelev {
+                            crate::gpu::cuda_fixed_base_koshelev(ctx, scalars, g2, raw)
+                        } else {
+                            crate::gpu::cuda_fixed_base(ctx, scalars, g2, raw)
+                        }
+                    }));
+                    if !matches!(done, Ok(Some(()))) {
+                        batch.raw.clear();
+                    }
+                    if res_tx.send(batch).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx,
+            rx,
+            inflight: 0,
+            spare: Vec::new(),
+        })
+    }
+
+    pub(crate) fn inflight(&self) -> usize {
+        self.inflight
+    }
+
+    /// Queue the batch in `exps`, leaving an empty vector there; `false`, with `exps`
+    /// untouched, if the worker is gone.
+    pub(crate) fn submit(&mut self, exps: &mut Vec<Fr>) -> bool {
+        let mut batch = self.spare.pop().unwrap_or_default();
+        batch.exps.clear();
+        std::mem::swap(&mut batch.exps, exps);
+        cuda_comb_scalars(&batch.exps, &mut batch.scalars);
+        match crate::coop::send(&self.tx, batch) {
+            Ok(()) => {
+                self.inflight += 1;
+                true
+            }
+            Err(mut batch) => {
+                std::mem::swap(&mut batch.exps, exps);
+                false
+            }
+        }
+    }
+
+    /// Oldest queued batch with its device result.
+    pub(crate) fn collect(&mut self) -> Option<CombBatch> {
+        if self.inflight == 0 {
+            return None;
+        }
+        self.inflight -= 1;
+        crate::coop::recv(&self.rx)
+    }
+
+    /// Hands a collected batch back so that the next one reuses its buffers.
+    pub(crate) fn recycle(&mut self, batch: CombBatch) {
+        self.spare.push(batch);
+    }
+}
+
+/// The limbs of `exps` as the device comb takes them.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+fn cuda_comb_scalars(exps: &[Fr], scalars: &mut Vec<u64>) {
+    scalars.resize(exps.len() * 4, 0);
+    scalars
+        .par_chunks_exact_mut(4)
+        .zip(exps.par_iter())
+        .for_each(|(limbs, e)| limbs.copy_from_slice(&e.into_bigint().0));
+}
+
+/// The device comb for `exps`: compressed encodings as words (see [`enc_from_raw`]). `None`
+/// without a device.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+pub(crate) fn cuda_comb(exps: &[Fr], g2: bool) -> Option<Vec<u64>> {
+    let ctx = crate::gpu::GpuContext::global()?;
+    let _s = crate::prof::span(if g2 {
+        "enc.cuda_comb_g2"
+    } else {
+        "enc.cuda_comb_g1"
+    });
+    let (mut scalars, mut raw) = (Vec::new(), Vec::new());
+    cuda_comb_scalars(exps, &mut scalars);
+    crate::gpu::cuda_fixed_base(ctx, &scalars, g2, &mut raw)?;
+    Some(raw)
+}
+
+/// Writes the device comb's compressed encodings (`raw`, `words` little-endian words per
+/// point) to `out`. A point the device left to the host, an exceptional addition, is computed
+/// with `redo`.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+fn enc_from_raw<P: SWCurveConfig>(
+    exps: &[Fr],
+    raw: &[u64],
+    words: usize,
+    redo: impl Fn(Fr) -> Projective<P> + Sync,
+    out: &mut Vec<u8>,
+) -> Result<(), SerializationError> {
+    /// The encoding's flag bits, on top of its last word: infinity, and both for "not computed".
+    const INFINITY: u64 = 1 << 62;
+    const FLAGS: u64 = 3 << 62;
+    if raw.len() != exps.len() * words {
+        return Err(SerializationError::InvalidData);
+    }
+    out.resize(exps.len() * words * 8, 0);
+    out.par_chunks_exact_mut(words * 8)
+        .zip(raw.par_chunks_exact(words))
+        .zip(exps.par_iter())
+        .try_for_each(|((mut slot, c), e)| {
+            let flags = c[words - 1] & FLAGS;
+            // Infinity is only right for the zero scalar.
+            if flags == FLAGS || (flags == INFINITY && !e.is_zero()) {
+                return redo(*e).into_affine().serialize_compressed(&mut slot);
+            }
+            for (bytes, w) in slot.as_chunks_mut::<8>().0.iter_mut().zip(c) {
+                bytes.copy_from_slice(&w.to_le_bytes());
+            }
+            Ok(())
+        })
+}
+
+/// Exponents per batch-affine block (one shared inversion per window).
+const COMB_BLOCK: usize = 512;
+/// Points per shared inversion while building a comb window; bounds the build's scratch memory.
+const COMB_BUILD_BLOCK: usize = 1024;
+
+/// Signed-window fixed-base comb table with a runtime window width, used by the batch-affine
+/// encoder. Every window stores `2^(w-1)` affine multiples `1..=2^(w-1)` of `2^(w*i) * G`.
+struct CombTable<P: SWCurveConfig> {
+    w: usize,
+    n_win: usize,
+    table: Vec<Affine<P>>,
+}
+
+impl<P: SWCurveConfig> CombTable<P> {
+    fn build(w: usize) -> Self {
+        let _s = crate::prof::span("enc.comb_table_build");
+        assert!((4..=16).contains(&w));
+        let n_win = 255_usize.div_ceil(w);
+        let half = 1usize << (w - 1);
+        let mut bases = Vec::with_capacity(n_win);
+        let mut cur = Projective::<P>::generator();
+        for _ in 0..n_win {
+            bases.push(cur);
+            for _ in 0..w {
+                cur.double_in_place();
+            }
+        }
+        let mut table = vec![Affine::<P>::identity(); n_win * half];
+        // Built on plain threads rather than the rayon pool: this runs inside a `OnceLock`
+        // initializer, and a pool worker blocked on that lock could be the very worker a
+        // rayon-based build is waiting for. The pool only sets how many windows run at once.
+        let threads = rayon::current_num_threads().max(1);
+        for (dst_group, base_group) in table.chunks_mut(threads * half).zip(bases.chunks(threads)) {
+            std::thread::scope(|s| {
+                for (dst, win_base) in dst_group.chunks_mut(half).zip(base_group) {
+                    s.spawn(move || Self::fill_window(dst, *win_base));
+                }
+            });
+        }
+        Self { w, n_win, table }
+    }
+
+    /// Writes the affine multiples `1..=dst.len()` of `base`, without touching the rayon pool.
+    fn fill_window(dst: &mut [Affine<P>], base: Projective<P>) {
+        let mut proj = Vec::with_capacity(COMB_BUILD_BLOCK);
+        let mut z_inv = Vec::with_capacity(COMB_BUILD_BLOCK);
+        let mut acc = base;
+        for block in dst.chunks_mut(COMB_BUILD_BLOCK) {
+            proj.clear();
+            for _ in 0..block.len() {
+                proj.push(acc);
+                acc += base;
+            }
+            // `base` has prime order, so none of these multiples is the identity and every
+            // `z` is invertible.
+            z_inv.clear();
+            z_inv.extend(proj.iter().map(|g| g.z));
+            batch_inversion_serial(&mut z_inv);
+            for ((aff, g), z_inv) in block.iter_mut().zip(&proj).zip(&z_inv) {
+                let z2 = z_inv.square();
+                *aff = Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv);
+            }
+        }
+    }
+
+    /// Signed digits of `s` (`|digit| <= 2^(w-1)`), least-significant window first.
+    #[inline]
+    fn digits(&self, s: Fr, out: &mut [i32]) {
+        let limbs = s.into_bigint().0;
+        let w = self.w;
+        let half = 1u32 << (w - 1);
+        let mask = (1u64 << w) - 1;
+        let mut carry = 0u32;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let bit = i * w;
+            let limb_idx = bit / 64;
+            let bit_in_limb = bit % 64;
+            let lo = if limb_idx < 4 {
+                limbs[limb_idx] >> bit_in_limb
+            } else {
+                0
+            };
+            let hi = if bit_in_limb + w > 64 && limb_idx < 3 {
+                limbs[limb_idx + 1] << (64 - bit_in_limb)
+            } else {
+                0
+            };
+            let val = ((lo | hi) & mask) as u32 + carry;
+            if val > half {
+                carry = 1;
+                *slot = -(((1u32 << w) - val) as i32);
+            } else {
+                carry = 0;
+                *slot = val as i32;
+            }
+        }
+        debug_assert_eq!(carry, 0);
+    }
+
+    /// Fixed-base comb for one block of scalars using affine additions with one batched
+    /// inversion per window (~6M per add instead of ~11M Jacobian mixed add, and no final
+    /// normalization). Returns affine results (`infinity` for zero scalars).
+    fn mul_block(&self, exps: &[Fr]) -> Vec<Affine<P>> {
+        let n = exps.len();
+        let nw = self.n_win;
+        let half = 1usize << (self.w - 1);
+        let mut digits = vec![0i32; n * nw];
+        for (d, &e) in digits.chunks_exact_mut(nw).zip(exps) {
+            self.digits(e, d);
+        }
+        let mut acc = vec![Affine::<P>::identity(); n];
+        let mut q = vec![Affine::<P>::identity(); n];
+        let mut den = vec![P::BaseField::one(); n];
+        let mut act = vec![false; n];
+        for w in 0..nw {
+            #[cfg(target_arch = "x86_64")]
+            if w + 1 < nw {
+                for k in 0..n {
+                    let d = digits[k * nw + w + 1];
+                    if d != 0 {
+                        let idx = (w + 1) * half + (d.unsigned_abs() as usize - 1);
+                        // SAFETY: prefetch is a hint; idx is in bounds.
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch(
+                                self.table.as_ptr().add(idx) as *const i8,
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
+                }
+            }
+            for k in 0..n {
+                let d = digits[k * nw + w];
+                den[k] = P::BaseField::one();
+                act[k] = false;
+                if d == 0 {
+                    continue;
+                }
+                let mut pt = self.table[w * half + (d.unsigned_abs() as usize - 1)];
+                if d < 0 {
+                    pt.y = -pt.y;
+                }
+                if acc[k].infinity {
+                    acc[k] = pt;
+                } else {
+                    let dx = pt.x - acc[k].x;
+                    if dx.is_zero() {
+                        acc[k] = (Projective::<P>::from(acc[k]) + pt).into_affine();
+                    } else {
+                        den[k] = dx;
+                        q[k] = pt;
+                        act[k] = true;
+                    }
+                }
+            }
+            batch_inversion_serial(&mut den);
+            for k in 0..n {
+                if act[k] {
+                    let a = &mut acc[k];
+                    let lambda = (q[k].y - a.y) * den[k];
+                    let x3 = lambda.square() - a.x - q[k].x;
+                    a.y = lambda * (a.x - x3) - a.y;
+                    a.x = x3;
+                }
+            }
+        }
+        acc
+    }
+
+    fn encode_compressed(
+        &self,
+        exps: &[Fr],
+        stride: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SerializationError> {
+        let block = COMB_BLOCK;
+        out.resize(exps.len() * stride, 0);
+        exps.par_chunks(block)
+            .zip(out.par_chunks_mut(block * stride))
+            .try_for_each(|(e, o)| {
+                let affs = self.mul_block(e);
+                for (aff, mut slot) in affs.iter().zip(o.chunks_exact_mut(stride)) {
+                    aff.serialize_compressed(&mut slot)?;
+                }
+                Ok(())
+            })
+    }
+}
+
+/// The `G1` comb table for a memory preset, built on first use and kept for the process.
+fn g1_comb(memory: MemoryPreset) -> &'static CombTable<ark_bn254::g1::Config> {
+    static T: [OnceLock<CombTable<ark_bn254::g1::Config>>; 3] = [const { OnceLock::new() }; 3];
+    T[memory as usize].get_or_init(|| CombTable::build(memory.encrypt_window_bits()))
+}
+
+/// The `G2` comb table for a memory preset, built on first use and kept for the process.
+fn g2_comb(memory: MemoryPreset) -> &'static CombTable<ark_bn254::g2::Config> {
+    static T: [OnceLock<CombTable<ark_bn254::g2::Config>>; 3] = [const { OnceLock::new() }; 3];
+    T[memory as usize].get_or_init(|| CombTable::build(memory.encrypt_window_bits()))
 }
 
 /// Precomputed 10-bit signed Booth fixed-base comb table (`26` windows, `12,816` affine points,
@@ -391,18 +803,31 @@ impl G2FixedTable {
     }
 }
 
+/// Table construction and arkworks pairings can enter Rayon. Holding a
+/// OnceLock initializer across that work can deadlock if the last free worker
+/// asks for the same value. Concurrent cold callers may build duplicates, but
+/// only the first completed value is published.
+#[inline]
+fn get_or_build_parallel<T>(slot: &OnceLock<T>, build: impl FnOnce() -> T) -> &T {
+    if let Some(value) = slot.get() {
+        return value;
+    }
+    let value = build();
+    slot.get_or_init(|| value)
+}
+
 static G1_FIXED_TABLE: OnceLock<G1FixedTable> = OnceLock::new();
 static G2_FIXED_TABLE: OnceLock<G2FixedTable> = OnceLock::new();
 static GT_GEN: OnceLock<PairingOutput<Bn254>> = OnceLock::new();
 
 #[inline]
 fn g1_table() -> &'static G1FixedTable {
-    G1_FIXED_TABLE.get_or_init(G1FixedTable::build)
+    get_or_build_parallel(&G1_FIXED_TABLE, G1FixedTable::build)
 }
 
 #[inline]
 fn g2_table() -> &'static G2FixedTable {
-    G2_FIXED_TABLE.get_or_init(G2FixedTable::build)
+    get_or_build_parallel(&G2_FIXED_TABLE, G2FixedTable::build)
 }
 
 /// Real BN254 elliptic-curve bilinear pairing group via `ark-bn254`, accelerated with
@@ -417,6 +842,7 @@ impl Bn254Groups {
     pub fn batch_enc1_affine(exps: &[Fr]) -> Vec<G1Affine> {
         #[cfg(feature = "gpu")]
         if exps.len() >= GPU_ENC_THRESHOLD
+            && cfg!(target_os = "macos")
             && let Some(ctx) = crate::gpu::GpuContext::global()
         {
             return crate::gpu::batch_enc1_affine(
@@ -425,6 +851,19 @@ impl Bn254Groups {
             );
         }
         Self::batch_enc1_affine_cpu(exps)
+    }
+
+    /// [`Self::batch_enc1_affine`] for a stream: off Metal, the batch-affine comb with the
+    /// CPU tables of a given memory preset, whose points come out normalized.
+    #[cfg_attr(feature = "gpu", allow(dead_code))]
+    pub(crate) fn batch_enc1_affine_with(exps: &[Fr], memory: MemoryPreset) -> Vec<G1Affine> {
+        if cfg!(all(feature = "gpu", target_os = "macos")) || exps.len() < PAR_THRESHOLD {
+            return Self::batch_enc1_affine(exps);
+        }
+        let comb = g1_comb(memory);
+        exps.par_chunks(COMB_BLOCK)
+            .flat_map_iter(|block| comb.mul_block(block))
+            .collect()
     }
 
     pub(crate) fn batch_enc1_affine_cpu(exps: &[Fr]) -> Vec<G1Affine> {
@@ -454,6 +893,7 @@ impl Bn254Groups {
     pub fn batch_enc2_affine(exps: &[Fr]) -> Vec<G2Affine> {
         #[cfg(feature = "gpu")]
         if exps.len() >= GPU_ENC_THRESHOLD
+            && cfg!(target_os = "macos")
             && let Some(ctx) = crate::gpu::GpuContext::global()
         {
             return crate::gpu::batch_enc2_affine(
@@ -462,6 +902,18 @@ impl Bn254Groups {
             );
         }
         Self::batch_enc2_affine_cpu(exps)
+    }
+
+    /// [`Self::batch_enc2_affine`] for a stream, as [`Self::batch_enc1_affine_with`].
+    #[cfg_attr(all(feature = "gpu", target_os = "macos"), allow(dead_code))]
+    pub(crate) fn batch_enc2_affine_with(exps: &[Fr], memory: MemoryPreset) -> Vec<G2Affine> {
+        if cfg!(all(feature = "gpu", target_os = "macos")) || exps.len() < PAR_THRESHOLD {
+            return Self::batch_enc2_affine(exps);
+        }
+        let comb = g2_comb(memory);
+        exps.par_chunks(COMB_BLOCK)
+            .flat_map_iter(|block| comb.mul_block(block))
+            .collect()
     }
 
     pub(crate) fn batch_enc2_affine_cpu(exps: &[Fr]) -> Vec<G2Affine> {
@@ -488,14 +940,33 @@ impl Bn254Groups {
     }
 
     /// Fused fixed-base `G1` batch encode + normalize + compressed serialize into reusable scratch.
+    /// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
     pub fn batch_enc1_compressed_into(
         exps: &[Fr],
         proj_scratch: &mut Vec<G1Projective>,
         z_scratch: &mut Vec<ark_bn254::Fq>,
         out: &mut Vec<u8>,
     ) -> Result<(), SerializationError> {
+        Self::batch_enc1_compressed_into_with(
+            exps,
+            proj_scratch,
+            z_scratch,
+            out,
+            MemoryPreset::ENCRYPT_DEFAULT,
+        )
+    }
+
+    /// [`Self::batch_enc1_compressed_into`] with the CPU tables of a given memory preset.
+    pub(crate) fn batch_enc1_compressed_into_with(
+        exps: &[Fr],
+        proj_scratch: &mut Vec<G1Projective>,
+        z_scratch: &mut Vec<ark_bn254::Fq>,
+        out: &mut Vec<u8>,
+        memory: MemoryPreset,
+    ) -> Result<(), SerializationError> {
         #[cfg(feature = "gpu")]
         if exps.len() >= GPU_ENC_THRESHOLD
+            && cfg!(target_os = "macos")
             && let Some(ctx) = crate::gpu::GpuContext::global()
         {
             return crate::gpu::batch_enc1_compressed_into(
@@ -506,7 +977,13 @@ impl Bn254Groups {
                 out,
             );
         }
-        Self::batch_enc1_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+        if exps.len() >= PAR_THRESHOLD
+            && let Some(raw) = cuda_comb(exps, false)
+        {
+            return Self::enc1_from_raw(exps, &raw, out);
+        }
+        Self::batch_enc1_compressed_into_cpu(exps, proj_scratch, z_scratch, out, memory)
     }
 
     pub(crate) fn batch_enc1_compressed_into_cpu(
@@ -514,6 +991,7 @@ impl Bn254Groups {
         proj_scratch: &mut Vec<G1Projective>,
         z_scratch: &mut Vec<ark_bn254::Fq>,
         out: &mut Vec<u8>,
+        memory: MemoryPreset,
     ) -> Result<(), SerializationError> {
         if exps.is_empty() {
             out.clear();
@@ -543,42 +1021,48 @@ impl Bn254Groups {
             return Ok(());
         }
 
-        proj_scratch.resize(exps.len(), G1Projective::zero());
-        proj_scratch
-            .par_iter_mut()
-            .zip(exps.par_iter())
-            .for_each(|(dst, &e)| *dst = tbl.mul(e));
-        z_scratch.resize(exps.len(), ark_bn254::Fq::zero());
-        z_scratch
-            .par_iter_mut()
-            .zip(proj_scratch.par_iter())
-            .for_each(|(dst, p)| *dst = p.z);
-        ark_ff::batch_inversion(z_scratch);
-        out.resize(exps.len() * 32, 0);
-        proj_scratch
-            .par_iter()
-            .zip(z_scratch.par_iter())
-            .zip(out.par_chunks_exact_mut(32))
-            .try_for_each(|((g, &z_inv), mut slot)| {
-                let aff = if g.is_zero() {
-                    G1Affine::identity()
-                } else {
-                    let z2 = z_inv.square();
-                    G1Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
-                };
-                aff.serialize_compressed(&mut slot)
-            })
+        g1_comb(memory).encode_compressed(exps, 32, out)
+    }
+
+    /// Compressed encodings of the device comb's G1 points for `exps` (see [`enc_from_raw`]).
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+    pub(crate) fn enc1_from_raw(
+        exps: &[Fr],
+        raw: &[u64],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SerializationError> {
+        let tbl = g1_table();
+        enc_from_raw::<ark_bn254::g1::Config>(exps, raw, 4, |e| tbl.mul(e), out)
     }
 
     /// Fused fixed-base `G2` batch encode + normalize + compressed serialize into reusable scratch.
+    /// Large CPU batches retain [`MemoryPreset::ENCRYPT_DEFAULT`] tables until process exit.
     pub fn batch_enc2_compressed_into(
         exps: &[Fr],
         proj_scratch: &mut Vec<G2Projective>,
         z_scratch: &mut Vec<ark_bn254::Fq2>,
         out: &mut Vec<u8>,
     ) -> Result<(), SerializationError> {
+        Self::batch_enc2_compressed_into_with(
+            exps,
+            proj_scratch,
+            z_scratch,
+            out,
+            MemoryPreset::ENCRYPT_DEFAULT,
+        )
+    }
+
+    /// [`Self::batch_enc2_compressed_into`] with the CPU tables of a given memory preset.
+    pub(crate) fn batch_enc2_compressed_into_with(
+        exps: &[Fr],
+        proj_scratch: &mut Vec<G2Projective>,
+        z_scratch: &mut Vec<ark_bn254::Fq2>,
+        out: &mut Vec<u8>,
+        memory: MemoryPreset,
+    ) -> Result<(), SerializationError> {
         #[cfg(feature = "gpu")]
         if exps.len() >= GPU_ENC_THRESHOLD
+            && cfg!(target_os = "macos")
             && let Some(ctx) = crate::gpu::GpuContext::global()
         {
             return crate::gpu::batch_enc2_compressed_into(
@@ -589,7 +1073,13 @@ impl Bn254Groups {
                 out,
             );
         }
-        Self::batch_enc2_compressed_into_cpu(exps, proj_scratch, z_scratch, out)
+        #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+        if exps.len() >= PAR_THRESHOLD
+            && let Some(raw) = cuda_comb(exps, true)
+        {
+            return Self::enc2_from_raw(exps, &raw, out);
+        }
+        Self::batch_enc2_compressed_into_cpu(exps, proj_scratch, z_scratch, out, memory)
     }
 
     pub(crate) fn batch_enc2_compressed_into_cpu(
@@ -597,6 +1087,7 @@ impl Bn254Groups {
         proj_scratch: &mut Vec<G2Projective>,
         z_scratch: &mut Vec<ark_bn254::Fq2>,
         out: &mut Vec<u8>,
+        memory: MemoryPreset,
     ) -> Result<(), SerializationError> {
         if exps.is_empty() {
             out.clear();
@@ -626,31 +1117,18 @@ impl Bn254Groups {
             return Ok(());
         }
 
-        proj_scratch.resize(exps.len(), G2Projective::zero());
-        proj_scratch
-            .par_iter_mut()
-            .zip(exps.par_iter())
-            .for_each(|(dst, &e)| *dst = tbl.mul(e));
-        z_scratch.resize(exps.len(), ark_bn254::Fq2::zero());
-        z_scratch
-            .par_iter_mut()
-            .zip(proj_scratch.par_iter())
-            .for_each(|(dst, p)| *dst = p.z);
-        ark_ff::batch_inversion(z_scratch);
-        out.resize(exps.len() * 64, 0);
-        proj_scratch
-            .par_iter()
-            .zip(z_scratch.par_iter())
-            .zip(out.par_chunks_exact_mut(64))
-            .try_for_each(|((g, &z_inv), mut slot)| {
-                let aff = if g.is_zero() {
-                    G2Affine::identity()
-                } else {
-                    let z2 = z_inv.square();
-                    G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
-                };
-                aff.serialize_compressed(&mut slot)
-            })
+        g2_comb(memory).encode_compressed(exps, 64, out)
+    }
+
+    /// Compressed encodings of the device comb's G2 points for `exps` (see [`enc_from_raw`]).
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+    pub(crate) fn enc2_from_raw(
+        exps: &[Fr],
+        raw: &[u64],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SerializationError> {
+        let tbl = g2_table();
+        enc_from_raw::<ark_bn254::g2::Config>(exps, raw, 8, |e| tbl.mul(e), out)
     }
 
     /// Batched multi-pairing reusing pre-normalized `G1Affine` inputs.
@@ -695,8 +1173,9 @@ impl BilinearGroups for Bn254Groups {
     }
 
     fn enc_t(s: Fr) -> Self::GT {
-        let gt_g =
-            *GT_GEN.get_or_init(|| Bn254::pairing(G1Affine::generator(), G2Affine::generator()));
+        let gt_g = *get_or_build_parallel(&GT_GEN, || {
+            Bn254::pairing(G1Affine::generator(), G2Affine::generator())
+        });
         gt_g * s
     }
 
@@ -783,6 +1262,16 @@ impl BilinearGroups for Bn254Groups {
         splitmix64(elem.0.c0.c0.c0.0.0[0])
     }
 
+    fn try_structured_dlog(
+        target: &Self::GT,
+        base: &Self::GT,
+        max_abs: u128,
+        expected_abs: f64,
+        table_bytes: u64,
+    ) -> Option<Option<i128>> {
+        crate::trace_bsgs::find_t(&target.0, &base.0, max_abs, expected_abs, table_bytes)
+    }
+
     #[cfg(feature = "gpu")]
     fn try_gpu_kangaroo_parallel(
         target: &Self::GT,
@@ -790,12 +1279,15 @@ impl BilinearGroups for Bn254Groups {
         max_abs: u128,
         step_factor: f64,
     ) -> Option<Option<i128>> {
-        let ctx = crate::gpu::GpuContext::global()?;
+        let ctx = crate::prof::time("dec.dlog.gpu_init", crate::gpu::GpuContext::global)?;
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
         // Prefer XTR trace-recurrence BSGS (6 Fq muls/candidate) for all practical
         // sub-Gaussian windows (up to ~4.6e18); fall back to Pollard's Kangaroo for
         // ultra-wide worst-case theoretical bounds.
-        if max_abs <= (1u128 << 62) {
+        //
+        // Only Metal runs it on the device. Elsewhere it would run on the host alone, which
+        // is several times slower than the device walk below.
+        if cfg!(target_os = "macos") && max_abs <= (1u128 << 62) {
             return Some(crate::gpu::find_t_xtr_bsgs(&backend, target, base, max_abs));
         }
         Some(crate::gpu::find_t_kangaroo_parallel(
@@ -813,6 +1305,10 @@ impl BilinearGroups for Bn254Groups {
         base: &Self::GT,
         bounds: &[u128],
     ) -> Option<Option<i128>> {
+        // As above: off Metal the staged search with the device walk is the faster one.
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
         let ctx = crate::gpu::GpuContext::global()?;
         let backend = crate::gpu::GpuBackend::Device(ctx.clone());
         let xtr_bounds: Vec<u128> = bounds
@@ -1018,12 +1514,12 @@ static BW6_GT_GEN: OnceLock<PairingOutput<BW6_761>> = OnceLock::new();
 
 #[inline]
 fn bw6_g1_table() -> &'static Bw6G1FixedTable {
-    BW6_G1_FIXED_TABLE.get_or_init(Bw6G1FixedTable::build)
+    get_or_build_parallel(&BW6_G1_FIXED_TABLE, Bw6G1FixedTable::build)
 }
 
 #[inline]
 fn bw6_g2_table() -> &'static Bw6G2FixedTable {
-    BW6_G2_FIXED_TABLE.get_or_init(Bw6G2FixedTable::build)
+    get_or_build_parallel(&BW6_G2_FIXED_TABLE, Bw6G2FixedTable::build)
 }
 
 /// Real BW6-761 elliptic-curve bilinear pairing group via `ark-bw6-761`, accelerated with
@@ -1290,8 +1786,9 @@ impl BilinearGroups for Bw6761Groups {
     }
 
     fn enc_t(s: Bw6Fr) -> Self::GT {
-        let gt_g = *BW6_GT_GEN
-            .get_or_init(|| BW6_761::pairing(Bw6G1Affine::generator(), Bw6G2Affine::generator()));
+        let gt_g = *get_or_build_parallel(&BW6_GT_GEN, || {
+            BW6_761::pairing(Bw6G1Affine::generator(), Bw6G2Affine::generator())
+        });
         gt_g * s
     }
 
@@ -1514,6 +2011,118 @@ mod tests {
                 pt.serialize_compressed(&mut expected2).unwrap();
             }
             assert_eq!(out2, expected2, "G2 compressed mismatch for len={len}");
+        }
+    }
+
+    #[test]
+    fn cold_cache_caller_can_wait_for_the_only_worker_to_use_the_same_cache() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let slot = Arc::new(OnceLock::new());
+        let worker_slot = Arc::clone(&slot);
+        let (tx, rx) = mpsc::channel();
+        let value = get_or_build_parallel(&slot, || {
+            // Force a second caller into the same cold cache while the first
+            // caller needs that worker. A lock held during build blocks both.
+            pool.spawn(move || {
+                let value = get_or_build_parallel(&worker_slot, || 1);
+                let _ = tx.send(*value);
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(1));
+            2
+        });
+        assert_eq!(*value, 1);
+        assert_eq!(
+            *get_or_build_parallel(&slot, || panic!("warm cache rebuilt")),
+            1
+        );
+    }
+
+    /// The comb tables are built inside a `OnceLock` initializer that pool workers may be
+    /// waiting on, so the build has to finish with every rayon worker unavailable.
+    #[test]
+    fn comb_table_build_does_not_need_the_rayon_pool() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        let parker = std::thread::spawn(|| {
+            rayon::broadcast(|_| {
+                PARKED.fetch_add(1, Ordering::SeqCst);
+                while !RELEASE.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        });
+        while PARKED.load(Ordering::SeqCst) < rayon::current_num_threads() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let table = CombTable::<ark_bn254::g1::Config>::build(8);
+            let _ = tx.send(table);
+        });
+        let built = rx.recv_timeout(Duration::from_secs(120));
+        RELEASE.store(true, Ordering::SeqCst);
+        parker.join().unwrap();
+
+        let table = built.expect("comb table build waited on the rayon pool");
+        assert_eq!(table.table.len(), 255usize.div_ceil(8) * 128);
+        let g = G1Projective::generator();
+        assert_eq!(table.table[0], g.into_affine());
+        assert_eq!(table.table[127], (g * Fr::from(128u64)).into_affine());
+        assert_eq!(
+            table.table[128 + 2],
+            (g * Fr::from(3u64 << 8)).into_affine()
+        );
+    }
+
+    #[test]
+    fn batch_enc_compressed_into_matches_reference_on_window_edge_exponents() {
+        // Exponents around the comb window boundaries of every memory preset and the group
+        // order, where the signed digits carry, repeated to fill several batch-affine blocks.
+        let two = Fr::from(2u64);
+        let mut edge = vec![Fr::zero(), Fr::one(), two, Fr::from(3u64), -Fr::one(), -two];
+        for bits in [
+            11u64, 12, 13, 14, 15, 16, 17, 24, 28, 31, 32, 48, 64, 127, 128, 240, 250, 252, 253,
+        ] {
+            let p = two.pow([bits]);
+            edge.extend([p - Fr::one(), p, p + Fr::one(), -p, -(p + Fr::one())]);
+        }
+        let half = (-Fr::one()) / two;
+        edge.extend([half, half + Fr::one(), half - Fr::one()]);
+        let exps: Vec<Fr> = edge.iter().cycle().take(3 * 512 + 17).copied().collect();
+
+        let mut expected1 = Vec::with_capacity(exps.len() * 32);
+        for pt in &Bn254Groups::batch_enc1_affine(&exps) {
+            pt.serialize_compressed(&mut expected1).unwrap();
+        }
+        let mut expected2 = Vec::with_capacity(exps.len() * 64);
+        for pt in &Bn254Groups::batch_enc2_affine(&exps) {
+            pt.serialize_compressed(&mut expected2).unwrap();
+        }
+
+        for memory in MemoryPreset::ALL {
+            let (mut p1, mut z1, mut out1) = (Vec::new(), Vec::new(), Vec::new());
+            Bn254Groups::batch_enc1_compressed_into_with(
+                &exps, &mut p1, &mut z1, &mut out1, memory,
+            )
+            .unwrap();
+            assert!(out1 == expected1, "G1 mismatch at memory={memory}");
+
+            let (mut p2, mut z2, mut out2) = (Vec::new(), Vec::new(), Vec::new());
+            Bn254Groups::batch_enc2_compressed_into_with(
+                &exps, &mut p2, &mut z2, &mut out2, memory,
+            )
+            .unwrap();
+            assert!(out2 == expected2, "G2 mismatch at memory={memory}");
         }
     }
 
@@ -1774,5 +2383,49 @@ mod tests {
             ExpGroupsBw6761::gt_u64_tag(&ExpGroupsBw6761::gt_zero()),
             ExpGroupsBw6761::gt_u64_tag(&ExpGroupsBw6761::enc_t(Bw6Fr::zero()))
         );
+    }
+
+    /// The device's encodings are copied; a slot it flags, and an infinity that cannot be
+    /// right, are computed on the host.
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+    #[test]
+    fn device_encodings_are_copied_and_flagged_slots_recomputed() {
+        let exps = [Fr::zero(), Fr::from(7u64), -Fr::from(3u64), Fr::from(5u64)];
+        let cpu = |e: &Fr, g2: bool| -> Vec<u8> {
+            let mut b = Vec::new();
+            if g2 {
+                Bn254Groups::enc2(*e)
+                    .into_affine()
+                    .serialize_compressed(&mut b)
+            } else {
+                Bn254Groups::enc1(*e)
+                    .into_affine()
+                    .serialize_compressed(&mut b)
+            }
+            .expect("serialize");
+            b
+        };
+        for (g2, words) in [(false, 4usize), (true, 8)] {
+            let want: Vec<u8> = exps.iter().flat_map(|e| cpu(e, g2)).collect();
+            let mut raw: Vec<u64> = want
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect();
+            // Slot 1: left to the host. Slot 3: infinity for a non-zero scalar.
+            raw[words..2 * words].fill(0);
+            raw[2 * words - 1] = 3 << 62;
+            raw[3 * words..].fill(0);
+            raw[4 * words - 1] = 1 << 62;
+            let mut out = Vec::new();
+            if g2 {
+                Bn254Groups::enc2_from_raw(&exps, &raw, &mut out)
+            } else {
+                Bn254Groups::enc1_from_raw(&exps, &raw, &mut out)
+            }
+            .expect("encode");
+            assert_eq!(out, want, "g2 = {g2}");
+        }
     }
 }

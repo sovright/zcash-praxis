@@ -307,7 +307,7 @@ pub fn find_t_kangaroo_parallel<B: BilinearGroups>(
 where
     B::GT: Eq + Hash + Send + Sync,
 {
-    find_t_kangaroo_parallel_with_budget::<B>(target, base, max_abs, num_threads, 32.0)
+    find_t_kangaroo_parallel_staged::<B>(target, base, max_abs, num_threads, 32.0, true)
 }
 
 fn find_t_kangaroo_parallel_with_budget<B: BilinearGroups>(
@@ -316,6 +316,27 @@ fn find_t_kangaroo_parallel_with_budget<B: BilinearGroups>(
     max_abs: u128,
     num_threads: usize,
     step_factor: f64,
+) -> Option<i128>
+where
+    B::GT: Eq + Hash + Send + Sync,
+{
+    find_t_kangaroo_parallel_staged::<B>(target, base, max_abs, num_threads, step_factor, false)
+}
+
+/// Whether this build uses the shared CUDA/HIP Kangaroo kernels.
+const CUDA_KANGAROO: bool = cfg!(all(
+    any(feature = "cuda", feature = "hip"),
+    not(target_os = "macos")
+));
+
+/// `last_stage` marks the search after which nothing else is tried.
+fn find_t_kangaroo_parallel_staged<B: BilinearGroups>(
+    target: &B::GT,
+    base: &B::GT,
+    max_abs: u128,
+    num_threads: usize,
+    step_factor: f64,
+    last_stage: bool,
 ) -> Option<i128>
 where
     B::GT: Eq + Hash + Send + Sync,
@@ -329,8 +350,13 @@ where
     if B::gt_is_zero(target) {
         return Some(0);
     }
-    if let Some(res) = B::try_gpu_kangaroo_parallel(target, base, max_abs, step_factor) {
-        return res;
+    match B::try_gpu_kangaroo_parallel(target, base, max_abs, step_factor) {
+        Some(Some(t)) => return Some(t),
+        // A CUDA walk that ran out of steps (or of room for distinguished points) has not
+        // shown that there is no solution. An earlier stage moves on to the next one; the
+        // last stage hands over to the CPU walk. The Metal backend keeps its behaviour.
+        Some(None) if !(last_stage && CUDA_KANGAROO) => return None,
+        _ => {}
     }
     find_t_kangaroo_parallel_cpu::<B>(target, base, max_abs, num_threads, step_factor)
 }
@@ -606,6 +632,68 @@ pub fn find_t_auto_windowed<B: BilinearGroups>(
 where
     B::GT: Eq + Hash,
 {
+    find_t_auto_windowed_with_table::<B>(target, base, n_vars, g, t_bound, 0)
+}
+
+/// Width of the window the table search covers and the expected `|t|` inside it.
+fn dlog_table_window(n_vars: usize, g: u64) -> (f64, f64) {
+    let sigma_t = honest_t_sigma(n_vars, g);
+    // E|t| = sigma * sqrt(2 / pi) for a centred normal.
+    ((6.0 * sigma_t).ceil(), 0.8 * sigma_t)
+}
+
+/// Lookup-table size, in bytes, at which [`find_t_auto_windowed_with_table`] is fastest for
+/// these parameters on BN254. A smaller table still helps, down to 1/16 of this size; a
+/// larger budget is never used.
+pub fn dlog_table_ideal_bytes(n_vars: usize, g: u64) -> u64 {
+    let (wide_f, expected) = dlog_table_window(n_vars, g);
+    crate::trace_bsgs::ideal_table_bytes(wide_f as u128, expected)
+}
+
+/// Upper bound, in bytes, on the lookup table [`find_t_auto_windowed_with_table`] allocates on
+/// BN254 for these parameters under a budget of `table_bytes`: the smaller of the budget
+/// (rounded down to a power of two) and [`dlog_table_ideal_bytes`], or `0` when the budget is
+/// too small for a table and the search runs Kangaroo instead.
+pub fn dlog_table_max_bytes(n_vars: usize, g: u64, t_bound: u128, table_bytes: u64) -> u64 {
+    let (wide_f, expected) = dlog_table_window(n_vars, g);
+    if !dlog_table_window_applies(wide_f, t_bound) {
+        return 0;
+    }
+    crate::trace_bsgs::planned_table_bytes(wide_f as u128, expected, table_bytes)
+}
+
+/// Table searches that ran to completion, so tests can tell the table path from a fallback.
+#[cfg(test)]
+pub(crate) static TABLE_SEARCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the `6 * sigma_t` window is worth a table search inside `[-t_bound, t_bound]`.
+fn dlog_table_window_applies(wide_f: f64, t_bound: u128) -> bool {
+    wide_f.is_finite() && wide_f > (1u128 << 20) as f64 && wide_f < (t_bound as f64)
+}
+
+/// [`find_t_auto_windowed`] with a lookup table of at most `table_bytes` bytes.
+///
+/// When the group has a structured search (BN254) and the budget is large enough to beat
+/// Kangaroo, the whole `6 * sigma_t` window is searched centre-out with a baby-step
+/// giant-step table instead of stages 0 and 1. With `table_bytes == 0` no table is allocated
+/// and this is exactly [`find_t_auto_windowed`].
+///
+/// Every returned `t` satisfies `t * base == target`, so the budget never changes the value
+/// found. It can change whether a value is found: the table search is exhaustive over the
+/// window, whereas the Kangaroo stages it replaces give up after a bounded number of steps.
+/// A table miss continues with the same full-range search as [`find_t_auto_windowed`].
+pub fn find_t_auto_windowed_with_table<B: BilinearGroups>(
+    target: &B::GT,
+    base: &B::GT,
+    n_vars: usize,
+    g: u64,
+    t_bound: u128,
+    table_bytes: u64,
+) -> Option<i128>
+where
+    B::GT: Eq + Hash,
+{
     if B::gt_is_zero(base) {
         return if B::gt_is_zero(target) { Some(0) } else { None };
     }
@@ -614,19 +702,39 @@ where
     }
 
     let sigma_t = honest_t_sigma(n_vars, g);
+
+    // Centre-out structured search over the whole 6-sigma window, when the caller allows a
+    // table and the group offers one.
+    let (wide_f, expected_abs) = dlog_table_window(n_vars, g);
+    let mut windows_done = false;
+    if table_bytes > 0 && dlog_table_window_applies(wide_f, t_bound) {
+        let hit = crate::prof::time("dec.dlog.table", || {
+            B::try_structured_dlog(target, base, wide_f as u128, expected_abs, table_bytes)
+        });
+        #[cfg(test)]
+        if hit.is_some() {
+            TABLE_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match hit {
+            Some(Some(t)) => return Some(t),
+            Some(None) => windows_done = true,
+            None => {}
+        }
+    }
+
     let stage0_f = (2.0 * sigma_t).ceil();
     let stage1_f = (6.0 * sigma_t).ceil();
 
     // Collect progressive bounds so GPU XTR BSGS builds the baby-step table ONCE and reuses
     // it across Stage 0 (±2σ_t), Stage 1 (±6σ_t), and Stage 2 (±t_bound).
     let mut gpu_bounds = Vec::with_capacity(3);
-    if stage0_f.is_finite() && stage0_f > 0.0 && stage0_f < (t_bound as f64) {
+    if !windows_done && stage0_f.is_finite() && stage0_f > 0.0 && stage0_f < (t_bound as f64) {
         let b0 = (stage0_f as u128).max(1);
         if b0 > (1u128 << 20) && b0 < t_bound {
             gpu_bounds.push(b0);
         }
     }
-    if stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
+    if !windows_done && stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
         let b1 = (stage1_f as u128).max(1);
         if b1 > (1u128 << 20) && b1 < t_bound && gpu_bounds.last().copied() != Some(b1) {
             gpu_bounds.push(b1);
@@ -641,25 +749,28 @@ where
         return res;
     }
 
-    if stage0_f.is_finite() && stage0_f > 0.0 && stage0_f < (t_bound as f64) {
+    if !windows_done && stage0_f.is_finite() && stage0_f > 0.0 && stage0_f < (t_bound as f64) {
         let stage0_bound = (stage0_f as u128).max(1);
         if stage0_bound > (1u128 << 20)
             && stage0_bound < t_bound
-            && let Some(t) = find_t_kangaroo_parallel_with_budget::<B>(
-                target,
-                base,
-                stage0_bound,
-                rayon::current_num_threads(),
-                6.0,
-            )
+            && let Some(t) = crate::prof::time("dec.dlog.kangaroo_2sigma", || {
+                find_t_kangaroo_parallel_with_budget::<B>(
+                    target,
+                    base,
+                    stage0_bound,
+                    rayon::current_num_threads(),
+                    6.0,
+                )
+            })
         {
             return Some(t);
         }
     }
 
-    if stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
+    if !windows_done && stage1_f.is_finite() && stage1_f > 0.0 && stage1_f < (t_bound as f64) {
         let stage1_bound = (stage1_f as u128).max(1);
         if stage1_bound < t_bound {
+            let _s = crate::prof::span("dec.dlog.kangaroo_6sigma");
             let hit = if stage1_bound <= (1u128 << 20) {
                 find_t_bsgs::<B>(target, base, stage1_bound as u64)
             } else {
@@ -677,7 +788,9 @@ where
         }
     }
 
-    find_t_auto::<B>(target, base, t_bound)
+    crate::prof::time("dec.dlog.full_range", || {
+        find_t_auto::<B>(target, base, t_bound)
+    })
 }
 
 #[cfg(test)]
@@ -808,6 +921,72 @@ mod tests {
                 "in-window parallel Kangaroo Stage 1 failed at t={t}"
             );
         }
+    }
+
+    #[test]
+    fn find_t_auto_windowed_with_table_matches_tableless_search_on_bn254() {
+        let base = Bn254Groups::enc_t(Fr::from(0x7ab1e_u64));
+        let n_vars = 16;
+        let g = 300_001u64;
+        let t_bound = 3_000_000u128;
+        let window = (6.0 * honest_t_sigma(n_vars, g)).ceil() as i128;
+        assert!((window as u128) > (1u128 << 20) && (window as u128) < t_bound);
+        let ideal = dlog_table_ideal_bytes(n_vars, g);
+        assert!(ideal > 0 && ideal <= 1 << 20);
+        // The reported table size is the budget capped at the ideal, or nothing at all.
+        assert_eq!(dlog_table_max_bytes(n_vars, g, t_bound, 0), 0);
+        assert_eq!(dlog_table_max_bytes(n_vars, g, t_bound, ideal / 32), 0);
+        assert_eq!(
+            dlog_table_max_bytes(n_vars, g, t_bound, ideal / 16),
+            ideal / 16
+        );
+        assert_eq!(
+            dlog_table_max_bytes(n_vars, g, t_bound, 3 * ideal / 4),
+            ideal / 2
+        );
+        assert_eq!(dlog_table_max_bytes(n_vars, g, t_bound, 64 * ideal), ideal);
+        assert_eq!(dlog_table_max_bytes(n_vars, g, window as u128, ideal), 0);
+
+        // Inside the window the table answers; outside it the table reports a miss and the
+        // full-range fallback still finds `t`.
+        for t in [
+            0i128,
+            1,
+            -1,
+            123_456,
+            -window + 3,
+            window - 3,
+            2_900_000,
+            -2_999_999,
+        ] {
+            let target = Bn254Groups::gt_scalar_mul(&base, i128_to_fr(t));
+            for table_bytes in [0, ideal / 16, ideal, 64 * ideal] {
+                assert_eq!(
+                    find_t_auto_windowed_with_table::<Bn254Groups>(
+                        &target,
+                        &base,
+                        n_vars,
+                        g,
+                        t_bound,
+                        table_bytes
+                    ),
+                    Some(t),
+                    "t={t} table_bytes={table_bytes}"
+                );
+            }
+        }
+        let out_of_range = Bn254Groups::gt_scalar_mul(&base, i128_to_fr(3_000_001));
+        assert_eq!(
+            find_t_auto_windowed_with_table::<Bn254Groups>(
+                &out_of_range,
+                &base,
+                n_vars,
+                g,
+                t_bound,
+                ideal
+            ),
+            None
+        );
     }
 
     #[test]
