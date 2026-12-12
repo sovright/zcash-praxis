@@ -49,3 +49,6 @@ solana-rpc-client = { workspace = true, optional = true }
 solana-signer = { workspace = true, optional = true }
 solana-transaction = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[lints]
+workspace = true

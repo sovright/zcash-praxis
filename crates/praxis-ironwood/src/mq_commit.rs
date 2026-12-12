@@ -160,7 +160,7 @@ pub fn fr_from_hex(s: &str) -> Result<Fr, String> {
     let mut bytes = [0u8; 32];
     for (i, (slot, chunk)) in bytes
         .iter_mut()
-        .zip(s.as_bytes().chunks_exact(2))
+        .zip(s.as_bytes().as_chunks::<2>().0.iter())
         .enumerate()
     {
         let pair =

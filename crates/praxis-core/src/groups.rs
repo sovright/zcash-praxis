@@ -527,10 +527,10 @@ impl Bn254Groups {
             z_scratch.extend(proj_scratch.iter().map(|p| p.z));
             batch_inversion_serial(z_scratch);
             out.resize(exps.len() * 32, 0);
-            for ((g, &z_inv), mut slot) in proj_scratch
+            for ((g, &z_inv), slot) in proj_scratch
                 .iter()
                 .zip(z_scratch.iter())
-                .zip(out.chunks_exact_mut(32))
+                .zip(out.as_chunks_mut::<32>().0.iter_mut())
             {
                 let aff = if g.is_zero() {
                     G1Affine::identity()
@@ -538,7 +538,7 @@ impl Bn254Groups {
                     let z2 = z_inv.square();
                     G1Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
                 };
-                aff.serialize_compressed(&mut slot)?;
+                aff.serialize_compressed(slot.as_mut_slice())?;
             }
             return Ok(());
         }
@@ -610,10 +610,10 @@ impl Bn254Groups {
             z_scratch.extend(proj_scratch.iter().map(|p| p.z));
             batch_inversion_serial(z_scratch);
             out.resize(exps.len() * 64, 0);
-            for ((g, &z_inv), mut slot) in proj_scratch
+            for ((g, &z_inv), slot) in proj_scratch
                 .iter()
                 .zip(z_scratch.iter())
-                .zip(out.chunks_exact_mut(64))
+                .zip(out.as_chunks_mut::<64>().0.iter_mut())
             {
                 let aff = if g.is_zero() {
                     G2Affine::identity()
@@ -621,7 +621,7 @@ impl Bn254Groups {
                     let z2 = z_inv.square();
                     G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
                 };
-                aff.serialize_compressed(&mut slot)?;
+                aff.serialize_compressed(slot.as_mut_slice())?;
             }
             return Ok(());
         }
@@ -1140,10 +1140,10 @@ impl Bw6761Groups {
             z_scratch.extend(proj_scratch.iter().map(|p| p.z));
             batch_inversion_serial(z_scratch);
             out.resize(exps.len() * 96, 0);
-            for ((g, &z_inv), mut slot) in proj_scratch
+            for ((g, &z_inv), slot) in proj_scratch
                 .iter()
                 .zip(z_scratch.iter())
-                .zip(out.chunks_exact_mut(96))
+                .zip(out.as_chunks_mut::<96>().0.iter_mut())
             {
                 let aff = if g.is_zero() {
                     Bw6G1Affine::identity()
@@ -1151,7 +1151,7 @@ impl Bw6761Groups {
                     let z2 = z_inv.square();
                     Bw6G1Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
                 };
-                aff.serialize_compressed(&mut slot)?;
+                aff.serialize_compressed(slot.as_mut_slice())?;
             }
             return Ok(());
         }
@@ -1202,10 +1202,10 @@ impl Bw6761Groups {
             z_scratch.extend(proj_scratch.iter().map(|p| p.z));
             batch_inversion_serial(z_scratch);
             out.resize(exps.len() * 96, 0);
-            for ((g, &z_inv), mut slot) in proj_scratch
+            for ((g, &z_inv), slot) in proj_scratch
                 .iter()
                 .zip(z_scratch.iter())
-                .zip(out.chunks_exact_mut(96))
+                .zip(out.as_chunks_mut::<96>().0.iter_mut())
             {
                 let aff = if g.is_zero() {
                     Bw6G2Affine::identity()
@@ -1213,7 +1213,7 @@ impl Bw6761Groups {
                     let z2 = z_inv.square();
                     Bw6G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
                 };
-                aff.serialize_compressed(&mut slot)?;
+                aff.serialize_compressed(slot.as_mut_slice())?;
             }
             return Ok(());
         }

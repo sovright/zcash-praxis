@@ -12,6 +12,13 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 
+[workspace.lints.clippy]
+# Clippy 1.100 widened `needless_range_loop`. The flagged loops index several
+# parallel arrays by one spec index (Arch A decrypt, QAP gates, limb
+# arithmetic); rewriting them as iterator chains would turn an out-of-bounds
+# panic on malformed input into silent truncation, so keep the index form.
+needless_range_loop = "allow"
+
 [workspace.dependencies]
 ark-bls12-377 = "0.5"
 ark-bn254 = "0.5"

@@ -395,7 +395,12 @@ fn batch_decompress_g1_cpu(in_bytes: &[u8]) -> Result<Vec<G1Affine>, Serializati
         G1Affine::deserialize_compressed(&mut slot)
     };
     if count < PAR_THRESHOLD {
-        in_bytes.chunks_exact(32).map(decode_one).collect()
+        in_bytes
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|s| decode_one(s.as_slice()))
+            .collect()
     } else {
         #[cfg(target_os = "macos")]
         {
@@ -403,7 +408,12 @@ fn batch_decompress_g1_cpu(in_bytes: &[u8]) -> Result<Vec<G1Affine>, Serializati
         }
         #[cfg(not(target_os = "macos"))]
         {
-            in_bytes.chunks_exact(32).map(decode_one).collect()
+            in_bytes
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .map(|s| decode_one(s.as_slice()))
+                .collect()
         }
     }
 }
@@ -480,7 +490,12 @@ fn batch_decompress_g2_cpu(in_bytes: &[u8]) -> Result<Vec<G2Affine>, Serializati
         Ok(pt)
     };
     if count < PAR_THRESHOLD {
-        in_bytes.chunks_exact(64).map(decode_one).collect()
+        in_bytes
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .map(|s| decode_one(s.as_slice()))
+            .collect()
     } else {
         #[cfg(target_os = "macos")]
         {
@@ -488,7 +503,12 @@ fn batch_decompress_g2_cpu(in_bytes: &[u8]) -> Result<Vec<G2Affine>, Serializati
         }
         #[cfg(not(target_os = "macos"))]
         {
-            in_bytes.chunks_exact(64).map(decode_one).collect()
+            in_bytes
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .map(|s| decode_one(s.as_slice()))
+                .collect()
         }
     }
 }

@@ -258,10 +258,10 @@ pub fn batch_enc1_compressed_into_cpu(
         z_scratch.extend(proj_scratch.iter().map(|p| p.z));
         batch_inversion_serial(z_scratch);
         out.resize(exps.len() * 32, 0);
-        for ((g, &z_inv), mut slot) in proj_scratch
+        for ((g, &z_inv), slot) in proj_scratch
             .iter()
             .zip(z_scratch.iter())
-            .zip(out.chunks_exact_mut(32))
+            .zip(out.as_chunks_mut::<32>().0.iter_mut())
         {
             let aff = if g.is_zero() {
                 G1Affine::identity()
@@ -269,7 +269,7 @@ pub fn batch_enc1_compressed_into_cpu(
                 let z2 = z_inv.square();
                 G1Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
             };
-            aff.serialize_compressed(&mut slot)?;
+            aff.serialize_compressed(slot.as_mut_slice())?;
         }
         return Ok(());
     }
@@ -320,10 +320,10 @@ pub fn batch_enc2_compressed_into_cpu(
         z_scratch.extend(proj_scratch.iter().map(|p| p.z));
         batch_inversion_serial(z_scratch);
         out.resize(exps.len() * 64, 0);
-        for ((g, &z_inv), mut slot) in proj_scratch
+        for ((g, &z_inv), slot) in proj_scratch
             .iter()
             .zip(z_scratch.iter())
-            .zip(out.chunks_exact_mut(64))
+            .zip(out.as_chunks_mut::<64>().0.iter_mut())
         {
             let aff = if g.is_zero() {
                 G2Affine::identity()
@@ -331,7 +331,7 @@ pub fn batch_enc2_compressed_into_cpu(
                 let z2 = z_inv.square();
                 G2Affine::new_unchecked(g.x * z2, g.y * z2 * z_inv)
             };
-            aff.serialize_compressed(&mut slot)?;
+            aff.serialize_compressed(slot.as_mut_slice())?;
         }
         return Ok(());
     }
@@ -544,8 +544,11 @@ pub fn batch_enc1_compressed_batched_cpu(
         .try_for_each(|(byte_chunk, scalar_chunk)| {
             let mut aff = vec![G1Affine::identity(); scalar_chunk.len()];
             tbl.mul_chunk_affine(scalar_chunk, &mut aff);
-            for (pt, mut slot) in aff.iter().zip(byte_chunk.chunks_exact_mut(32)) {
-                pt.serialize_compressed(&mut slot)?;
+            for (pt, slot) in aff
+                .iter()
+                .zip(byte_chunk.as_chunks_mut::<32>().0.iter_mut())
+            {
+                pt.serialize_compressed(slot.as_mut_slice())?;
             }
             Ok(())
         })
@@ -722,8 +725,11 @@ pub fn batch_enc2_compressed_batched_cpu(
         .try_for_each(|(byte_chunk, scalar_chunk)| {
             let mut aff = vec![G2Affine::identity(); scalar_chunk.len()];
             tbl.mul_chunk_affine(scalar_chunk, &mut aff);
-            for (pt, mut slot) in aff.iter().zip(byte_chunk.chunks_exact_mut(64)) {
-                pt.serialize_compressed(&mut slot)?;
+            for (pt, slot) in aff
+                .iter()
+                .zip(byte_chunk.as_chunks_mut::<64>().0.iter_mut())
+            {
+                pt.serialize_compressed(slot.as_mut_slice())?;
             }
             Ok(())
         })

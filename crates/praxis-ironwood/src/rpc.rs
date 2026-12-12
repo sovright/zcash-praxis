@@ -343,7 +343,7 @@ pub fn canonical_le_hex_to_bytes(hex: &str) -> Result<[u8; 32], RpcError> {
     let mut out = [0u8; 32];
     for (i, (slot, chunk)) in out
         .iter_mut()
-        .zip(trimmed.as_bytes().chunks_exact(2))
+        .zip(trimmed.as_bytes().as_chunks::<2>().0.iter())
         .enumerate()
     {
         let pair = std::str::from_utf8(chunk)
@@ -554,7 +554,7 @@ where
                 )));
             }
             let mut out = Vec::with_capacity(N);
-            for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+            for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 let pair = std::str::from_utf8(chunk)
                     .map_err(|e| E::custom(format!("non-UTF8 hex at byte {i}: {e}")))?;
                 if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {

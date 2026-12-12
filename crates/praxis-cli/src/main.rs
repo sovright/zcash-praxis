@@ -209,7 +209,11 @@ fn decode_hex_16(s: &str) -> Result<[u8; 16], String> {
         ));
     }
     let mut out = [0u8; 16];
-    for (i, (slot, chunk)) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)).enumerate() {
+    for (i, (slot, chunk)) in out
+        .iter_mut()
+        .zip(s.as_bytes().as_chunks::<2>().0.iter())
+        .enumerate()
+    {
         let pair =
             std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
         if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -320,7 +324,7 @@ fn ensure_no_extra_args(cmd: &str, args: &mut impl Iterator<Item = String>) -> R
 fn decode_hex_vec(s: &str, field: &str) -> Result<Vec<u8>, String> {
     validate_strict_hex(s, field, None)?;
     let mut out = Vec::with_capacity(s.len() / 2);
-    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair =
             std::str::from_utf8(chunk).map_err(|e| format!("invalid {field} UTF-8 at {i}: {e}"))?;
         let byte = u8::from_str_radix(pair, 16)

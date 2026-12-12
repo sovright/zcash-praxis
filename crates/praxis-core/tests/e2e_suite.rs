@@ -160,8 +160,8 @@ struct CustomXorOracle {
 impl FormOracle for CustomXorOracle {
     fn sample_forms(&self, params: &Params, seed: &Seed) -> FormMatrix {
         let mut s = self.tag;
-        for chunk in seed.chunks_exact(8) {
-            s ^= u64::from_le_bytes(chunk.try_into().unwrap());
+        for chunk in seed.as_chunks::<8>().0.iter() {
+            s ^= u64::from_le_bytes(*chunk);
         }
         let mut rng = StdRng::seed_from_u64(s);
         let d = params.ring_d;
