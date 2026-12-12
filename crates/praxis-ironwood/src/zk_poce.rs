@@ -258,7 +258,7 @@ fn decode_hex_bytes(s: &str, expected_bytes: Option<usize>) -> Result<Vec<u8>, S
         ));
     }
     let mut out = Vec::with_capacity(byte_len);
-    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair =
             std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
         if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2528,7 +2528,7 @@ fn gt_pow_kappa_to_bytes_var(
             None => (None, None),
         };
         let out_bits = canonicalize_fqvar4_coord(cs, coord, m_opt, out_opt)?;
-        for chunk in out_bits.chunks_exact(8) {
+        for chunk in out_bits.as_chunks::<8>().0.iter() {
             byte_bits.push(chunk.to_vec());
         }
     }

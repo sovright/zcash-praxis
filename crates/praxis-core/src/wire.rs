@@ -1287,9 +1287,11 @@ where
                     .for_each(fill_block);
             } else {
                 self.table_proj
-                    .chunks_exact_mut(32)
+                    .as_chunks_mut::<32>()
+                    .0
+                    .iter_mut()
                     .enumerate()
-                    .for_each(fill_block);
+                    .for_each(|(b, tbl)| fill_block((b, tbl.as_mut_slice())));
             }
 
             let table_aff = if n_blocks >= BW6_SUBGROUP_PAR_BLOCKS {
@@ -1308,7 +1310,7 @@ where
             let masks_blocks = &self.masks_buf[..n_blocks * 5];
             let update_acc = |(bit, acc): (usize, &mut Projective<P>)| {
                 let mut local = *acc;
-                for (b, m) in masks_blocks.chunks_exact(5).enumerate() {
+                for (b, m) in masks_blocks.as_chunks::<5>().0.iter().enumerate() {
                     let idx = (((m[0] >> bit) & 1)
                         | (((m[1] >> bit) & 1) << 1)
                         | (((m[2] >> bit) & 1) << 2)
@@ -1522,7 +1524,11 @@ fn deser_g1_koshelev_chunk(raw: &[u8]) -> Result<Vec<G1Affine>> {
     } else {
         Vec::with_capacity(n_pts)
     };
-    for slot in raw[triples_bytes..].chunks_exact(BN254_G1_COMPRESSED_BYTES) {
+    for slot in raw[triples_bytes..]
+        .as_chunks::<{ BN254_G1_COMPRESSED_BYTES }>()
+        .0
+        .iter()
+    {
         pts.push(decode_g1(slot)?);
     }
     Ok(pts)
@@ -1589,7 +1595,12 @@ fn fold_g2_row<R: Read>(
             r.read_exact(raw)
                 .map_err(|e| PraxisError::DecryptionError(format!("read failed: {e}")))?;
             let mut selected = Vec::with_capacity(bits.len() * BN254_G2_COMPRESSED_BYTES);
-            for (slot, bit) in raw.chunks_exact(BN254_G2_COMPRESSED_BYTES).zip(bits) {
+            for (slot, bit) in raw
+                .as_chunks::<{ BN254_G2_COMPRESSED_BYTES }>()
+                .0
+                .iter()
+                .zip(bits)
+            {
                 if !bit.is_zero() {
                     selected.extend_from_slice(slot);
                 }

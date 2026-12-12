@@ -132,9 +132,8 @@ pub fn sha256_native(msg: &[u8]) -> [u8; 32] {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut state = SHA256_IV;
-    for chunk in padded.chunks_exact(64) {
-        let block: &[u8; 64] = chunk.try_into().unwrap();
-        state = sha256_compress_native(state, block);
+    for chunk in padded.as_chunks::<64>().0.iter() {
+        state = sha256_compress_native(state, chunk);
     }
     let mut out = [0u8; 32];
     for (i, &word) in state.iter().enumerate() {
@@ -297,7 +296,7 @@ pub fn sha256_var(msg: &[UInt8<Fr>]) -> Result<[UInt8<Fr>; 32], SynthesisError> 
         padded.push(UInt8::constant(b));
     }
     let mut state: [UInt32<Fr>; 8] = std::array::from_fn(|i| UInt32::constant(SHA256_IV[i]));
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0.iter() {
         let block: [UInt8<Fr>; 64] = std::array::from_fn(|i| chunk[i].clone());
         state = sha256_compress_var(&state, &block)?;
     }

@@ -121,7 +121,7 @@ fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
     let mut out = [0u8; 32];
     for (i, (slot, chunk)) in out
         .iter_mut()
-        .zip(trimmed.as_bytes().chunks_exact(2))
+        .zip(trimmed.as_bytes().as_chunks::<2>().0.iter())
         .enumerate()
     {
         let pair =

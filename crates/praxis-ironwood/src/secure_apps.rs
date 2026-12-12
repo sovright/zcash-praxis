@@ -165,7 +165,7 @@ fn decode_hex_vec(s: &str) -> Result<Vec<u8>, String> {
         return Err("hex string must be even-length ASCII".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair =
             std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
         if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {

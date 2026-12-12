@@ -8,7 +8,7 @@ import Zcash.Circuits.Action.DeriveNullifier
 import Zcash.Circuits.Sinsemilla.Merkle
 import Zcash.Circuits.NoteCommit.MainTheorems
 
-open Zcash.Circuits.Specs.Pallas
+open Zcash.Circuits
 open Zcash.Circuits.Specs.Sinsemilla
 open Zcash.Circuits.Action
 
@@ -93,6 +93,20 @@ partial def renderJsonPretty (indent : Nat) : JVal → String
 
 private def natFromLimbs (l0 l1 l2 l3 : Nat) : Nat :=
   l0 + (l1 <<< 64) + (l2 <<< 128) + (l3 <<< 192)
+
+-- Double-and-add scalar multiplication. Upstream's SMul on Point (Point.nsmul)
+-- is the unary ShortWeierstrass.smul, which recurses n times and cannot run on
+-- full-size scalars; this computes the same group element in O(log n) additions.
+private def smulAux : Nat → Nat → Point Fp → Point Fp
+  | 0, _, _ => { x := 0, y := 0 }
+  | fuel + 1, n, p =>
+    if n = 0 then { x := 0, y := 0 } else
+      let h := smulAux fuel (n / 2) p
+      let d := h + h
+      if n % 2 = 1 then d + p else d
+
+private def smulFast (n : Nat) (p : Point Fp) : Point Fp :=
+  smulAux (Nat.log2 n + 1) n p
 
 private def negPt (p : Point Fp) : Point Fp :=
   { x := p.x, y := -p.y }
@@ -214,7 +228,7 @@ def buildBundle : JVal :=
   ]
 
   -- 5. sinsemilla_step
-  let accSecondAddCollision := negPt (inv2Fq.val • s7)
+  let accSecondAddCollision := negPt (smulFast inv2Fq.val s7)
   let mkStep (name : String) (acc : Option (Point Fp)) (m : Nat) : JVal :=
     .obj [
       ("name", .str name),
@@ -231,8 +245,8 @@ def buildBundle : JVal :=
   ]
 
   -- 6. sinsemilla_hash
-  let qTwoChunk1stAdd := inv2Fq.val • (s11 + negPt s7)
-  let qTwoChunk2ndAdd := inv2Fq.val • (negPt (inv2Fq.val • s11) + negPt s7)
+  let qTwoChunk1stAdd := smulFast inv2Fq.val (s11 + negPt s7)
+  let qTwoChunk2ndAdd := smulFast inv2Fq.val (negPt (smulFast inv2Fq.val s11) + negPt s7)
   let mkSHash (name : String) (q : Option (Point Fp)) (chunks : List Nat) : JVal :=
     let outPt := runSinsemillaHashToPoint q chunks
     let outFp := outPt.map (·.x)
@@ -257,7 +271,7 @@ def buildBundle : JVal :=
   let mkCommitIvk (name : String) (akX nk : Fp) (rivk : Fq) : JVal :=
     let chunks := commitIvkChunks akX.val nk.val
     let bpOpt := Zcash.Circuits.Specs.Sinsemilla.hashToPoint orchardGenerators.S ivkQ chunks
-    let outPt := bpOpt.map (fun bp => bp + rivk.val • orchardBases.commitIvkR.point)
+    let outPt := bpOpt.map (fun bp => bp + smulFast rivk.val orchardBases.commitIvkR.point)
     let outIvk := outPt.map (·.x)
     .obj [
       ("name", .str name),
@@ -284,7 +298,7 @@ def buildBundle : JVal :=
       | some g, some p =>
         let cs := noteCommitChunks g.x.val (g.y.val % 2) p.x.val (p.y.val % 2) val rho.val psi.val
         let bpOpt := Zcash.Circuits.Specs.Sinsemilla.hashToPoint orchardGenerators.S noteQ cs
-        let pt := bpOpt.map (fun bp => bp + rcm.val • orchardBases.noteCommitR.point)
+        let pt := bpOpt.map (fun bp => bp + smulFast rcm.val orchardBases.noteCommitR.point)
         (some cs, pt, pt.map (·.x))
       | _, _ => (none, none, none)
     .obj [
@@ -308,11 +322,11 @@ def buildBundle : JVal :=
 
   -- 9. derive_nullifier
   let idScalar : Fq := ((poseidonHash2 (77 : Fp) (88 : Fp) + (99 : Fp)).val : Fq)
-  let idCm := negPt (idScalar.val • orchardBases.nullifierK.point)
+  let idCm := negPt (smulFast idScalar.val orchardBases.nullifierK.point)
   let mkDeriveNf (name : String) (nk rho psi : Fp) (cmOpt : Option (Point Fp)) : JVal :=
     let cmPt : Point Fp := cmOpt.getD 0
     let scalar : Fq := ((poseidonHash2 nk rho + psi).val : Fq)
-    let outPt := cmPt + scalar.val • orchardBases.nullifierK.point
+    let outPt := cmPt + smulFast scalar.val orchardBases.nullifierK.point
     .obj [
       ("name", .str name),
       ("nk", .str (fpHex nk)),

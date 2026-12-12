@@ -124,7 +124,7 @@ impl Blake3FormOracle {
         xof_buf.resize(d * 64, 0);
         let mut reader = hasher.finalize_xof();
         reader.fill(xof_buf);
-        for (dst, chunk) in poly_out.iter_mut().zip(xof_buf.chunks_exact(64)) {
+        for (dst, chunk) in poly_out.iter_mut().zip(xof_buf.as_chunks::<64>().0.iter()) {
             *dst = F::from_le_bytes_mod_order(chunk);
         }
     }

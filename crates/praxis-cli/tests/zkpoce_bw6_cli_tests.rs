@@ -35,7 +35,12 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_zcash-praxis")
 }
 
+// Heavy subcommands (groth16-fused peaks near 11 GB RSS) OOM a 16 GB CI runner when
+// several tests spawn them at once, so CLI runs in this binary go one at a time.
+static CLI_RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn run_cli(args: &[&str]) -> Output {
+    let _guard = CLI_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     Command::new(bin_path())
         .args(args)
         .output()
@@ -539,7 +544,7 @@ fn negative_tamper_and_arg_hygiene_reject_without_panic() {
             "--out-key",
             "c",
             "--adaptor-curve",
-            "ed25519",
+            "bn254",
         ],
         &["zkpoce-verify"],
         &["zkpoce-verify", "--in"],

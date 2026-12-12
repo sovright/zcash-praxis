@@ -61,7 +61,11 @@ fn decode_hex_32(s: &str) -> Result<[u8; 32], String> {
         ));
     }
     let mut out = [0u8; 32];
-    for (i, (slot, chunk)) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)).enumerate() {
+    for (i, (slot, chunk)) in out
+        .iter_mut()
+        .zip(s.as_bytes().as_chunks::<2>().0.iter())
+        .enumerate()
+    {
         let pair =
             std::str::from_utf8(chunk).map_err(|e| format!("non-UTF8 hex at byte {i}: {e}"))?;
         if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -557,7 +561,7 @@ impl TryFrom<&PayToDecryptReceiptJson> for PayToDecryptReceipt {
         let mut auth = [0u8; 16];
         for (i, (slot, chunk)) in auth
             .iter_mut()
-            .zip(j.pay_auth_secret_hex.as_bytes().chunks_exact(2))
+            .zip(j.pay_auth_secret_hex.as_bytes().as_chunks::<2>().0.iter())
             .enumerate()
         {
             let pair =
