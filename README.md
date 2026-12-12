@@ -173,6 +173,8 @@ For AMD on Linux use `--features hip` with ROCm's `libamdhip64` and `libhiprtc`.
 
 CUDA and HIP also encode large `--koshelev` (ZCPX v5) batches on the device. G1 triples stay within their row or section. The final one or two points use standard compression. If a device batch fails, the writer retries that batch on the CPU. To check a run, use `--profile --hash-ct`. Both backends report device work under `enc.cuda_comb_g1` and `enc.cuda_comb_g2`. Short rows can stay on the CPU.
 
+During large BN254 sparse QAP setup, CUDA and HIP can reduce the gate rows and evaluate the gate polynomial at the column and rho points. Each step falls back to the CPU independently. With `--profile`, `setup.qap.z0_gate` and `setup.qap.columns` include their device time. The nested `setup.qap.device_eval` count shows how many of the two batches ran on the GPU. For repeated operations with the same domain and relation, keep the resulting `SparsePublicParams` and pass it by reference.
+
 Set `PRAXIS_DISABLE_GPU=1` to compare against the CPU path or `PRAXIS_CUDA_DEBUG=1` to diagnose initialization. On a GPU runner use `PRAXIS_REQUIRE_CUDA=1 cargo test --release -p ark-bn254-metal --features cuda` to fail device tests if the backend cannot initialize.
 
 ### Live Measured Production 100-Bit End-to-End Results (`prod-e2e --features gpu`)

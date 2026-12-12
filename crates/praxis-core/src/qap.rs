@@ -447,31 +447,25 @@ impl<F: PrimeField + FftField> SparseQap<F> {
         // Precompute z0_gate[t][j] = Z0(delta_t * mu^j) by reducing Z0(X) mod (X^U - delta_t^U)
         // and applying a serial size-U coset FFT parameterized directly by `points.mu`.
         let gate_plan = GateTransformPlan::new(u, points.mu)?;
-        let z0_gate: Vec<Vec<F>> = (0..gates_max)
-            .into_par_iter()
-            .map(|t| {
-                let ct = delta_u[t];
-                let mut acc = vec![F::zero(); u];
-                for (chunk_idx, chunk) in z0.coeffs.chunks(u).rev().enumerate() {
-                    if chunk_idx > 0 {
-                        for a in &mut acc {
-                            *a *= ct;
-                        }
+        let z0_gate: Vec<Vec<F>> = crate::prof::time("setup.qap.z0_gate", || {
+            let residues = setup_eval_device(&z0.coeffs, &delta_u, u);
+            (0..gates_max)
+                .into_par_iter()
+                .map(|t| {
+                    let mut acc = match &residues {
+                        Some(rows) => rows[t * u..(t + 1) * u].to_vec(),
+                        None => reduce_gate_row(&z0.coeffs, delta_u[t], u),
+                    };
+                    let mut dp = F::one();
+                    for a in &mut acc {
+                        *a *= dp;
+                        dp *= points.delta[t];
                     }
-                    for (r, &c) in chunk.iter().enumerate() {
-                        acc[r] += c;
-                    }
-                }
-                let dt = points.delta[t];
-                let mut dp = F::one();
-                for a in &mut acc {
-                    *a *= dp;
-                    dp *= dt;
-                }
-                gate_plan.forward_in_place(&mut acc);
-                acc
-            })
-            .collect();
+                    gate_plan.forward_in_place(&mut acc);
+                    acc
+                })
+                .collect()
+        });
 
         // Compute barycentric weights: bary_weights[k] = 1 / W_all'(all_pts[k]).
         // On S_0 (0..=n_cols): W_all'(c) = Z0'(c) * P_delta(c^U).
@@ -504,14 +498,18 @@ impl<F: PrimeField + FftField> SparseQap<F> {
             .par_iter()
             .map(|p| p.pow([u as u64]))
             .collect();
-        let z_gates_vals: Vec<F> = if gates_max <= 64 {
-            col_and_rho_u
-                .par_iter()
-                .map(|&y| horner_eval_serial(&p_delta.coeffs, y))
-                .collect()
-        } else {
-            multipoint_eval(&p_delta, &col_and_rho_u)
-        };
+        let z_gates_vals = crate::prof::time("setup.qap.columns", || {
+            if let Some(vals) = setup_eval_device(&p_delta.coeffs, &col_and_rho_u, 1) {
+                vals
+            } else if gates_max <= 64 {
+                col_and_rho_u
+                    .par_iter()
+                    .map(|&y| horner_eval_serial(&p_delta.coeffs, y))
+                    .collect()
+            } else {
+                multipoint_eval(&p_delta, &col_and_rho_u)
+            }
+        });
 
         let mut bary_weights = vec![F::zero(); d_deg];
         bary_weights[..=n_cols]
@@ -2177,6 +2175,57 @@ impl<F: FftField> SubproductTree<F> {
     }
 }
 
+/// Remainder modulo X^u - x, padded to u coefficients for the coset FFT.
+fn reduce_gate_row<F: Field>(coeffs: &[F], x: F, u: usize) -> Vec<F> {
+    let mut acc = vec![F::zero(); u];
+    for (i, chunk) in coeffs.chunks(u).rev().enumerate() {
+        if i > 0 {
+            for a in &mut acc {
+                *a *= x;
+            }
+        }
+        for (a, &c) in acc.iter_mut().zip(chunk) {
+            *a += c;
+        }
+    }
+    acc
+}
+
+/// Each point produces a row of coefficients modulo X^stride - x. The gate
+/// reduction uses stride U, while evaluation at the columns uses stride one.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+fn setup_eval_device<F: FftField>(coeffs: &[F], xs: &[F], stride: usize) -> Option<Vec<F>> {
+    // Amortize the transfer over enough independent lanes and Horner steps.
+    // Keep very high degrees on the asymptotically faster subproduct tree.
+    if std::any::TypeId::of::<F>() != std::any::TypeId::of::<Fr>()
+        || xs.len().checked_mul(stride)? < 1 << 14
+        || coeffs.len().checked_div(stride)? < 32
+        || (stride == 1 && coeffs.len() > 1 << 13)
+    {
+        return None;
+    }
+    let ctx = crate::gpu::GpuContext::global()?;
+    let start = crate::prof::enabled().then(std::time::Instant::now);
+    // SAFETY: the TypeId check above makes both slice casts and the returned
+    // vector's element type, size and alignment identical.
+    let values = unsafe {
+        let coeffs = std::slice::from_raw_parts(coeffs.as_ptr().cast::<Fr>(), coeffs.len());
+        let xs = std::slice::from_raw_parts(xs.as_ptr().cast::<Fr>(), xs.len());
+        let mut out =
+            std::mem::ManuallyDrop::new(crate::gpu::cuda_fr_eval_strided(ctx, coeffs, xs, stride)?);
+        Vec::from_raw_parts(out.as_mut_ptr().cast::<F>(), out.len(), out.capacity())
+    };
+    if let Some(start) = start {
+        crate::prof::record("setup.qap.device_eval", start.elapsed());
+    }
+    Some(values)
+}
+
+#[cfg(not(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos"))))]
+fn setup_eval_device<F: FftField>(_coeffs: &[F], _xs: &[F], _stride: usize) -> Option<Vec<F>> {
+    None
+}
+
 fn multipoint_eval<F: FftField>(poly: &DensePolynomial<F>, xs: &[F]) -> Vec<F> {
     if xs.is_empty() || poly.is_zero() {
         return vec![F::zero(); xs.len()];
@@ -2985,6 +3034,35 @@ mod tests {
     use crate::params::compute_bn254_primitive_root;
     use ark_ff::One;
     use std::time::Instant;
+
+    #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+    #[test]
+    fn device_setup_matches_gate_reduction_and_column_evaluation() {
+        use ark_ff::UniformRand;
+        if crate::gpu::GpuContext::global().is_none() {
+            assert!(
+                !crate::groups::test_device_required(),
+                "PRAXIS_REQUIRE_CUDA is set but no device came up"
+            );
+            return;
+        }
+        let mut rng = ark_std::test_rng();
+        // Cross the device threshold with incomplete coefficient and launch blocks.
+        for (u, rows) in [(1, 16_385), (6, 2_731), (2_048, 9)] {
+            let coeffs: Vec<_> = (0..33 * u + 1).map(|_| Fr::rand(&mut rng)).collect();
+            let xs: Vec<_> = (0..rows).map(|_| Fr::rand(&mut rng)).collect();
+            let got = setup_eval_device(&coeffs, &xs, u).expect("device setup");
+            assert_eq!(got.len(), rows * u);
+            if u == 1 {
+                let poly = DensePolynomial::from_coefficients_vec(coeffs);
+                assert_eq!(got, multipoint_eval(&poly, &xs));
+            } else {
+                for (row, x) in got.chunks_exact(u).zip(xs) {
+                    assert_eq!(row, reduce_gate_row(&coeffs, x, u));
+                }
+            }
+        }
+    }
 
     #[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
     #[test]

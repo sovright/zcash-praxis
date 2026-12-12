@@ -134,6 +134,24 @@ __device__ __forceinline__ U256 fr_mul(U256 a, U256 b) {
     return fr_reduce_once(out);
 }
 
+// One output per (point, residue). With stride 1 this is ordinary Horner
+// evaluation. Otherwise each row gives f(X) mod (X^stride - xs[row]).
+extern "C" __global__ void fr_eval_strided(const U256 *coeffs, const U256 *xs, U256 *out,
+                                           u32 len, u32 stride, u32 n) {
+    u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    u32 r = i % stride;
+    U256 x = xs[i / stride];
+    // The last block may be short. Start at the last coefficient in this lane.
+    u32 k = r + ((len - 1 - r) / stride) * stride;
+    U256 v = coeffs[k];
+    while (k >= stride) {
+        k -= stride;
+        v = fr_add(fr_mul(v, x), coeffs[k]);
+    }
+    out[i] = v;
+}
+
 // One Gentleman-Sande stage over `n` elements: `half` is the butterfly span and
 // `tw[k] = omega^k` for `k < n/2`. Natural-order input yields bit-reversed output
 // after the stages `half = n/2, n/4, .., 1`.

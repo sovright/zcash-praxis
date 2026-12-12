@@ -158,6 +158,7 @@ pub(crate) struct CudaBackend {
     g1_strip_sum_fn: CudaFunction,
     g1_strip_sum_masked_fn: CudaFunction,
     g2_strip_sum_fn: CudaFunction,
+    fr_eval_strided_fn: CudaFunction,
     ntt_stage_fn: CudaFunction,
     ntt_bitrev_fn: CudaFunction,
     fr_scale_fn: CudaFunction,
@@ -640,6 +641,7 @@ impl CudaBackend {
             g1_strip_sum_fn: module.load_function("strip_sum_g1").ok()?,
             g1_strip_sum_masked_fn: module.load_function("strip_sum_g1_masked").ok()?,
             g2_strip_sum_fn: module.load_function("strip_sum_g2").ok()?,
+            fr_eval_strided_fn: module.load_function("fr_eval_strided").ok()?,
             ntt_stage_fn: module.load_function("fr_ntt_stage").ok()?,
             ntt_bitrev_fn: module.load_function("fr_bitrev").ok()?,
             fr_scale_fn: module.load_function("fr_scale").ok()?,
@@ -1917,6 +1919,46 @@ impl CudaBackend {
         }
     }
 
+    /// Evaluate interleaved polynomials at each point. Inputs and output are
+    /// Montgomery limbs, with one row of `stride` field elements per point.
+    pub(crate) fn fr_eval_strided(
+        &self,
+        coeffs: &[u64],
+        xs: &[u64],
+        stride: usize,
+    ) -> Option<Vec<u64>> {
+        if !coeffs.len().is_multiple_of(4)
+            || !xs.len().is_multiple_of(4)
+            || xs.is_empty()
+            || stride == 0
+            || stride > coeffs.len() / 4
+        {
+            return None;
+        }
+        let len = dim(coeffs.len() / 4)?;
+        let words = xs.len().checked_mul(stride)?;
+        let n = dim(words / 4)?;
+        let stride = dim(stride)?;
+        self.on_device(|| {
+            let s = &self.stream;
+            let coeffs = self.upload(coeffs)?;
+            let xs = self.upload(xs)?;
+            // SAFETY: fr_eval_strided writes all n elements before the download.
+            let mut out = unsafe { s.alloc::<u64>(words) }.ok()?;
+            let mut l = s.launch_builder(&self.fr_eval_strided_fn);
+            l.arg(&coeffs)
+                .arg(&xs)
+                .arg(&mut out)
+                .arg(&len)
+                .arg(&stride)
+                .arg(&n);
+            // SAFETY: matches fr_eval_strided in cuda/ntt.cu. Each lane starts
+            // below len because stride <= len, and xs has n / stride points.
+            unsafe { l.launch(Self::fr_cfg(n)) }.ok()?;
+            self.download(&out)
+        })
+    }
+
     /// Queues the size-`n` transform of `work` (`n` elements, natural order) and returns the
     /// buffer its natural-order result is written to; `work` is overwritten. `tw` holds
     /// `omega^k` for `k < n/2`.
@@ -2970,6 +3012,35 @@ mod tests {
             .filter(|&t| out.status[t] != 0)
             .collect();
         assert_eq!(bad, [out.per_group]);
+    }
+
+    #[test]
+    fn fr_eval_strided_checks_shapes_and_handles_partial_rows() {
+        use ark_ff::Field;
+        let Some(dev) = device() else { return };
+        let coeffs: Vec<_> = (0..37).map(fr).collect();
+        let xs = [Fr::ZERO, Fr::ONE, -Fr::ONE, fr(37), fr(38)];
+        let a = crate::fr_words(&coeffs);
+        let b = crate::fr_words(&xs);
+        for stride in [0, coeffs.len() + 1, usize::MAX] {
+            assert!(dev.fr_eval_strided(a, b, stride).is_none());
+        }
+        assert!(dev.fr_eval_strided(a, &[], 1).is_none());
+        assert!(dev.fr_eval_strided(&a[1..], b, 1).is_none());
+        assert!(dev.fr_eval_strided(a, &b[1..], 1).is_none());
+
+        for stride in [1, 6, 16, coeffs.len()] {
+            let got = dev
+                .fr_eval_strided(a, b, stride)
+                .expect("device evaluation");
+            let mut want = vec![Fr::ZERO; xs.len() * stride];
+            for (row, x) in want.chunks_mut(stride).zip(xs) {
+                for (i, &c) in coeffs.iter().enumerate() {
+                    row[i % stride] += c * x.pow([(i / stride) as u64]);
+                }
+            }
+            assert_eq!(got, crate::fr_words(&want), "stride {stride}");
+        }
     }
 
     #[test]

@@ -1028,6 +1028,32 @@ pub fn cuda_interp_pair(
     Some((to_fr(ra), to_fr(rb)))
 }
 
+/// For each `x` in `xs`, return the `stride` coefficients of
+/// `f(X) mod (X^stride - x)`, in ascending order. With stride one this is
+/// ordinary evaluation. Returns `None` if `xs` is empty, `stride` is outside
+/// `1..=coeffs.len()`, or the device cannot run the batch.
+#[cfg(all(any(feature = "cuda", feature = "hip"), not(target_os = "macos")))]
+pub fn cuda_fr_eval_strided(
+    ctx: &GpuContext,
+    coeffs: &[ark_bn254::Fr],
+    xs: &[ark_bn254::Fr],
+    stride: usize,
+) -> Option<Vec<ark_bn254::Fr>> {
+    use ark_bn254::Fr;
+    use ark_ff::BigInt;
+    use rayon::prelude::*;
+    let raw = ctx
+        .cuda
+        .fr_eval_strided(fr_words(coeffs), fr_words(xs), stride)?;
+    Some(
+        raw.as_chunks::<4>()
+            .0
+            .par_iter()
+            .map(|&c| Fr::new_unchecked(BigInt(c)))
+            .collect(),
+    )
+}
+
 /// CUDA in-place NTT over the BN254 scalar field: `a[i] <- sum_j a[j] * omega^(i*j)` in natural
 /// order. `a.len()` must be a power of two and `omega` a root of unity of that order. Returns
 /// `None`, leaving `a` untouched, if the device cannot run it.
