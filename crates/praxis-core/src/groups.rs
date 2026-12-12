@@ -803,18 +803,31 @@ impl G2FixedTable {
     }
 }
 
+/// Table construction and arkworks pairings can enter Rayon. Holding a
+/// OnceLock initializer across that work can deadlock if the last free worker
+/// asks for the same value. Concurrent cold callers may build duplicates, but
+/// only the first completed value is published.
+#[inline]
+fn get_or_build_parallel<T>(slot: &OnceLock<T>, build: impl FnOnce() -> T) -> &T {
+    if let Some(value) = slot.get() {
+        return value;
+    }
+    let value = build();
+    slot.get_or_init(|| value)
+}
+
 static G1_FIXED_TABLE: OnceLock<G1FixedTable> = OnceLock::new();
 static G2_FIXED_TABLE: OnceLock<G2FixedTable> = OnceLock::new();
 static GT_GEN: OnceLock<PairingOutput<Bn254>> = OnceLock::new();
 
 #[inline]
 fn g1_table() -> &'static G1FixedTable {
-    G1_FIXED_TABLE.get_or_init(G1FixedTable::build)
+    get_or_build_parallel(&G1_FIXED_TABLE, G1FixedTable::build)
 }
 
 #[inline]
 fn g2_table() -> &'static G2FixedTable {
-    G2_FIXED_TABLE.get_or_init(G2FixedTable::build)
+    get_or_build_parallel(&G2_FIXED_TABLE, G2FixedTable::build)
 }
 
 /// Real BN254 elliptic-curve bilinear pairing group via `ark-bn254`, accelerated with
@@ -1160,8 +1173,9 @@ impl BilinearGroups for Bn254Groups {
     }
 
     fn enc_t(s: Fr) -> Self::GT {
-        let gt_g =
-            *GT_GEN.get_or_init(|| Bn254::pairing(G1Affine::generator(), G2Affine::generator()));
+        let gt_g = *get_or_build_parallel(&GT_GEN, || {
+            Bn254::pairing(G1Affine::generator(), G2Affine::generator())
+        });
         gt_g * s
     }
 
@@ -1500,12 +1514,12 @@ static BW6_GT_GEN: OnceLock<PairingOutput<BW6_761>> = OnceLock::new();
 
 #[inline]
 fn bw6_g1_table() -> &'static Bw6G1FixedTable {
-    BW6_G1_FIXED_TABLE.get_or_init(Bw6G1FixedTable::build)
+    get_or_build_parallel(&BW6_G1_FIXED_TABLE, Bw6G1FixedTable::build)
 }
 
 #[inline]
 fn bw6_g2_table() -> &'static Bw6G2FixedTable {
-    BW6_G2_FIXED_TABLE.get_or_init(Bw6G2FixedTable::build)
+    get_or_build_parallel(&BW6_G2_FIXED_TABLE, Bw6G2FixedTable::build)
 }
 
 /// Real BW6-761 elliptic-curve bilinear pairing group via `ark-bw6-761`, accelerated with
@@ -1772,8 +1786,9 @@ impl BilinearGroups for Bw6761Groups {
     }
 
     fn enc_t(s: Bw6Fr) -> Self::GT {
-        let gt_g = *BW6_GT_GEN
-            .get_or_init(|| BW6_761::pairing(Bw6G1Affine::generator(), Bw6G2Affine::generator()));
+        let gt_g = *get_or_build_parallel(&BW6_GT_GEN, || {
+            BW6_761::pairing(Bw6G1Affine::generator(), Bw6G2Affine::generator())
+        });
         gt_g * s
     }
 
@@ -1997,6 +2012,35 @@ mod tests {
             }
             assert_eq!(out2, expected2, "G2 compressed mismatch for len={len}");
         }
+    }
+
+    #[test]
+    fn cold_cache_caller_can_wait_for_the_only_worker_to_use_the_same_cache() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let slot = Arc::new(OnceLock::new());
+        let worker_slot = Arc::clone(&slot);
+        let (tx, rx) = mpsc::channel();
+        let value = get_or_build_parallel(&slot, || {
+            // Force a second caller into the same cold cache while the first
+            // caller needs that worker. A lock held during build blocks both.
+            pool.spawn(move || {
+                let value = get_or_build_parallel(&worker_slot, || 1);
+                let _ = tx.send(*value);
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(1));
+            2
+        });
+        assert_eq!(*value, 1);
+        assert_eq!(
+            *get_or_build_parallel(&slot, || panic!("warm cache rebuilt")),
+            1
+        );
     }
 
     /// The comb tables are built inside a `OnceLock` initializer that pool workers may be
