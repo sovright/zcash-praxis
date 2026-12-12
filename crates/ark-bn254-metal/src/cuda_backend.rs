@@ -158,6 +158,8 @@ pub(crate) struct CudaBackend {
     g1_strip_sum_fn: CudaFunction,
     g1_strip_sum_masked_fn: CudaFunction,
     g2_strip_sum_fn: CudaFunction,
+    fold_part_g1_fn: CudaFunction,
+    fold_part_g2_fn: CudaFunction,
     fr_eval_strided_fn: CudaFunction,
     ntt_stage_fn: CudaFunction,
     ntt_bitrev_fn: CudaFunction,
@@ -199,11 +201,11 @@ pub(crate) enum PlannedSums {
 
 /// What a row fold brings back from the device (see `CudaBackend::fold_groups`).
 pub(crate) struct FoldOutput {
-    /// Jacobian sum of every strip (Montgomery limbs), strips in group order.
+    /// Partial Jacobian sums (Montgomery limbs), in group order.
     pub(crate) sums: Vec<u64>,
-    /// One per strip; non-zero means the host must fold that strip's group itself.
+    /// One per partial sum. A nonzero status sends the whole group to the host.
     pub(crate) status: Vec<u32>,
-    /// Strips per group.
+    /// Partial sums per group after any device reduction.
     pub(crate) per_group: usize,
     /// The MSM over the same points, when one was asked for.
     pub(crate) msm: Option<PlannedSums>,
@@ -641,6 +643,8 @@ impl CudaBackend {
             g1_strip_sum_fn: module.load_function("strip_sum_g1").ok()?,
             g1_strip_sum_masked_fn: module.load_function("strip_sum_g1_masked").ok()?,
             g2_strip_sum_fn: module.load_function("strip_sum_g2").ok()?,
+            fold_part_g1_fn: module.load_function("fold_part_g1").ok()?,
+            fold_part_g2_fn: module.load_function("fold_part_g2").ok()?,
             fr_eval_strided_fn: module.load_function("fr_eval_strided").ok()?,
             ntt_stage_fn: module.load_function("fr_ntt_stage").ok()?,
             ntt_bitrev_fn: module.load_function("fr_bitrev").ok()?,
@@ -1078,11 +1082,12 @@ impl CudaBackend {
             let r2 = Fq::from_bigint(Fq::one().0)?;
             let mut p_minus_2 = Fq::MODULUS;
             p_minus_2.sub_with_borrow(&ark_ff::BigInt::<4>::from(2u64));
-            let sixth_exp: [u64; 4] = [
-                0x8069_cd98_c2e9_5794,
-                0x0962_6f99_b1df_5799,
-                0x43ca_d3d1_ee4a_ba9c,
-                0x023d_885f_647f_ed57,
+            // ((p - 1) / 18 - 1) / 6 for inverse sixth roots in cuda/fold.cu.
+            let inv_sixth_exp: [u64; 4] = [
+                0xe67b_8f84_f3c8_44b7,
+                0x9b7a_1651_f05f_de51,
+                0x0d8e_f729_fc75_5885,
+                0x0072_b4df_e0e6_62ab,
             ];
             let eta9 = Fq::from_bigint(ark_ff::BigInt([
                 0xf814_a485_8404_5d1b,
@@ -1119,16 +1124,77 @@ impl CudaBackend {
                 Fq::MODULUS_MINUS_ONE_DIV_TWO.0,
                 Fq::one().0.0,
                 p_minus_2.0,
-                sixth_exp,
+                inv_sixth_exp,
                 eta9.0.0,
                 eta9_sq.0.0,
                 zeta6_1.0.0,
                 zeta6_2.0.0,
+                three.inverse()?.0.0,
             ]
             .concat();
             *slot = Some(self.upload(&c)?);
         }
         slot.as_ref()
+    }
+
+    /// Reduce long rows before downloading their partial sums. Keep short
+    /// rows on the direct path to avoid a second launch.
+    fn finish_fold(
+        &self,
+        sums: CudaSlice<u64>,
+        status: CudaSlice<u32>,
+        per_group: usize,
+        g2: bool,
+        msm: Option<PlannedSums>,
+    ) -> Option<FoldOutput> {
+        let s = &self.fold_stream;
+        let point_words = if g2 { 24 } else { 12 };
+        if per_group == 0
+            || !status.len().is_multiple_of(per_group)
+            || sums.len() != status.len().checked_mul(point_words)?
+        {
+            return None;
+        }
+        // Keep enough independent lanes for the device, while cutting the
+        // download and the host additions by up to 16x on large rows.
+        let (sums, status, per_group) = if per_group >= 256 {
+            let parts = per_group.div_ceil(16);
+            let count = (status.len() / per_group).checked_mul(parts)?;
+            let (n, strips, width) = (dim(count)?, dim(per_group)?, dim(parts)?);
+            let words = count.checked_mul(point_words)?;
+            // SAFETY: fold_part writes every sum and status before the download.
+            let mut out = unsafe { s.alloc::<u64>(words) }.ok()?;
+            let mut bad = unsafe { s.alloc::<u32>(count) }.ok()?;
+            let mut l = s.launch_builder(if g2 {
+                &self.fold_part_g2_fn
+            } else {
+                &self.fold_part_g1_fn
+            });
+            l.arg(&sums)
+                .arg(&status)
+                .arg(&mut out)
+                .arg(&mut bad)
+                .arg(&n)
+                .arg(&strips)
+                .arg(&width);
+            let cfg = LaunchConfig {
+                grid_dim: (n.div_ceil(MSM_BLOCK_DIM), 1, 1),
+                block_dim: (MSM_BLOCK_DIM, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: fold_part_g1/g2 read per_group strips and write parts
+            // Jacobians and statuses per row. Both buffers have that shape.
+            unsafe { l.launch(cfg) }.ok()?;
+            (out, bad, parts)
+        } else {
+            (sums, status, per_group)
+        };
+        Some(FoldOutput {
+            sums: Self::download_on(s, &sums)?,
+            status: Self::download_on(s, &status)?,
+            per_group,
+            msm,
+        })
     }
 
     /// Row folds (see cuda/fold.cu): `slots` holds `groups * group_len` compressed points as
@@ -1204,12 +1270,7 @@ impl CudaBackend {
                 }
                 None => None,
             };
-            Some(FoldOutput {
-                sums: Self::download_on(s, &out)?,
-                status: Self::download_on(s, &status)?,
-                per_group,
-                msm,
-            })
+            self.finish_fold(out, status, per_group, g2, msm)
         })
     }
 
@@ -1258,12 +1319,7 @@ impl CudaBackend {
                 .arg(&FOLD_STRIP);
             // SAFETY: matches `strip_sum_g1_masked` in cuda/fold.cu.
             unsafe { l.launch(cfg) }.ok()?;
-            Some(FoldOutput {
-                sums: Self::download_on(s, &out)?,
-                status: Self::download_on(s, &status)?,
-                per_group,
-                msm: None,
-            })
+            self.finish_fold(out, status, per_group, false, None)
         })
     }
 
@@ -1316,7 +1372,7 @@ impl CudaBackend {
             .arg(&mut pts)
             .arg(&mut status)
             .arg(&n_rec);
-        // SAFETY: matches `g1_koshelev_decompress` in cuda/fold.cu (`blockDim.x == 128`).
+        // SAFETY: matches `g1_koshelev_decompress` in cuda/fold.cu.
         unsafe { l.launch(cfg) }.ok()?;
         Some((pts, status))
     }
@@ -1345,7 +1401,7 @@ impl CudaBackend {
             .arg(&mut pts)
             .arg(&mut status)
             .arg(&n);
-        // SAFETY: matches `g2_koshelev_decompress` in cuda/fold.cu (`blockDim.x == 128`).
+        // SAFETY: matches `g2_koshelev_decompress` in cuda/fold.cu.
         unsafe { l.launch(cfg) }.ok()?;
         Some((pts, status))
     }
@@ -3132,6 +3188,117 @@ mod tests {
                 assert_eq!(eval(&pb, x), wb[idx] * others, "b n={n_pts} idx={idx}");
             }
         }
+    }
+
+    #[test]
+    fn koshelev_roots_match_cpu_for_all_ranks_and_reject_bad_records() {
+        use crate::koshelev::{koshelev_decompress_g1_triples_cpu, koshelev_decompress_g2_cpu};
+        let Some(dev) = device() else { return };
+        // These two tuples have nonzero denominators and six distinct roots.
+        // Vary only the rank so the decoder must order the scaled roots correctly.
+        let mut g1 = [[0u64; 12]; 10];
+        let mut g2 = [[0u64; 8]; 10];
+        for k in 0..8 {
+            g1[k][0] = 2;
+            g1[k][4] = 3;
+            g1[k][8] = 2;
+            g1[k][3] = 3 << 62;
+            g1[k][7] = ((k as u64) & 3) << 62;
+            g1[k][11] = ((k as u64) >> 2) << 62;
+            g2[k][0] = 1;
+            g2[k][4] = 2;
+            g2[k][3] = (2 | ((k as u64) & 1)) << 62;
+            g2[k][7] = ((k as u64) >> 1) << 62;
+        }
+        // After the two out-of-range ranks, test a zero denominator and
+        // a nonzero denominator for which m*r^6 = 3 has no solution.
+        g1[8][3] = 3 << 62;
+        g2[8][3] = 2 << 62;
+        g1[9] = g1[0];
+        g1[9][8] = 4;
+        g2[9] = g2[0];
+        g2[9][4] = 1;
+
+        let (a, sa) = dev.decompress_koshelev_g1(g1.as_flattened()).unwrap();
+        let (b, sb) = dev.decompress_koshelev_g2(g2.as_flattened()).unwrap();
+        let bytes = |words: &[u64]| {
+            words
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        for i in 0..g1.len() {
+            let want1 = koshelev_decompress_g1_triples_cpu(&bytes(&g1[i]));
+            let want2 = koshelev_decompress_g2_cpu(&bytes(&g2[i]), true);
+            assert_eq!(want1.is_ok(), i < 6);
+            assert_eq!(want2.is_ok(), i < 6);
+            assert_eq!(sa[3 * i..3 * i + 3], [u32::from(i >= 6); 3]);
+            assert_eq!(sb[i], u32::from(i >= 6));
+            if i < 6 {
+                for (j, point) in want1.unwrap().iter().enumerate() {
+                    let off = 8 * (3 * i + j);
+                    assert_eq!(a[off..off + 8], *g1_words(point).as_flattened());
+                }
+                assert_eq!(
+                    b[16 * i..16 * i + 16],
+                    *g2_words(&want2.unwrap()[0]).as_flattened()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_row_folds_keep_partial_sums_and_rejections_in_their_own_rows() {
+        let Some(dev) = device() else { return };
+        // The last strip and the last reduction part are both partial. Repeated
+        // triples also exercise equal projective sums in the reduction.
+        let triples = 5_900;
+        let count = 3 * triples;
+        let g1 = [3u64, 5, 11].map(|k| (G1Projective::generator() * Fr::from(k)).into_affine());
+        let g2 = [3u64, 5, 11].map(|k| (G2Projective::generator() * Fr::from(k)).into_affine());
+        let words = |bytes: Vec<u8>| {
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| u64::from_le_bytes(b))
+                .collect::<Vec<_>>()
+        };
+        let mut recs =
+            words(crate::koshelev::koshelev_compress_g1_triples(&g1).unwrap()).repeat(3 * triples);
+        let mut slots =
+            words(crate::koshelev::koshelev_compress_g2(&g2).unwrap()).repeat(3 * triples);
+        let mut masks = vec![7; 3 * triples];
+        masks[..triples].fill(0);
+        recs[2 * triples * 12 - 1] |= 1 << 63;
+        slots[2 * count * 8 - 1] |= 3 << 62;
+        // Negate 18 strips in the last G2 row. Each reduction lane first
+        // cancels opposite sums, then adds more points to the identity.
+        let neg_triples = 384;
+        let neg = words(crate::koshelev::koshelev_compress_g2(&g2.map(|p| -p)).unwrap());
+        slots[2 * count * 8..][..neg.len() * neg_triples].copy_from_slice(&neg.repeat(neg_triples));
+        let out = dev
+            .fold_groups_koshelev_g1(&recs, &masks, 3, triples)
+            .unwrap();
+        assert!(out.per_group < count.div_ceil(FOLD_STRIP as usize));
+        let sum = G1Projective::generator() * Fr::from(19 * triples as u64);
+        assert_eq!(
+            crate::fold_sums(&out, 12, crate::jacobian_g1),
+            [Some(G1Projective::ZERO), None, Some(sum)]
+        );
+        let out = dev
+            .fold_groups_as(&slots, 3, count, true, true, None)
+            .unwrap();
+        assert!(out.per_group < count.div_ceil(FOLD_STRIP as usize));
+        let sum = |n: usize| G2Projective::generator() * Fr::from(19 * n as u64);
+        assert_eq!(
+            crate::fold_sums(&out, 24, crate::jacobian_g2),
+            [
+                Some(sum(triples)),
+                None,
+                Some(sum(triples - 2 * neg_triples))
+            ]
+        );
     }
 
     #[test]

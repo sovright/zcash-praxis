@@ -1,6 +1,6 @@
 
-// ZCPX v5 records from the comb's normalized points. The constants, denominator
-// checks and block inversion are shared with the decoder in fold.cu.
+// ZCPX v5 records from the comb's normalized points. The constants and
+// denominator checks are shared with the decoder in fold.cu.
 __device__ __forceinline__ u64 sixth_root_rank(U256 t, const U256 *consts) {
     U256 zero = {};
     U256 x = fq_plain(t);
@@ -20,6 +20,32 @@ __device__ __forceinline__ bool comb_failed(const Jac<F> &p) {
 template <class F>
 __device__ __forceinline__ F kosh_fallback(const Jac<F> &p, U256 half) {
     return is_zero(p.z) ? flagged(p.x, ENC_INF) : encode(p.x, p.y, half);
+}
+
+// 16-lane batched Montgomery inversion in shared memory for a 128-thread block.
+__device__ __forceinline__ U256 block_batch_inv(U256 val, bool ok, const U256 *consts) {
+    __shared__ U256 s_dm[128];
+    __shared__ U256 s_pre[128];
+    u32 tid = threadIdx.x;
+    U256 one = consts[8];
+    s_dm[tid] = ok ? val : one;
+    __syncthreads();
+    if ((tid & 15u) == 0u) {
+        u32 base = tid;
+        U256 acc = one;
+        for (u32 i = 0; i < 16u; ++i) {
+            s_pre[base + i] = acc;
+            acc = fq_mul(acc, s_dm[base + i]);
+        }
+        U256 inv = fq_pow(acc, consts[9]);
+        for (int i = 15; i >= 0; --i) {
+            U256 cur = s_dm[base + (u32)i];
+            s_dm[base + (u32)i] = fq_mul(inv, s_pre[base + (u32)i]);
+            inv = fq_mul(inv, cur);
+        }
+    }
+    __syncthreads();
+    return s_dm[tid];
 }
 
 // All 128 threads participate in the inversion, including the last partial block.

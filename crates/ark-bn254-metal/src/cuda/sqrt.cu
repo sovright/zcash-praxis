@@ -107,18 +107,19 @@ __device__ __forceinline__ bool u256_eq4(U256 a, u64 l0, u64 l1, u64 l2, u64 l3)
 // kernels (`a` must be reduced, a < p; falls back to zero-scratch binary square-and-multiply
 // for any other exponent e >= 1):
 //   (p - 3) / 4 -> mode 0, (p + 1) / 4 -> mode 1, p - 2 -> mode 2,
-//   SIXTH_ROOT_EXP = 6^-1 mod ((p - 1) / 18) -> mode 3.
+//   inverse sixth root exponent (p - 19) / 108 -> mode 3.
 __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
     static const unsigned char STEPS[55] = {
         29, 12, 16, 23, 23, 22,  9, 20, 17, 21,  8, 42, 17, 19, 30, 24, 26, 14, 14,
         14, 33, 38, 13, 30,  9, 13, 22, 15, 38, 14, 18, 12, 26, 14, 31, 27, 22,  8,
         21,  8, 23,  4, 20, 24, 21, 34, 14, 14,  4, 31,  9, 23, 15, 18, 16
     };
-    static const unsigned char STEPS6[65] = {
-        27, 14,  4, 16, 30, 15, 14,  4, 12, 27, 15, 15, 14, 14, 18, 19,  8, 31,  4,
-        22, 13,  8, 23, 14, 27, 14,  9, 12, 22, 18,  9, 18, 23, 28, 22,  4, 16, 17,
-        19,  9, 17, 17, 13, 27, 19,  9, 18, 19,  4, 17, 17, 41,  8, 23, 17, 13, 17,
-        21, 30,  9,  8, 22, 18, 15, 22
+    // Starting at 7, each byte updates e = (e << (step >> 2)) + 2*(step & 3) + 1.
+    static const unsigned char STEPS6[64] = {
+        22, 13,  8, 17, 19, 15,  9, 35, 17, 17, 26, 18, 13, 25, 13, 27, 19, 14,  9,
+        22, 23, 15,  4, 27, 18, 18,  4, 16, 30,  4, 17, 13, 19, 14, 30,  4, 22, 27,
+         9, 34, 15, 15, 19,  4, 22, 27,  4, 17, 23, 14,  9, 27,  9, 20, 23,  4, 23,
+         4, 12, 20, 16, 22, 14,  9
     };
     int mode =
         u256_eq4(e, 0x4f082305b61f3f51ull, 0x65e05aa45a1c72a3ull,
@@ -127,8 +128,8 @@ __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
                     0x6e14116da0605617ull, 0x0c19139cb84c680aull) ? 1 :
         u256_eq4(e, 0x3c208c16d87cfd45ull, 0x97816a916871ca8dull,
                     0xb85045b68181585dull, 0x30644e72e131a029ull) ? 2 :
-        u256_eq4(e, 0x8069cd98c2e95794ull, 0x09626f99b1df5799ull,
-                    0x43cad3d1ee4aba9cull, 0x023d885f647fed57ull) ? 3 : -1;
+        u256_eq4(e, 0xe67b8f84f3c844b7ull, 0x9b7a1651f05fde51ull,
+                    0x0d8ef729fc755885ull, 0x0072b4dfe0e662abull) ? 3 : -1;
     Fq29 a256 = fq29_unpack(a);
     U256 a261 = a;
 #pragma unroll
@@ -157,9 +158,9 @@ __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
     Fq29 a3 = fq29_mul(a2, a1);
     Fq29 a5 = fq29_mul(a3, a2);
     Fq29 a7 = fq29_mul(a5, a2);
-    Fq29 r = (mode == 3) ? a1 : a3;
+    Fq29 r = (mode == 3) ? a7 : a3;
     const unsigned char *chain = (mode == 3) ? STEPS6 : STEPS;
-    int n_steps = (mode == 3) ? 65 : 55;
+    int n_steps = (mode == 3) ? 64 : 55;
 #pragma nounroll
     for (int i = 0; i < n_steps; ++i) {
         u32 step = chain[i];
@@ -170,7 +171,7 @@ __device__ __noinline__ U256 fq_pow(U256 a, U256 e) {
         Fq29 m = (idx & 2u) ? ((idx & 1u) ? a7 : a5) : ((idx & 1u) ? a3 : a1);
         r = fq29_mul(r, m);
     }
-    if (mode == 2 || mode == 3) {
+    if (mode == 2) {
         r = fq29_sqr(r);
         r = fq29_sqr(r);
     }
