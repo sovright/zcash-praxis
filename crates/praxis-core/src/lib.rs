@@ -44,10 +44,11 @@ pub use wire::{
     encrypt_streaming_bn254_koshelev_with_coins, encrypt_streaming_bn254_with_coins,
     encrypt_streaming_bw6_761, encrypt_streaming_bw6_761_compact,
     encrypt_streaming_bw6_761_compact_with_coins, encrypt_streaming_bw6_761_with_coins,
-    params_fingerprint, params_fingerprint_v2, read_ciphertext_bn254, read_ciphertext_bn254_v2,
-    read_ciphertext_bw6_761, transcode_bn254_v1_to_compact, wire_byte_len,
-    wire_byte_len_bn254_compact, wire_byte_len_bn254_koshelev, wire_byte_len_bw6_761_compact,
-    wire_byte_len_v2, write_ciphertext_bn254, write_ciphertext_bn254_v2, write_ciphertext_bw6_761,
+    msm_g2_small_bn254, params_fingerprint, params_fingerprint_v2, read_ciphertext_bn254,
+    read_ciphertext_bn254_v2, read_ciphertext_bw6_761, transcode_bn254_v1_to_compact,
+    wire_byte_len, wire_byte_len_bn254_compact, wire_byte_len_bn254_koshelev,
+    wire_byte_len_bw6_761_compact, wire_byte_len_v2, write_ciphertext_bn254,
+    write_ciphertext_bn254_v2, write_ciphertext_bw6_761,
 };
 
 #[cfg(test)]

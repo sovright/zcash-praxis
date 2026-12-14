@@ -72,10 +72,10 @@ use praxis_core::{
     RowPoints, Seed, SparsePublicParams, SparseQap, WIRE_HEADER_BYTES, WIRE_VERSION,
     decrypt_streaming_bn254,
     enc::ScalarCoins,
-    encrypt_streaming_bn254_with_coins, params_fingerprint,
+    encrypt_streaming_bn254_with_coins, msm_g2_small_bn254, params_fingerprint,
     published::{count_g1, count_g2},
     search::SearchSample,
-    wire::WIRE_MAGIC,
+    wire::{BN254_G2_COEFF_MAX, BN254_G2_COFACTOR_MIN_PRIME, BN254_G2_SUBGROUP_TRIALS, WIRE_MAGIC},
     wire_byte_len,
 };
 use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
@@ -974,6 +974,62 @@ struct RlcHeaderAndChallenges {
     gt_start: usize,
 }
 
+/// Batched prime-order subgroup check for ciphertext `G2` points. Each chunk adds
+/// `sum c_i P_i` to every trial accumulator, with `c_i = (u % 10069) - 5034` for a fresh
+/// `u16` `u` from a BLAKE3 XOF keyed on the RLC digest. As `65536 = 6 * 10069 + 5122`, each
+/// value of `c_i` has probability at most `7 / 65536`, so a point outside the subgroup passes
+/// one trial with probability at most `2^-13.19` and all `10` with at most `2^-131.9`. The
+/// modulo bias is kept so each chunk reads a fixed number of XOF bytes.
+struct G2SubgroupTrials {
+    accs: [G2Projective; BN254_G2_SUBGROUP_TRIALS],
+    xof: blake3::OutputReader,
+}
+
+impl G2SubgroupTrials {
+    fn new(rlc_digest: &[u8; 32]) -> Self {
+        Self {
+            accs: [G2Projective::zero(); BN254_G2_SUBGROUP_TRIALS],
+            xof: blake3::Hasher::new()
+                .update(b"zcash-praxis/zk-poce/g2-subgroup-rlc/v1")
+                .update(rlc_digest)
+                .finalize_xof(),
+        }
+    }
+
+    fn add_chunk(&mut self, pts: &[G2Affine]) {
+        let mut trial_bytes = vec![0u8; BN254_G2_SUBGROUP_TRIALS * pts.len() * 2];
+        self.xof.fill(&mut trial_bytes);
+        let sums: Vec<G2Projective> = trial_bytes
+            .par_chunks_exact(pts.len() * 2)
+            .map(|bytes| {
+                let (pairs, _) = bytes.as_chunks();
+                let coeffs: Vec<i16> = pairs.iter().map(|&b| g2_trial_coeff(b)).collect();
+                msm_g2_small_bn254(pts, &coeffs)
+            })
+            .collect();
+        for (acc, sum) in self.accs.iter_mut().zip(sums) {
+            *acc += sum;
+        }
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        if G2Projective::normalize_batch(&self.accs)
+            .par_iter()
+            .all(|acc| acc.is_in_correct_subgroup_assuming_on_curve())
+        {
+            Ok(())
+        } else {
+            Err("G2 ciphertext contains wrong-subgroup element".into())
+        }
+    }
+}
+
+/// Maps two XOF bytes to a trial coefficient in `[-5034, 5034]`.
+fn g2_trial_coeff(bytes: [u8; 2]) -> i16 {
+    let u = u64::from(u16::from_le_bytes(bytes));
+    (u % BN254_G2_COFACTOR_MIN_PRIME) as i16 - BN254_G2_COEFF_MAX
+}
+
 fn parse_and_hash_zcpx_v1_rlc(
     params: &Params,
     manifest_bytes: &[u8],
@@ -1087,7 +1143,7 @@ fn validate_and_fold_zcpx_v1(
         ct_bytes,
     )?;
 
-    // 4 & 5. Run G1 fold and G2 fold + batched 10x14-bit subgroup RLC concurrently via rayon::join
+    // 4 & 5. Run G1 fold and G2 fold + batched G2 subgroup trials concurrently via rayon::join
     let g1_slice = &ct_bytes[hdr.g1_start..hdr.g2_start];
     let g2_slice = &ct_bytes[hdr.g2_start..hdr.gt_start];
     let (c1_res, c2_res) = rayon::join(
@@ -1117,14 +1173,8 @@ fn validate_and_fold_zcpx_v1(
             Ok(c_1_proj.into_affine())
         },
         || -> Result<G2Affine, String> {
-            const G2_SUBGROUP_TRIALS: usize = 10;
-            const BN254_H2_MIN_PRIME: u64 = 10_069;
             let mut c_2_proj = G2Projective::zero();
-            let mut g2_sg_accs = [G2Projective::zero(); G2_SUBGROUP_TRIALS];
-            let mut sg_xof = blake3::Hasher::new()
-                .update(b"zcash-praxis/zk-poce/g2-subgroup-rlc/v1")
-                .update(&hdr.rlc_digest)
-                .finalize_xof();
+            let mut g2_sg = G2SubgroupTrials::new(&hdr.rlc_digest);
             let mut rho2_base = Fr::one();
             for chunk in g2_slice.chunks(G2_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES) {
                 let count = chunk.len() / BN254_G2_COMPRESSED_BYTES;
@@ -1149,48 +1199,18 @@ fn validate_and_fold_zcpx_v1(
                 }
                 rho2_base = cur;
 
-                let mut trial_bytes = vec![0u8; G2_SUBGROUP_TRIALS * count * 2];
-                sg_xof.fill(&mut trial_bytes);
-
-                let (c2_chunk, sg_chunks) = rayon::join(
+                let (c2_chunk, ()) = rayon::join(
                     || G2Projective::msm_unchecked(&pts, &pows),
-                    || {
-                        (0..G2_SUBGROUP_TRIALS)
-                            .into_par_iter()
-                            .map(|t| {
-                                let base_off = t * count * 2;
-                                let scalars: Vec<BigInt<4>> = (0..count)
-                                    .map(|i| {
-                                        let lo = trial_bytes[base_off + 2 * i];
-                                        let hi = trial_bytes[base_off + 2 * i + 1];
-                                        let w = 1
-                                            + (u64::from(u16::from_le_bytes([lo, hi]))
-                                                % (BN254_H2_MIN_PRIME - 1));
-                                        BigInt([w, 0, 0, 0])
-                                    })
-                                    .collect();
-                                G2Projective::msm_bigint(&pts, &scalars)
-                            })
-                            .collect::<Vec<_>>()
-                    },
+                    || g2_sg.add_chunk(&pts),
                 );
                 c_2_proj += c2_chunk;
-                for (acc, delta) in g2_sg_accs.iter_mut().zip(sg_chunks) {
-                    *acc += delta;
-                }
             }
 
             let c_2_aff = c_2_proj.into_affine();
             if !c_2_aff.is_in_correct_subgroup_assuming_on_curve() {
                 return Err("G2 folded point C_2 failed prime-order subgroup check".into());
             }
-            let sg_affs = G2Projective::normalize_batch(&g2_sg_accs);
-            let bad_sg = sg_affs
-                .par_iter()
-                .any(|pt| !pt.is_in_correct_subgroup_assuming_on_curve());
-            if bad_sg {
-                return Err("G2 ciphertext contains wrong-subgroup element".into());
-            }
+            g2_sg.verify()?;
             Ok(c_2_aff)
         },
     );
@@ -5340,14 +5360,8 @@ pub fn verify_zkpoce_stream_with_curve<C: AdaptorCurve, R: Read + Seek>(
     }
     drop(g1_buf);
 
-    const G2_SUBGROUP_TRIALS: usize = 10;
-    const BN254_H2_MIN_PRIME: u64 = 10_069;
     let mut c_2_proj = G2Projective::zero();
-    let mut g2_sg_accs = [G2Projective::zero(); G2_SUBGROUP_TRIALS];
-    let mut sg_xof = blake3::Hasher::new()
-        .update(b"zcash-praxis/zk-poce/g2-subgroup-rlc/v1")
-        .update(&rlc_digest)
-        .finalize_xof();
+    let mut g2_sg = G2SubgroupTrials::new(&rlc_digest);
     let mut rho2_base = Fr::one();
     let mut g2_rem = num_g2;
     let mut g2_buf = vec![0u8; G2_CHUNK_PTS * BN254_G2_COMPRESSED_BYTES];
@@ -5374,34 +5388,11 @@ pub fn verify_zkpoce_stream_with_curve<C: AdaptorCurve, R: Read + Seek>(
             cur *= rho_2;
         }
         rho2_base = cur;
-        let mut trial_bytes = vec![0u8; G2_SUBGROUP_TRIALS * count * 2];
-        sg_xof.fill(&mut trial_bytes);
-        let (c2_chunk, sg_chunks) = rayon::join(
+        let (c2_chunk, ()) = rayon::join(
             || G2Projective::msm_unchecked(&pts, &pows),
-            || {
-                (0..G2_SUBGROUP_TRIALS)
-                    .into_par_iter()
-                    .map(|t| {
-                        let base_off = t * count * 2;
-                        let scalars: Vec<BigInt<4>> = (0..count)
-                            .map(|i| {
-                                let lo = trial_bytes[base_off + 2 * i];
-                                let hi = trial_bytes[base_off + 2 * i + 1];
-                                let w = 1
-                                    + (u64::from(u16::from_le_bytes([lo, hi]))
-                                        % (BN254_H2_MIN_PRIME - 1));
-                                BigInt([w, 0, 0, 0])
-                            })
-                            .collect();
-                        G2Projective::msm_bigint(&pts, &scalars)
-                    })
-                    .collect::<Vec<_>>()
-            },
+            || g2_sg.add_chunk(&pts),
         );
         c_2_proj += c2_chunk;
-        for (acc, delta) in g2_sg_accs.iter_mut().zip(sg_chunks) {
-            *acc += delta;
-        }
         g2_rem -= count;
     }
     drop(g2_buf);
@@ -5410,13 +5401,7 @@ pub fn verify_zkpoce_stream_with_curve<C: AdaptorCurve, R: Read + Seek>(
     if !c_2_aff.is_in_correct_subgroup_assuming_on_curve() {
         return Err("G2 folded point C_2 failed prime-order subgroup check".into());
     }
-    let sg_affs = G2Projective::normalize_batch(&g2_sg_accs);
-    if sg_affs
-        .par_iter()
-        .any(|pt| !pt.is_in_correct_subgroup_assuming_on_curve())
-    {
-        return Err("G2 ciphertext contains wrong-subgroup element".into());
-    }
+    g2_sg.verify()?;
 
     let mut gt_buf = [0u8; BN254_GT_COMPRESSED_BYTES];
     r.read_exact(&mut gt_buf).map_err(io_err)?;
@@ -6679,5 +6664,73 @@ mod tests {
         assert!(!err_toy.is_empty());
         let err_main = setup_zkpoce_params(&Params::main_bn254()).unwrap_err();
         assert!(!err_main.is_empty());
+    }
+
+    /// Returns a nonzero `G2` point of order `10069`.
+    fn order_10069_g2_torsion() -> G2Affine {
+        let mut q = <ark_bn254::g2::Config as CurveConfig>::COFACTOR.to_vec();
+        let mut rem = 0u128;
+        for limb in q.iter_mut().rev() {
+            let cur = (rem << 64) | u128::from(*limb);
+            *limb = (cur / 10_069) as u64;
+            rem = cur % 10_069;
+        }
+        assert_eq!(rem, 0);
+        let mut rng = StdRng::seed_from_u64(0x7031);
+        loop {
+            let x = ark_bn254::Fq2::rand(&mut rng);
+            let Some(pt) = G2Affine::get_point_from_x_unchecked(x, false) else {
+                continue;
+            };
+            let t = pt.mul_bigint(Fr::MODULUS).into_affine().mul_bigint(&q);
+            if !t.is_zero() {
+                let t = t.into_affine();
+                assert!(t.mul_bigint([10_069u64]).is_zero());
+                return t;
+            }
+        }
+    }
+
+    #[test]
+    fn g2_trial_coeffs_cover_min_prime_range_with_bounded_bias() {
+        let mut counts = vec![0u32; BN254_G2_COFACTOR_MIN_PRIME as usize];
+        for u in 0..=u16::MAX {
+            let c = g2_trial_coeff(u.to_le_bytes());
+            counts[usize::try_from(c + BN254_G2_COEFF_MAX).unwrap()] += 1;
+        }
+        assert_eq!(g2_trial_coeff([0, 0]), -BN254_G2_COEFF_MAX);
+        assert_eq!(g2_trial_coeff(10_068u16.to_le_bytes()), BN254_G2_COEFF_MAX);
+        assert!(counts.iter().all(|&n| n == 6 || n == 7));
+        assert_eq!(counts.iter().filter(|&&n| n == 7).count(), 5122);
+    }
+
+    #[test]
+    fn g2_subgroup_trials_reject_order_10069_components() {
+        let t = order_10069_g2_torsion();
+        let honest: Vec<G2Affine> = (1..=40u64)
+            .map(|k| (G2Affine::generator() * Fr::from(k)).into_affine())
+            .collect();
+        let accepts = |pts: &[G2Affine], digest: u8| {
+            let mut trials = G2SubgroupTrials::new(&[digest; 32]);
+            for chunk in pts.chunks(16) {
+                trials.add_chunk(chunk);
+            }
+            trials.verify().is_ok()
+        };
+        let last = honest.len() - 1;
+        for digest in 0..16 {
+            assert!(accepts(&honest, digest));
+            for (shifts, what) in [
+                (vec![(0, t)], "first point + T"),
+                (vec![(last, t)], "last point + T"),
+                (vec![(0, t), (last, -t)], "(Q0 + T, Q1 - T)"),
+            ] {
+                let mut bad = honest.clone();
+                for (idx, t) in shifts {
+                    bad[idx] = (bad[idx] + t).into_affine();
+                }
+                assert!(!accepts(&bad, digest), "{what}, digest {digest}");
+            }
+        }
     }
 }
