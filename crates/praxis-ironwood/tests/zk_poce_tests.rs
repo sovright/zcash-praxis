@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use ark_bn254::{Bn254, Fq, Fq2, Fq12, Fr, G1Affine, G2Affine};
-use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
+use ark_ec::{AffineRepr, CurveConfig, CurveGroup, pairing::Pairing};
 use ark_ff::{Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ff::PrimeField as FfPrimeField;
@@ -46,6 +46,25 @@ fn find_off_subgroup_on_curve_g2() -> G2Affine {
         }
     }
     unreachable!("off-subgroup on-curve G2 point always found quickly");
+}
+
+/// Returns a nonzero `G2` point of order `10069`, the smallest prime factor of the cofactor.
+fn order_10069_g2_torsion() -> G2Affine {
+    let mut q = <ark_bn254::g2::Config as CurveConfig>::COFACTOR.to_vec();
+    let mut rem = 0u128;
+    for limb in q.iter_mut().rev() {
+        let cur = (rem << 64) | u128::from(*limb);
+        *limb = (cur / 10_069) as u64;
+        rem = cur % 10_069;
+    }
+    assert_eq!(rem, 0);
+    let t = find_off_subgroup_on_curve_g2()
+        .mul_bigint(Fr::MODULUS)
+        .into_affine()
+        .mul_bigint(&q)
+        .into_affine();
+    assert!(!t.is_zero() && t.mul_bigint([10_069u64]).is_zero());
+    t
 }
 
 #[test]
@@ -456,6 +475,29 @@ fn zvp2_poseidon_v2_streaming_verify_and_constraint_reduction() {
         verify_zkpoce_stream_with_curve::<PallasSpendAuthCurve, _>(&mut cur, Some(&expected_y))
             .expect("streaming verify PoseidonV2");
     assert_eq!(stream_rep.vk_digest_hex, poseidon_crs.vk_digest_hex);
+
+    // An order-10069 component in one CT G2 point fails the subgroup checks in both folds
+    {
+        let params = &manifest.praxis_params;
+        let g2_start = WIRE_HEADER_BYTES + praxis_core::published::count_g1(params) * 32;
+        let slot = g2_start..g2_start + 64;
+        let mut bad = bundle.clone();
+        let pt = G2Affine::deserialize_compressed(&bad.ciphertext[slot.clone()]).unwrap();
+        (pt + order_10069_g2_torsion())
+            .into_affine()
+            .serialize_compressed(&mut bad.ciphertext[slot])
+            .unwrap();
+        let mut bad_wire = Vec::new();
+        write_zkpoce_bundle(&mut bad_wire, &bad).unwrap();
+        let err = verify_zkpoce_stream_with_curve::<PallasSpendAuthCurve, _>(
+            &mut Cursor::new(&bad_wire),
+            Some(&expected_y),
+        )
+        .unwrap_err();
+        assert!(err.contains("subgroup"), "{err}");
+        let err = verify_zkpoce_bundle(&bad, Some(&expected_y)).unwrap_err();
+        assert!(err.contains("subgroup"), "{err}");
+    }
 
     // Buffered read + verify + claim
     let parsed = read_zkpoce_bundle(&mut Cursor::new(&wire)).expect("read ZVP2 PoseidonV2");

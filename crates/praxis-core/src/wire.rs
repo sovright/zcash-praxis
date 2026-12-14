@@ -1,4 +1,4 @@
-use ark_bn254::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use ark_bn254::{Bn254, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_bw6_761::{
     BW6_761, Fq as Bw6Fq, Fr as Bw6Fr, G1Affine as Bw6G1Affine, G1Projective as Bw6G1Projective,
     G2Affine as Bw6G2Affine, G2Projective as Bw6G2Projective,
@@ -8,9 +8,9 @@ use ark_ec::{
     pairing::PairingOutput,
     short_weierstrass::{Affine, Projective, SWCurveConfig},
 };
-use ark_ff::{Field, One, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, Field, One, PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use rand::Rng;
+use rand::{Rng, distributions::Uniform};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::{Read, Write};
@@ -23,7 +23,7 @@ use crate::enc::{
 use crate::error::{PraxisError, Result};
 use crate::forms::{FormOracle, Seed};
 use crate::grid::{Cell, Leg, LegKind, TieIdx, cell_list, leg_list};
-use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups};
+use crate::groups::{BilinearGroups, Bn254Groups, Bw6761Groups, batch_inversion_serial};
 use crate::keys::{Header, Kdf, Msg};
 use crate::kummer::HonestWeights;
 use crate::params::{CurveId, Params, i128_to_field, i128_to_fr};
@@ -1115,63 +1115,79 @@ fn msm_g2(pts: &[G2Affine], scalars: &[Fr]) -> G2Projective {
     G2Projective::msm_unchecked(pts, scalars)
 }
 
-struct SubgroupChecker<P: SWCurveConfig> {
-    acc: Projective<P>,
-    pts_buf: Vec<Affine<P>>,
-    bigints_buf: Vec<<P::ScalarField as PrimeField>::BigInt>,
-    chunk_pts: usize,
-    label: &'static str,
+/// Independent trials in `G2SubgroupChecker`. A recorded point with a nonzero cofactor
+/// component passes one trial with probability at most `1 / BN254_G2_COFACTOR_MIN_PRIME`,
+/// so it passes all trials with probability at most `10069^-10 < 2^-132`.
+pub const BN254_G2_SUBGROUP_TRIALS: usize = 10;
+/// Smallest prime factor of the BN254 `G2` cofactor `h2 = 2p - r`. Trial coefficients come
+/// from the `10069` consecutive integers `[-5034, 5034]`, so they are pairwise distinct
+/// modulo every prime dividing `h2`.
+pub const BN254_G2_COFACTOR_MIN_PRIME: u64 = 10_069;
+/// Largest trial coefficient magnitude, `(10069 - 1) / 2`.
+pub const BN254_G2_COEFF_MAX: i16 = (BN254_G2_COFACTOR_MIN_PRIME / 2) as i16;
+/// Bits of `|c|` for a trial coefficient `c`; one window of this width covers all of them.
+const BN254_G2_COEFF_BITS: u32 = BN254_G2_COEFF_MAX.ilog2() + 1;
+/// Points buffered per `G2SubgroupChecker` flush (`32,768` affine points, 4.25 MiB).
+const G2_CHECK_CHUNK_PTS: usize = 32_768;
+/// Flushes up to this size test each point exactly instead of running the trials.
+const G2_CHECK_EXACT_MAX_PTS: usize = 24;
+/// `msm_g2_small_bn254` inputs from this size use one window of `5034` buckets, smaller
+/// ones use a 7-bit and a 6-bit window (`166` buckets).
+const G2_CHECK_ONE_WINDOW_MIN_PTS: usize = 12_288;
+const G2_CHECK_SPLIT_LO_BITS: u32 = 7;
+/// Points per bucket-filling pass in `msm_g2_small_bn254`, bounding its scratch memory.
+const G2_MSM_PIECE_PTS: usize = 8_192;
+
+/// Streaming prime-order subgroup check for BN254 `G2` points decoded with on-curve
+/// validation only. Each flush adds `sum c_i P_i` to every trial accumulator, with fresh
+/// `c_i` uniform on `[-5034, 5034]`, and `verify_and_reset` tests every accumulator.
+struct G2SubgroupChecker {
+    accs: [G2Projective; BN254_G2_SUBGROUP_TRIALS],
+    pts_buf: Vec<G2Affine>,
+    failed: bool,
 }
 
-impl<P: SWCurveConfig> SubgroupChecker<P> {
-    fn with_chunk_and_label(chunk_pts: usize, label: &'static str) -> Self {
+impl G2SubgroupChecker {
+    fn new() -> Self {
         Self {
-            acc: Projective::<P>::zero(),
-            pts_buf: Vec::with_capacity(chunk_pts),
-            bigints_buf: Vec::with_capacity(chunk_pts),
-            chunk_pts,
-            label,
+            accs: [G2Projective::zero(); BN254_G2_SUBGROUP_TRIALS],
+            pts_buf: Vec::with_capacity(G2_CHECK_CHUNK_PTS),
+            failed: false,
         }
     }
 
     fn flush(&mut self) {
-        if self.pts_buf.is_empty() {
+        let pts = &self.pts_buf;
+        if pts.is_empty() {
             return;
         }
-        let mut rng = rand::thread_rng();
-        self.bigints_buf.clear();
-        self.bigints_buf.reserve(self.pts_buf.len());
-        for _ in 0..self.pts_buf.len() {
-            let r = loop {
-                let v = rng.r#gen::<u128>();
-                if v != 0 {
-                    break v;
-                }
-            };
-            let mut bi = <P::ScalarField as PrimeField>::BigInt::default();
-            let limbs = bi.as_mut();
-            limbs[0] = r as u64;
-            limbs[1] = (r >> 64) as u64;
-            self.bigints_buf.push(bi);
-        }
-        if self.pts_buf.len() <= 4 {
-            for (pt, bi) in self.pts_buf.iter().zip(self.bigints_buf.iter()) {
-                self.acc += pt.mul_bigint(*bi);
+        if pts.len() <= G2_CHECK_EXACT_MAX_PTS {
+            if !pts
+                .par_iter()
+                .all(|pt| pt.is_in_correct_subgroup_assuming_on_curve())
+            {
+                self.failed = true;
             }
         } else {
-            self.acc += Projective::<P>::msm_bigint(&self.pts_buf, &self.bigints_buf);
+            let sums: Vec<G2Projective> = (0..BN254_G2_SUBGROUP_TRIALS)
+                .into_par_iter()
+                .map(|_| g2_subgroup_trial(pts))
+                .collect();
+            for (acc, sum) in self.accs.iter_mut().zip(sums) {
+                *acc += sum;
+            }
         }
         self.pts_buf.clear();
     }
 
-    fn record_slice(&mut self, pts: &[Affine<P>]) {
+    fn record_slice(&mut self, pts: &[G2Affine]) {
         let mut slice = pts;
         while !slice.is_empty() {
-            let avail = self.chunk_pts - self.pts_buf.len();
+            let avail = G2_CHECK_CHUNK_PTS - self.pts_buf.len();
             let take = avail.min(slice.len());
             self.pts_buf.extend_from_slice(&slice[..take]);
             slice = &slice[take..];
-            if self.pts_buf.len() == self.chunk_pts {
+            if self.pts_buf.len() == G2_CHECK_CHUNK_PTS {
                 self.flush();
             }
         }
@@ -1179,24 +1195,219 @@ impl<P: SWCurveConfig> SubgroupChecker<P> {
 
     fn verify_and_reset(&mut self) -> Result<()> {
         self.flush();
-        let aff = self.acc.into_affine();
-        if !aff.is_in_correct_subgroup_assuming_on_curve() {
-            return Err(PraxisError::DecryptionError(format!(
-                "{} subgroup check failed",
-                self.label
-            )));
+        let ok = !self.failed
+            && G2Projective::normalize_batch(&self.accs)
+                .par_iter()
+                .all(|acc| acc.is_in_correct_subgroup_assuming_on_curve());
+        self.accs = [G2Projective::zero(); BN254_G2_SUBGROUP_TRIALS];
+        self.failed = false;
+        if !ok {
+            return Err(PraxisError::DecryptionError(
+                "G2 subgroup check failed".into(),
+            ));
         }
-        self.acc = Projective::<P>::zero();
         Ok(())
     }
 }
 
-type G2SubgroupChecker = SubgroupChecker<ark_bn254::g2::Config>;
+/// One trial: `sum c_i P_i` with fresh `c_i` uniform on `[-5034, 5034]`.
+fn g2_subgroup_trial(pts: &[G2Affine]) -> G2Projective {
+    let coeff = Uniform::new_inclusive(-BN254_G2_COEFF_MAX, BN254_G2_COEFF_MAX);
+    let coeffs: Vec<i16> = rand::thread_rng()
+        .sample_iter(coeff)
+        .take(pts.len())
+        .collect();
+    msm_g2_small_bn254(pts, &coeffs)
+}
 
-impl G2SubgroupChecker {
-    fn new() -> Self {
-        Self::with_chunk_and_label(DEC_G2_CHUNK_PTS, "G2")
+/// Returns `sum c_i P_i` for BN254 `G2` points and coefficients `c_i` in `[-5034, 5034]`,
+/// using bucket sums over a low window of `|c_i|` and a high window for the rest. Buckets
+/// are filled with affine additions that share one inversion per round. Runs on the calling
+/// thread.
+///
+/// # Panics
+///
+/// If `pts` and `coeffs` differ in length or a coefficient is out of range.
+pub fn msm_g2_small_bn254(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
+    assert_eq!(pts.len(), coeffs.len());
+    let lo_bits = if pts.len() >= G2_CHECK_ONE_WINDOW_MIN_PTS {
+        BN254_G2_COEFF_BITS
+    } else {
+        G2_CHECK_SPLIT_LO_BITS
+    };
+    let max = BN254_G2_COEFF_MAX as usize;
+    let mask = (1usize << lo_bits) - 1;
+    let n_lo = mask.min(max);
+    // Bucket ids of `c`: the low digit in `[0, n_lo)`, the high digit after it.
+    let ids = |c: i16| {
+        let m = usize::from(c.unsigned_abs());
+        assert!(m <= max, "coefficient {c} outside [-5034, 5034]");
+        let lo = (m & mask).checked_sub(1);
+        let hi = (m >> lo_bits).checked_sub(1).map(|h| n_lo + h);
+        [lo, hi].into_iter().flatten()
+    };
+    let mut buckets = vec![G2Affine::zero(); n_lo + (max >> lo_bits)];
+    let mut counts = vec![0usize; buckets.len()];
+    let mut ends = vec![0usize; buckets.len()];
+    let mut scratch = Vec::new();
+    let mut segs = Vec::new();
+    let mut den = Vec::new();
+    for (pts, coeffs) in pts
+        .chunks(G2_MSM_PIECE_PTS)
+        .zip(coeffs.chunks(G2_MSM_PIECE_PTS))
+    {
+        // Lay out one segment per bucket: its current value, then its points in input order.
+        for (count, b) in counts.iter_mut().zip(&buckets) {
+            *count = usize::from(!b.infinity);
+        }
+        for &c in coeffs {
+            for id in ids(c) {
+                counts[id] += 1;
+            }
+        }
+        let mut total = 0;
+        for (end, &count) in ends.iter_mut().zip(&counts) {
+            *end = total;
+            total += count;
+        }
+        scratch.clear();
+        scratch.resize(total, G2Affine::zero());
+        for (end, b) in ends.iter_mut().zip(&buckets) {
+            if !b.infinity {
+                scratch[*end] = *b;
+                *end += 1;
+            }
+        }
+        for (pt, &c) in pts.iter().zip(coeffs) {
+            let pt = if c < 0 { -*pt } else { *pt };
+            for id in ids(c) {
+                scratch[ends[id]] = pt;
+                ends[id] += 1;
+            }
+        }
+        segs.clear();
+        segs.extend(
+            ends.iter()
+                .zip(&counts)
+                .filter(|&(_, &count)| count > 1)
+                .map(|(&end, &count)| (end - count, count)),
+        );
+        reduce_segments_affine(&mut scratch, &mut segs, &mut den);
+        for ((b, &end), &count) in buckets.iter_mut().zip(&ends).zip(&counts) {
+            *b = if count == 0 {
+                G2Affine::zero()
+            } else {
+                scratch[end - count]
+            };
+        }
     }
+    let (lo, hi) = buckets.split_at(n_lo);
+    let mut sum = bucket_sum(hi);
+    for _ in 0..lo_bits {
+        sum.double_in_place();
+    }
+    sum + bucket_sum(lo)
+}
+
+/// Replaces each segment `pts[start..start + len]` by its sum at `pts[start]`, halving every
+/// segment per round with affine additions that share one batched inversion.
+fn reduce_segments_affine(
+    pts: &mut [G2Affine],
+    segs: &mut Vec<(usize, usize)>,
+    den: &mut Vec<Fq2>,
+) {
+    while !segs.is_empty() {
+        den.clear();
+        for &(start, len) in segs.iter() {
+            for k in 0..len / 2 {
+                den.push(affine_add_den(&pts[start + 2 * k], &pts[start + 2 * k + 1]));
+            }
+        }
+        batch_inversion_serial(den);
+        let mut inv = den.iter();
+        for (start, len) in segs.iter_mut() {
+            for k in 0..*len / 2 {
+                let (a, b) = (pts[*start + 2 * k], pts[*start + 2 * k + 1]);
+                pts[*start + k] = affine_add_with_inv(&a, &b, inv.next().unwrap());
+            }
+            if *len % 2 == 1 {
+                pts[*start + *len / 2] = pts[*start + *len - 1];
+            }
+            *len = len.div_ceil(2);
+        }
+        segs.retain(|&(_, len)| len > 1);
+    }
+}
+
+/// Denominator inverted for `a + b`: `x_b - x_a` for distinct `x`, `2y` for doubling, and
+/// zero when the sum needs no inversion (an identity input, or `b = -a`).
+fn affine_add_den(a: &G2Affine, b: &G2Affine) -> Fq2 {
+    if a.infinity || b.infinity {
+        Fq2::zero()
+    } else if a.x != b.x {
+        b.x - a.x
+    } else if a.y == b.y && !a.y.is_zero() {
+        a.y.double()
+    } else {
+        Fq2::zero()
+    }
+}
+
+/// Returns `a + b` given `inv`, the inverse of `affine_add_den(a, b)`. Uses `a = 0` in the
+/// BN254 `G2` curve equation.
+fn affine_add_with_inv(a: &G2Affine, b: &G2Affine, inv: &Fq2) -> G2Affine {
+    if a.infinity {
+        return *b;
+    }
+    if b.infinity {
+        return *a;
+    }
+    let (lambda, x3) = if a.x != b.x {
+        let lambda = (b.y - a.y) * inv;
+        (lambda, lambda.square() - a.x - b.x)
+    } else if a.y == b.y && !a.y.is_zero() {
+        let x2 = a.x.square();
+        let lambda = (x2.double() + x2) * inv;
+        (lambda, lambda.square() - a.x.double())
+    } else {
+        return G2Affine::zero();
+    };
+    let y3 = lambda * (a.x - x3) - a.y;
+    G2Affine::new_unchecked(x3, y3)
+}
+
+/// Returns `sum_k (k + 1) * buckets[k]` in about `2 * buckets.len()` affine additions. With
+/// `A_0 = 0` and `A_k = buckets[k - 1]`, each level uses
+/// `sum_k k A_k = 2 sum_j j (A_2j + A_2j+1) + sum_j A_2j+1`.
+fn bucket_sum(buckets: &[G2Affine]) -> G2Projective {
+    let mut level = Vec::with_capacity(buckets.len() + 1);
+    level.push(G2Affine::zero());
+    level.extend_from_slice(buckets);
+    let mut odds = Vec::with_capacity(buckets.len());
+    let mut odd_segs = Vec::new();
+    let mut segs = Vec::new();
+    let mut den = Vec::new();
+    while level.len() > 1 {
+        let start = odds.len();
+        odds.extend(level.iter().skip(1).step_by(2));
+        odd_segs.push((start, odds.len() - start));
+        segs.clear();
+        segs.extend((0..level.len() / 2).map(|j| (2 * j, 2)));
+        reduce_segments_affine(&mut level, &mut segs, &mut den);
+        for j in 1..level.len().div_ceil(2) {
+            level[j] = level[2 * j];
+        }
+        level.truncate(level.len().div_ceil(2));
+    }
+    segs.clear();
+    segs.extend(odd_segs.iter().filter(|&&(_, len)| len > 1));
+    reduce_segments_affine(&mut odds, &mut segs, &mut den);
+    let mut sum = G2Projective::zero();
+    for &(start, _) in odd_segs.iter().rev() {
+        sum.double_in_place();
+        sum += &odds[start];
+    }
+    sum
 }
 
 const BW6_SUBGROUP_TRIALS: usize = 128;
@@ -2651,7 +2862,8 @@ fn decrypt_bn254_rows<R: Read, H: FormOracle, K: Kdf>(
             }
         }
 
-        // Verify batched 128-bit RLC G2 subgroup check for the entire sector before multi_pairing
+        // Check G2 subgroup membership for the entire sector before multi_pairing: 10 random
+        // combination trials with coefficients in [-5034, 5034], error <= 10069^-10 < 2^-132
         if !skip_g2_sg {
             g2_checker.verify_and_reset()?;
         }
@@ -4777,7 +4989,8 @@ mod tests {
         let (params, pp, witness, _msg, _seed, _coins, mut bytes) = setup_toy_sparse_stream();
         let g2_plain_offset = WIRE_HEADER_BYTES + count_g1(&params) * BN254_G1_COMPRESSED_BYTES;
         // witness is [1, 1, 1, 1, 0], so R1[0][0] and R1[0][1] both have x[0] == x[1] == 1,
-        // meaning Q + (-Q) = 0 in the folded R1 accumulator, defeated by random 128-bit RLC.
+        // meaning Q + (-Q) = 0 in the folded R1 accumulator; independent per-point trial
+        // coefficients in the subgroup check must still catch it.
         assert!(witness[0].is_one() && witness[1].is_one());
         let q = find_wrong_subgroup_g2_point();
         let neg_q = -q;
@@ -4804,6 +5017,366 @@ mod tests {
             res.is_err(),
             "cancelling (Q, -Q) wrong-subgroup G2 pair must be rejected"
         );
+    }
+
+    /// Prime factors of the BN254 `G2` cofactor `h2 = 2p - r` as little-endian limbs.
+    const BN254_H2_FACTORS: [&[u64]; 4] = [
+        &[10_069],
+        &[5_864_401],
+        &[1_875_725_156_269],
+        &[
+            0x9b6e_0b35_8e0d_894d,
+            0xe9da_b924_0f0c_6ab8,
+            0x0002_1031_5729_f570,
+        ],
+    ];
+
+    /// Returns a nonzero `G2` cofactor point of order `BN254_H2_FACTORS[factor]`.
+    fn bn254_g2_cofactor_torsion(factor: usize) -> G2Affine {
+        use ark_ff::UniformRand;
+        let mut rng = StdRng::seed_from_u64(0x7031 + factor as u64);
+        loop {
+            let x = ark_bn254::Fq2::rand(&mut rng);
+            let Some(pt) = G2Affine::get_point_from_x_unchecked(x, false) else {
+                continue;
+            };
+            let mut t = pt.mul_bigint(Fr::MODULUS).into_affine();
+            for (i, f) in BN254_H2_FACTORS.iter().enumerate() {
+                if i != factor {
+                    t = t.mul_bigint(f).into_affine();
+                }
+            }
+            if !t.is_zero() {
+                assert!(t.mul_bigint(BN254_H2_FACTORS[factor]).is_zero());
+                return t;
+            }
+        }
+    }
+
+    fn honest_g2_points(n: usize, seed: u64) -> Vec<G2Affine> {
+        use ark_ff::UniformRand;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let step = G2Affine::generator() * Fr::rand(&mut rng);
+        let mut cur = G2Affine::generator() * Fr::rand(&mut rng);
+        let pts: Vec<G2Projective> = (0..n)
+            .map(|_| {
+                let pt = cur;
+                cur += step;
+                pt
+            })
+            .collect();
+        G2Projective::normalize_batch(&pts)
+    }
+
+    fn g2_checker_accepts(pts: &[G2Affine]) -> bool {
+        let mut checker = G2SubgroupChecker::new();
+        for slice in pts.chunks(DEC_ROW_FOLD_CHUNK_PTS / 3) {
+            checker.record_slice(slice);
+        }
+        checker.verify_and_reset().is_ok()
+    }
+
+    fn assert_g2_checker_rejects(pts: &[G2Affine], runs: usize, what: &str) {
+        let accepted = (0..runs)
+            .into_par_iter()
+            .filter(|_| g2_checker_accepts(pts))
+            .count();
+        assert_eq!(accepted, 0, "{what} accepted in {accepted} of {runs} runs");
+    }
+
+    #[test]
+    fn g2_subgroup_checker_rejects_order_10069_component() {
+        let t = bn254_g2_cofactor_torsion(0);
+        let bad = (G2Affine::generator() + t).into_affine();
+        assert!(bad.is_on_curve() && !bad.is_in_correct_subgroup_assuming_on_curve());
+        // The single-combination check this replaced accepted `bad` in about one of
+        // `10069` runs, so about `13` of these.
+        assert_g2_checker_rejects(&[bad], 1 << 17, "G + T10069 alone");
+
+        // Pad past the exact-check threshold so the random trials run.
+        let mut pts = honest_g2_points(G2_CHECK_EXACT_MAX_PTS + 16, 1);
+        pts[17] = bad;
+        assert_g2_checker_rejects(&pts, 4096, "G + T10069 in a small flush");
+
+        let mut pts = honest_g2_points(G2_CHECK_CHUNK_PTS, 2);
+        pts[G2_CHECK_CHUNK_PTS / 2] = (pts[G2_CHECK_CHUNK_PTS / 2] + t).into_affine();
+        assert_g2_checker_rejects(&pts, 8, "Q + T10069 in a full chunk");
+
+        // A rejection resets the checker for the next sector.
+        let mut checker = G2SubgroupChecker::new();
+        checker.record_slice(&[bad]);
+        assert_eq!(
+            checker.verify_and_reset().unwrap_err().to_string(),
+            PraxisError::DecryptionError("G2 subgroup check failed".into()).to_string()
+        );
+        checker.record_slice(&honest_g2_points(4, 3));
+        checker.verify_and_reset().unwrap();
+    }
+
+    #[test]
+    fn g2_subgroup_checker_rejects_other_cofactor_components_and_cancelling_pairs() {
+        let honest = honest_g2_points(G2_CHECK_EXACT_MAX_PTS + 16, 4);
+        let full = honest_g2_points(G2_CHECK_CHUNK_PTS, 5);
+        for factor in 1..BN254_H2_FACTORS.len() {
+            let t = bn254_g2_cofactor_torsion(factor);
+            let mut pts = honest.clone();
+            pts[3] = (pts[3] + t).into_affine();
+            assert_g2_checker_rejects(&pts, 512, &format!("factor {factor} in a small flush"));
+            let mut pts = full.clone();
+            pts[7] = (pts[7] + t).into_affine();
+            assert_g2_checker_rejects(&pts, 2, &format!("factor {factor} in a full chunk"));
+        }
+
+        let t = bn254_g2_cofactor_torsion(0);
+        let mut pts = honest.clone();
+        pts[5] = (pts[5] + t).into_affine();
+        pts[29] = (pts[29] - t).into_affine();
+        assert_g2_checker_rejects(&pts, 1024, "(Q0 + T, Q1 - T) in a small flush");
+        let mut pts = full;
+        pts[100] = (pts[100] + t).into_affine();
+        pts[30_000] = (pts[30_000] - t).into_affine();
+        assert_g2_checker_rejects(&pts, 4, "(Q0 + T, Q1 - T) in a full chunk");
+    }
+
+    #[test]
+    fn g2_subgroup_checker_accepts_honest_points_on_every_path() {
+        let pts = honest_g2_points(2 * G2_CHECK_CHUNK_PTS + 1000, 6);
+        let mut checker = G2SubgroupChecker::new();
+        for n in [
+            5,
+            1000,
+            G2_CHECK_ONE_WINDOW_MIN_PTS + 1000,
+            G2_CHECK_CHUNK_PTS,
+            pts.len(),
+        ] {
+            for slice in pts[..n].chunks(DEC_ROW_FOLD_CHUNK_PTS / 3) {
+                checker.record_slice(slice);
+            }
+            checker
+                .verify_and_reset()
+                .unwrap_or_else(|e| panic!("{n} honest points rejected: {e}"));
+        }
+    }
+
+    #[test]
+    fn g2_subgroup_trial_passes_order_10069_component_for_one_coefficient_only() {
+        let bad = [(G2Affine::generator() + bn254_g2_cofactor_torsion(0)).into_affine()];
+        let passing: Vec<i16> = (-BN254_G2_COEFF_MAX..=BN254_G2_COEFF_MAX)
+            .into_par_iter()
+            .filter(|&c| {
+                msm_g2_small_bn254(&bad, &[c])
+                    .into_affine()
+                    .is_in_correct_subgroup_assuming_on_curve()
+            })
+            .collect();
+        assert_eq!(passing, [0]);
+    }
+
+    #[test]
+    fn g2_subgroup_checker_rejects_unless_every_trial_passes() {
+        // 10069^10 >= 2^128
+        assert!(
+            u128::from(BN254_G2_COFACTOR_MIN_PRIME)
+                .checked_pow(BN254_G2_SUBGROUP_TRIALS as u32)
+                .is_none()
+        );
+        let passing = G2Projective::from(G2Affine::generator());
+        let failing = passing + bn254_g2_cofactor_torsion(0);
+        let mut checker = G2SubgroupChecker::new();
+        for trial in 0..BN254_G2_SUBGROUP_TRIALS {
+            checker.accs = [passing; BN254_G2_SUBGROUP_TRIALS];
+            checker.accs[trial] = failing;
+            assert!(
+                checker.verify_and_reset().is_err(),
+                "trial {trial} is not checked"
+            );
+        }
+        checker.accs = [passing; BN254_G2_SUBGROUP_TRIALS];
+        checker.verify_and_reset().unwrap();
+    }
+
+    #[test]
+    fn msm_g2_small_matches_naive_sum_for_every_coefficient_on_both_window_paths() {
+        let range = BN254_G2_COFACTOR_MIN_PRIME as usize;
+        let t = bn254_g2_cofactor_torsion(0);
+        for n in [range, G2_CHECK_ONE_WINDOW_MIN_PTS] {
+            let mut pts = honest_g2_points(n, n as u64);
+            pts[3] = (pts[3] + t).into_affine();
+            let coeffs: Vec<i16> = (0..n)
+                .map(|i| (i * 7919 % range) as i16 - BN254_G2_COEFF_MAX)
+                .collect();
+            let naive: G2Projective = pts
+                .par_iter()
+                .zip(&coeffs)
+                .map(|(pt, &c)| {
+                    let m = pt.mul_bigint([u64::from(c.unsigned_abs())]);
+                    if c < 0 { -m } else { m }
+                })
+                .sum();
+            assert_eq!(msm_g2_small_bn254(&pts, &coeffs), naive, "n = {n}");
+        }
+        assert!(msm_g2_small_bn254(&[], &[]).is_zero());
+    }
+
+    #[test]
+    #[should_panic(expected = "outside [-5034, 5034]")]
+    fn msm_g2_small_rejects_out_of_range_coefficient() {
+        let _ = msm_g2_small_bn254(&honest_g2_points(1, 7), &[BN254_G2_COEFF_MAX + 1]);
+    }
+
+    fn naive_small_msm(pts: &[G2Affine], coeffs: &[i16]) -> G2Projective {
+        pts.par_iter()
+            .zip(coeffs)
+            .map(|(pt, &c)| {
+                let m = pt.mul_bigint([u64::from(c.unsigned_abs())]);
+                if c < 0 { -m } else { m }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn msm_g2_small_affine_add_matches_projective_on_every_case() {
+        assert!(<ark_bn254::g2::Config as SWCurveConfig>::COEFF_A.is_zero());
+        let h = honest_g2_points(2, 12);
+        let (p, q, zero) = (h[0], h[1], G2Affine::zero());
+        let t = bn254_g2_cofactor_torsion(0);
+        let pt = (p + t).into_affine();
+        let cases = [
+            (p, q),
+            (p, p),
+            (p, -p),
+            (zero, p),
+            (p, zero),
+            (zero, zero),
+            (t, t),
+            (t, -t),
+            (pt, t),
+            (pt, pt),
+        ];
+        let mut den: Vec<Fq2> = cases.iter().map(|(a, b)| affine_add_den(a, b)).collect();
+        batch_inversion_serial(&mut den);
+        for (i, ((a, b), inv)) in cases.iter().zip(&den).enumerate() {
+            let sum = affine_add_with_inv(a, b, inv);
+            assert_eq!(sum, (*a + *b).into_affine(), "case {i}");
+            assert!(sum.is_on_curve(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn msm_g2_small_matches_naive_sum_on_repeated_cancelling_and_identity_points() {
+        let h = honest_g2_points(2, 13);
+        let (p, q, zero) = (h[0], h[1], G2Affine::zero());
+        let t = bn254_g2_cofactor_torsion(0);
+        let qt = (q + t).into_affine();
+        // On the one-window path each run fills one bucket: doubling chains, `P` with `-P`,
+        // the identity and cofactor torsion.
+        let runs: [(&[G2Affine], i16); 10] = [
+            (&[p; 9], 1000),
+            (&[p, -p], 1001),
+            (&[p, -p, p], 1002),
+            (&[zero, q, zero, zero], 1003),
+            (&[qt, q, t, -t, t], 1004),
+            (&[t; 6], -1005),
+            (&[zero; 3], BN254_G2_COEFF_MAX),
+            (&[p, p, -p, -p], -BN254_G2_COEFF_MAX),
+            (&[q, q], 777),
+            (&[q, -q], -778),
+        ];
+        let filler = honest_g2_points(G2_CHECK_ONE_WINDOW_MIN_PTS, 14);
+        for n in [64, G2_MSM_PIECE_PTS + 64, G2_CHECK_ONE_WINDOW_MIN_PTS] {
+            let mut pts = Vec::with_capacity(n);
+            let mut coeffs = Vec::with_capacity(n);
+            for &(run, c) in &runs {
+                pts.extend_from_slice(run);
+                coeffs.extend(std::iter::repeat_n(c, run.len()));
+            }
+            // `c` and `-c` on one point cancel in the same bucket.
+            pts.extend([q, q]);
+            coeffs.extend([779, -779]);
+            while pts.len() < n {
+                let i = pts.len();
+                pts.push(filler[i]);
+                coeffs.push((i * 7919 % 900) as i16 - 450);
+            }
+            if n > G2_MSM_PIECE_PTS {
+                // Later pieces add to a cancelled bucket, a `9P` bucket and a `P` bucket.
+                pts[n - 3..].copy_from_slice(&[p, p, p]);
+                coeffs[n - 3..].copy_from_slice(&[1001, 1000, -1002]);
+            }
+            assert_eq!(
+                msm_g2_small_bn254(&pts, &coeffs),
+                naive_small_msm(&pts, &coeffs),
+                "n = {n}"
+            );
+        }
+        let same = vec![qt; 3000];
+        let coeffs = vec![-4321; same.len()];
+        assert_eq!(
+            msm_g2_small_bn254(&same, &coeffs),
+            naive_small_msm(&same, &coeffs)
+        );
+    }
+
+    #[test]
+    fn msm_g2_small_bucket_sum_matches_naive_weights() {
+        let h = honest_g2_points(200, 15);
+        let t = bn254_g2_cofactor_torsion(0);
+        let mut cases: Vec<Vec<G2Affine>> = [0, 1, 2, 3, 4, 5, 166, 200]
+            .iter()
+            .map(|&len| h[..len].to_vec())
+            .collect();
+        for b in &mut cases[6..] {
+            b[3] = G2Affine::zero();
+            b[2] = b[0];
+            b[6] = -b[4];
+            b[8] = -b[7];
+            b[10] = b[9];
+            b[20..24].copy_from_slice(&[t, t, -t, t]);
+            *b.last_mut().unwrap() = G2Affine::zero();
+        }
+        cases.push(vec![h[0]; 37]);
+        cases.push(vec![G2Affine::zero(); 9]);
+        for b in &cases {
+            let naive: G2Projective = b
+                .iter()
+                .enumerate()
+                .map(|(k, bk)| bk.mul_bigint([k as u64 + 1]))
+                .sum();
+            assert_eq!(bucket_sum(b), naive, "{} buckets", b.len());
+        }
+    }
+
+    #[test]
+    fn bn254_g2_cofactor_has_no_prime_factor_below_min_prime() {
+        use ark_ec::CurveConfig;
+        let h2 = <ark_bn254::g2::Config as CurveConfig>::COFACTOR;
+        let rem = |d: u64| {
+            h2.iter().rev().fold(0u128, |r, &limb| {
+                ((r << 64) | u128::from(limb)) % u128::from(d)
+            })
+        };
+        assert_eq!(rem(BN254_G2_COFACTOR_MIN_PRIME), 0);
+        for d in 2..BN254_G2_COFACTOR_MIN_PRIME {
+            assert_ne!(rem(d), 0, "{d} divides h2");
+        }
+        assert_eq!(
+            2 * u64::from(BN254_G2_COEFF_MAX.unsigned_abs()) + 1,
+            BN254_G2_COFACTOR_MIN_PRIME
+        );
+
+        let mut prod = BN254_H2_FACTORS[3].to_vec();
+        for f in &BN254_H2_FACTORS[..3] {
+            let mut carry = 0u128;
+            for limb in prod.iter_mut() {
+                let v = u128::from(*limb) * u128::from(f[0]) + carry;
+                *limb = v as u64;
+                carry = v >> 64;
+            }
+            if carry != 0 {
+                prod.push(carry as u64);
+            }
+        }
+        assert_eq!(prod, h2);
     }
 
     #[test]
